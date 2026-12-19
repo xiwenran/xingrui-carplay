@@ -5,6 +5,7 @@
 ## 项目坐标
 
 - **定位与仓库映射**：`~/xingrui-carplay/` ↔ GitHub `xiwenran/xingrui-carplay`（上游 `shilapi/xcertplay`）
+- **唯一进度真源与总体方案**：`docs/roadmap.md`（进度与里程碑）、`docs/master-plan.md`（完整产品架构与 E02 芯片性能优化规范）
 - **Obsidian 常青操作指南**：`~/Obsidian/PersonalWiki/操作/25款吉利星瑞昆仑版无盒子CarPlay安装与工具指南.md`
 - **本机配套制盘与实车诊断档案**：`~/乱七八糟/xingrui-carplay-tool/`（实车 VHAL 与硬件真值见 `probes/`）
 - **项目使用说明**：`README_XINGRUI.md`
@@ -29,3 +30,8 @@
    - 严禁将任何 MFi 证书（`certificate.p7b`、`identity.pk8`）、签名密钥（`*.jks`、`*.p12`、`*.pk8`、`*.pem`）提交入库。
    - 保持上游 `shared/` 协议与媒体核心目录零业务侵入，星瑞专属预设、车控、UI 与升级逻辑统一收敛在 `common/src/main/java/com/shilapi/xcertplay/xingrui/` 薄层内，保障后续合并 `upstream/master` 顺畅。
    - `automotive` 模块固定使用 AOSP `platform` 共签与 `android.uid.system`（专供吉利公签车机无线连接），`mobile` 模块保持无 `sharedUserId` 的普通 UID 兼容包。
+
+5. **E02 车机芯片极致性能与闪存防磨损红线**：
+   - 视频与 360 相机流一律走硬件零拷贝（`MediaCodec` 直出 `SurfaceView` / `Presentation`，`CAMERA_ID_AVM` 仅走 `GL_TEXTURE_EXTERNAL_OES` 顶点 UV 裁剪，严禁 `Bitmap` / `glReadPixels` CPU 像素拷贝）。
+   - Android 9 界面严禁使用实时动态高斯模糊（改用预烘焙多层半透明纹理与局部 `drawWithCache` 绘制隔离）；VHAL 与传感器严禁定时轮询（一律 `ON_CHANGE` 或 `≤10Hz` 事件回调加死区过滤）；音频 C++ DSP 渲染线程严禁运行期 Java GC 分配。
+   - 保护车机内置 eMMC 闪存寿命，日常运行日志与传感器高频流仅驻留内存环形缓冲区（`≤512 KB`），仅在行程驻车结账或用户手动导出诊断时原子落盘。
