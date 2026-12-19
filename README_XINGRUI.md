@@ -15,3 +15,4 @@
 
 1. 推送代码到 `master`：GitHub Actions 自动运行单测、Lint 并产出已签名调试 APK（Actions Artifacts）。
 2. 打标签发版（如 `git tag v0.1.0 && git push origin v0.1.0`）：自动编译签名并上传 Release APK，车机内点击「检查更新」即可原地覆盖升级。
+3. 电脑端 WiFi ADB 快捷拉包安装：在 `xingrui-carplay-tool` 目录运行 `./adb_push.sh install-latest <车机IP>:5555`。
