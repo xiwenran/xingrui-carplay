@@ -1,10 +1,10 @@
 # 星瑞 CarPlay（xingrui-carplay）项目规范
 
-2025 款吉利星瑞东方曜昆仑版（E02 芯片 / `IHU623G` / Flyme Auto / Android 9）自维护轻量无线 CarPlay 客户端，复刻自上游 `shilapi/xcertplay`。
+2025 款吉利星瑞东方曜 1.5TD 昆仑版（亿咖通 E02 芯片 / `IHU623G` / Flyme Auto / Android 9 API 28）独立维护的全栈无线 CarPlay 与原生座舱融合系统（包名 `com.xili.xingrui.carplay`）。本项目起源于 `shilapi/xcertplay`，现已完全解绑上游演进，可直接深度定制包括 `shared/` 音视频协议核在内的全部模块。
 
 ## 项目坐标
 
-- **定位与仓库映射**：`~/xingrui-carplay/` ↔ GitHub `xiwenran/xingrui-carplay`（上游 `shilapi/xcertplay`）
+- **定位与仓库映射**：`~/xingrui-carplay/` ↔ GitHub `xiwenran/xingrui-carplay`（完全独立维护，不再迁就上游目录约束）
 - **唯一进度真源与总体方案**：`docs/roadmap.md`（进度与里程碑）、`docs/master-plan.md`（完整产品架构与 E02 芯片性能优化规范）
 - **Obsidian 常青操作指南**：`~/Obsidian/PersonalWiki/操作/25款吉利星瑞昆仑版无盒子CarPlay安装与工具指南.md`
 - **本机配套制盘与实车诊断档案**：`~/乱七八糟/xingrui-carplay-tool/`（实车 VHAL 与硬件真值见 `probes/`）
@@ -12,26 +12,26 @@
 
 ## 项目专属安全红线（违反即阻断）
 
-1. **燃油车 12V 电瓶零待机消耗红线**：
-   - 严禁新增或持有阻止车机休眠的 `PARTIAL_WAKE_LOCK` / 屏幕常亮锁（投屏活动期仅跟随前台窗口生命周期）。
-   - 严禁注册锁车熄火后继续驻留的后台录像、轮询、守护进程或定时唤醒任务。
-   - 所有传感器、VHAL `CarPropertyManager`、相机预览（AVM/EVS）订阅必须在界面可见且处于前台时按需绑定，收到 `onStop` / 息屏 / 断开事件时立即注销释放，确保熄火待机电流增量为 0。
+1. **燃油车 12V 电瓶零待机消耗红线（严格区分「通电后台态」与「熄火休眠态」）**：
+   - 必须彻底移除 `shared/` 历史遗留的 `WAKE_LOCK` 权限声明与后台常驻锁，严禁持有阻止车机进入 STR（Suspend-To-RAM）深度休眠的锁或注册 `AlarmManager` 定时唤醒。
+   - **通电期退后台 / 手动关屏态**：车机仍处于点火或熄火未开主驾门的通电窗口（`AVNOFF` 仅关背光），仅冻结 UI 渲染帧循环与相机预览，按需保留当前音频播放或局域网记录仪查看服务。
+   - **真实熄火断电休眠态（`ecarx.intent.action.power.STRMODE` / 主驾开门下电）**：必须在 **100ms 内**彻底关闭 `LocalOnlyHotspot`、`WifiLock`、`CarPlayMediaSessionService`、全量 VHAL/传感器回调及相机句柄，确保锁车后待机电流增量为 `0 mA`。
 
 2. **车机系统分区与质保 OTA 红线**：
    - 严禁修改、重打包或写入车机 `/system`、`/vendor`、`/oem`、`/boot` 分区，严禁物理删除或卸载任何原车预装应用。
-   - 严禁调用写系统全局网络转发或持久底层系统属性的危险开关（如改写 `Settings.Global.tether_offload_disabled` 或刷写 MCU/TBOX）。
+   - 严禁改写系统全局网络转发或持久底层系统属性（如 `Settings.Global.tether_offload_disabled` 或刷写 MCU/TBOX）。
 
-3. **车控写操作（VHAL / AdaptAPI）闸门**：
-   - 传感器与车身状态（车速、转向灯、大灯、档位、车门、油温、雷达等）一律只读访问，禁止向动力、转向、制动或 ADAS 域发送任何写指令。
-   - 空调与座椅通风/加热等舒适域写操作，必须仅由用户手指显式点击或已绑定的单次快捷动作触发，强制配备 ≥300ms 防抖与物理安全上下限硬限幅（如温度 `16.0°C–32.0°C`、风量与座椅档位合法区间），禁止后台循环刷写 CAN/VHAL 总线。
-   - E02 车机芯片算力有限，禁止在车机 CPU/GPU 上对 360 环视视频流运行实时 AI 视觉检测；盲区或车轮辅助画面仅允许零算力 OpenGL 纹理区域裁剪，且收起小窗时立即关闭相机句柄。
+3. **车控写操作（VHAL / AdaptAPI）闸门与硬互锁**：
+   - 转向、制动、油门、转向灯及 ADAS 域信号一律只读，严禁发送任何写指令。
+   - **驾驶模式（经济 / 舒适 / 运动 / 智能）单一枚举白名单例外**：仅在 `v0.2` 实车采样确认原车设置对应的唯一模式属性 ID 与 4 个官方整数枚举值后，允许通过白名单硬锁发送该单一枚举切换指令（支持手动点按及用户在设置中显式开启的「上车自动切默认驾驶模式」，配 `≥1000ms` 防抖），严禁触碰除此之外的任何动力/变速箱参数。
+   - **舒适域手动与受控场景联动闸门**：空调、除雾、内外循环、座椅通风/加热、车窗/天窗/儿童锁、雾灯写操作，仅允许由「用户显式交互」或「用户在设置中主动开启的状态跃迁单次场景规则（如上车初始冷暖、副驾落座/离座状态切换、车速跨过 20km/h 阈值切循环）」触发；所有写操作强制配备 `≥300ms` 节流防抖、冷却时间与物理安全上下限硬限幅，严禁后台循环重发刷写 CAN 总线。
+   - **电动座椅移动三重硬件级硬锁**：任何座椅自动移动（记忆归位 / 午休半躺 / 下车礼宾）必须同时满足 ① `CURRENT_GEAR == GEAR_PARK`、② `PERF_VEHICLE_SPEED == 0.0f`（且数据时间戳新鲜度 `< 500ms`）、③ 位置传感器 `SEAT_*_POS` 实测回读有效（若传感器不支持位置回读则严禁使用盲定时 `MOVE`）；移动途中一旦检测到车速非零、档位离开 P 档、原车座椅实体键动作或屏幕任意点击，立即发送停止指令熔断。
 
-4. **密钥证书隔离与薄层架构引导**：
+4. **密钥证书隔离与本地高危接口防越权红线**：
    - 严禁将任何 MFi 证书（`certificate.p7b`、`identity.pk8`）、签名密钥（`*.jks`、`*.p12`、`*.pk8`、`*.pem`）提交入库。
-   - 保持上游 `shared/` 协议与媒体核心目录零业务侵入，星瑞专属预设、车控、UI 与升级逻辑统一收敛在 `common/src/main/java/com/shilapi/xcertplay/xingrui/` 薄层内，保障后续合并 `upstream/master` 顺畅。
-   - `automotive` 模块固定使用 AOSP `platform` 共签与 `android.uid.system`（专供吉利公签车机无线连接），`mobile` 模块保持无 `sharedUserId` 的普通 UID 兼容包。
+   - `automotive` 模块使用公开 AOSP `platform` 签名（`test-keys` 无防伪能力）与 `android.uid.system`：因此局域网 APK 升级接口必须强制校验 **「车机端单次高熵随机 Token ＋ 车机屏幕弹窗人工点一次确认（展示版本与 SHA-256）」** 后才允许调用 `PackageInstaller`，严禁无令牌无确认盲装；局域网记录仪 HTTP 服务必须执行 `canonicalPath` 路径锁死与媒体后缀只读白名单；在线更新仅走 GitHub 官方 `https:443` 域名并强制校验 SHA-256。
 
 5. **E02 车机芯片极致性能与闪存防磨损红线**：
-   - 视频与 360 相机流一律走硬件零拷贝（`MediaCodec` 直出 `SurfaceView` / `Presentation`，`CAMERA_ID_AVM` 仅走 `GL_TEXTURE_EXTERNAL_OES` 顶点 UV 裁剪，严禁 `Bitmap` / `glReadPixels` CPU 像素拷贝）。
-   - Android 9 界面严禁使用实时动态高斯模糊（改用预烘焙多层半透明纹理与局部 `drawWithCache` 绘制隔离）；VHAL 与传感器严禁定时轮询（一律 `ON_CHANGE` 或 `≤10Hz` 事件回调加死区过滤）；音频 C++ DSP 渲染线程严禁运行期 Java GC 分配。
-   - 保护车机内置 eMMC 闪存寿命，日常运行日志与传感器高频流仅驻留内存环形缓冲区（`≤512 KB`），仅在行程驻车结账或用户手动导出诊断时原子落盘。
+   - 视频与 360 相机流一律走硬件零拷贝（`MediaCodec` 直出 `SurfaceView`；`CAMERA_ID_AVM` 走 `GL_TEXTURE_EXTERNAL_OES` GPU 顶点 UV 裁剪或预编译鱼眼标定网格着色器，严禁 `Bitmap` / `glReadPixels` CPU 像素拷贝）。
+   - Android 9 界面严禁使用实时动态高斯模糊（改用预烘焙多层半透明纹理与 `drawWithCache` 局部重组隔离）；清除 `shared/` 内遗留的 200ms 传感器轮询与每包音频 `ByteArray` 分配，统一改为事件回调（`ON_CHANGE` / `≤10Hz` 死区过滤）与 C++ NEON 0-GC 原生音频管线。
+   - 彻底关闭 `shared/` 原有 30MB 持续刷盘会话日志，日常日志仅驻留 `≤512 KB` 内存环形缓冲区，仅在行程驻车结账或用户手动导出诊断时原子落盘，保护车机 eMMC 闪存寿命。
