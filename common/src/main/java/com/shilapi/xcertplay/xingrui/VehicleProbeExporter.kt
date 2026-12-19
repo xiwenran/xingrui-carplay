@@ -186,7 +186,9 @@ object VehicleProbeExporter {
         appendLine("[3. 音频输入/输出设备]")
         val audioManager = activity.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         if (audioManager != null) {
-            audioManager.getDevices(AudioManager.GET_DEVICES_ALL).forEach { dev ->
+            audioManager.getDevices(
+                AudioManager.GET_DEVICES_INPUTS or AudioManager.GET_DEVICES_OUTPUTS,
+            ).forEach { dev ->
                 val dir = if (dev.isSink) "OUT" else "IN"
                 val rates = dev.sampleRates.joinToString(",")
                 appendLine("- [$dir] id=${dev.id} type=${audioDeviceTypeName(dev.type)} name=${dev.productName} rates=[$rates]")
