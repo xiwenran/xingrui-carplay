@@ -9,6 +9,8 @@ import android.os.Build
 import android.os.Environment
 import android.os.StatFs
 import android.view.WindowManager
+import com.shilapi.xcertplay.vehicle.AndroidCarPropertyBackend
+import com.shilapi.xcertplay.vehicle.profile.PropertyDescriptor
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -16,7 +18,7 @@ import java.util.Locale
 
 /**
  * 车机内「一键导出星瑞车机档案到 U 盘」纯只读采集器。
- * 零写入任何系统属性，仅采集屏幕可用尺寸、系统属性、音频设备与上游 CarProperty 可见诊断，
+ * 零写入任何系统属性或车控接口，仅采集屏幕可用尺寸、系统属性、音频设备以及实车 VHAL 属性目录，
  * 优先写入已挂载 U 盘根目录，并在 /sdcard/Download 保留一份副本。
  */
 object VehicleProbeExporter {
@@ -29,7 +31,6 @@ object VehicleProbeExporter {
 
     fun detectWritableUsbDir(context: Context): File? {
         val candidates = linkedSetOf<File>()
-        // 1. Android 标准外置存储挂载路径（过滤内置主存储）
         val primaryPath = runCatching {
             @Suppress("DEPRECATION")
             Environment.getExternalStorageDirectory().canonicalPath
@@ -42,7 +43,6 @@ object VehicleProbeExporter {
             }
         }
 
-        // 2. 常见车机 Android 9 U 盘挂载根目录（/storage/*, /mnt/media_rw/*, /mnt/usb*）
         listOf("/storage", "/mnt/media_rw", "/mnt").forEach { base ->
             val baseDir = File(base)
             baseDir.listFiles()?.forEach { child ->
@@ -83,15 +83,23 @@ object VehicleProbeExporter {
         return null
     }
 
+    /** 必须在后台线程调用：包含实车 CarPropertyService 只读枚举（最长等待 1.2s）。 */
     fun export(
         activity: Activity,
-        vehicleDiagnosticsText: String?,
+        extraVehicleDiagnosticsText: String?,
         currentWidthPx: Int,
         currentHeightPx: Int,
     ): ExportResult {
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val fileName = "xingrui_probe_$timestamp.txt"
-        val report = buildReport(activity, vehicleDiagnosticsText, currentWidthPx, currentHeightPx)
+        val vhalCatalogReport = probeVhalCatalogReadOnly(activity.applicationContext)
+        val report = buildReport(
+            activity = activity,
+            vhalCatalogReport = vhalCatalogReport,
+            extraVehicleDiagnosticsText = extraVehicleDiagnosticsText,
+            currentWidthPx = currentWidthPx,
+            currentHeightPx = currentHeightPx,
+        )
 
         var usbWritten: File? = null
         var downloadWritten: File? = null
@@ -114,7 +122,6 @@ object VehicleProbeExporter {
             target.writeText(report, Charsets.UTF_8)
             downloadWritten = target
         }.onFailure { err ->
-            // 若无公共 Download 写权限，回退写入应用专属外部目录保证不丢档案
             runCatching {
                 val fallbackDir = activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
                     ?: activity.filesDir
@@ -144,9 +151,75 @@ object VehicleProbeExporter {
         )
     }
 
+    /**
+     * 独立直连 Android CarPropertyService 做一次性只读属性枚举，
+     * 专门用于确认吉利星瑞实车暴露的空调 / 车身 / Vendor VHAL 属性清单。
+     */
+    private fun probeVhalCatalogReadOnly(appContext: Context): String = buildString {
+        val backend = AndroidCarPropertyBackend(appContext)
+        try {
+            val started = backend.connect()
+            if (!started) {
+                appendLine("CarPropertyService 连接未启动: ${backend.availabilityReason ?: "unknown"}")
+                return@buildString
+            }
+            val deadline = System.currentTimeMillis() + 1200L
+            while (!backend.isConnected && System.currentTimeMillis() < deadline) {
+                runCatching { Thread.sleep(100L) }
+            }
+            if (!backend.isConnected) {
+                appendLine("等待 CarPropertyService 超时: ${backend.availabilityReason ?: "not connected"}")
+                return@buildString
+            }
+            val catalog = backend.discoverProperties()
+            if (catalog.error != null) {
+                appendLine("枚举备注: ${catalog.error}")
+            }
+            appendLine("可见 VHAL 属性总数: ${catalog.properties.size}")
+            if (catalog.properties.isEmpty()) return@buildString
+
+            val interesting = catalog.properties.filter(::isInterestingVehicleProperty)
+            appendLine()
+            appendLine("--- 重点车控 / 空调 / 厂商扩展属性 (${interesting.size} 项) ---")
+            interesting.forEach { prop -> appendLine(formatPropertyLine(prop)) }
+
+            appendLine()
+            appendLine("--- 全量可见 VHAL 属性目录 (最多列出 500 项) ---")
+            catalog.properties.take(500).forEach { prop -> appendLine(formatPropertyLine(prop)) }
+        } catch (err: Throwable) {
+            appendLine("VHAL 枚举异常: ${err.javaClass.simpleName}: ${err.message}")
+        } finally {
+            runCatching { backend.close() }
+        }
+    }
+
+    private fun isInterestingVehicleProperty(prop: PropertyDescriptor): Boolean {
+        val isVendor = (prop.propertyId ushr 28) == 0x2
+        if (isVendor) return true
+        val joined = prop.names.joinToString(",").uppercase(Locale.US)
+        return listOf(
+            "HVAC", "TEMP", "FAN", "AC_", "AIR", "SEAT", "DEFROST",
+            "NIGHT", "BRIGHT", "GEAR", "SPEED", "STEER", "DOOR", "WINDOW", "WHEEL",
+        ).any { it in joined }
+    }
+
+    private fun formatPropertyLine(prop: PropertyDescriptor): String {
+        val hex = String.format(Locale.US, "0x%08X", prop.propertyId)
+        val names = prop.names.takeIf { it.isNotEmpty() }?.joinToString("|") ?: "VENDOR_OR_UNNAMED"
+        val areas = prop.areas.joinToString(",") { String.format(Locale.US, "0x%X", it) }
+        val access = when (prop.access) {
+            1 -> "R"
+            2 -> "W"
+            3 -> "RW"
+            else -> "A${prop.access}"
+        }
+        return "- $hex [$access] ${prop.type} areas=[$areas] $names"
+    }
+
     private fun buildReport(
         activity: Activity,
-        vehicleDiagnosticsText: String?,
+        vhalCatalogReport: String,
+        extraVehicleDiagnosticsText: String?,
         currentWidthPx: Int,
         currentHeightPx: Int,
     ): String = buildString {
@@ -208,11 +281,13 @@ object VehicleProbeExporter {
         appendLine("检测到的可写 U 盘: ${usb?.absolutePath ?: "无"}")
         appendLine()
 
-        appendLine("[5. Android Car / VHAL 可见车辆属性诊断]")
-        if (vehicleDiagnosticsText.isNullOrBlank()) {
-            appendLine("(当前未采集到 CarProperty 诊断文本，可在“高级设置 -> 车辆”开启诊断采样后再导出)")
-        } else {
-            appendLine(vehicleDiagnosticsText.trim())
+        appendLine("[5. Android Car / VHAL 实车只读属性枚举]")
+        appendLine(vhalCatalogReport.trim())
+
+        if (!extraVehicleDiagnosticsText.isNullOrBlank()) {
+            appendLine()
+            appendLine("[6. 上游车辆信号配置快照]")
+            appendLine(extraVehicleDiagnosticsText.trim())
         }
     }
 

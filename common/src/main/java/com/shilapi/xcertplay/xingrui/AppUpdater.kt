@@ -12,17 +12,31 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
+import java.util.Locale
 
 /**
  * 极简纯标准库在线升级器（零新增第三方依赖）。
  * 仅请求 GitHub xiwenran/xingrui-carplay 的最新 Release，支持国内 HTTPS 镜像加速与自动回退直连，
- * 下载完成后通过 FileProvider 拉起系统安装器覆盖升级。
+ * 所有网络请求强制 HTTPS 域名白名单并逐跳校验重定向，下载完成后经路径边界检查再拉起系统安装器。
  */
 object AppUpdater {
     private const val REPO = "xiwenran/xingrui-carplay"
     private const val RELEASE_API = "https://api.github.com/repos/$REPO/releases/latest"
     private const val CN_MIRROR_PREFIX = "https://gh-proxy.com/"
+    private const val MAX_REDIRECTS = 5
+
+    private val ALLOWED_GITHUB_HOSTS = setOf(
+        "api.github.com",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    )
+
+    private val ALLOWED_MIRROR_HOSTS = setOf(
+        "gh-proxy.com",
+    )
 
     data class ReleaseInfo(
         val tagName: String,
@@ -38,6 +52,11 @@ object AppUpdater {
         data class Available(val release: ReleaseInfo) : CheckOutcome()
         data class UpToDate(val currentVersion: String) : CheckOutcome()
         data class Failed(val message: String) : CheckOutcome()
+    }
+
+    sealed class InstallOutcome {
+        data object InstallerLaunched : InstallOutcome()
+        data object NeedsInstallPermission : InstallOutcome()
     }
 
     fun currentVersionName(context: Context): String = runCatching {
@@ -63,17 +82,17 @@ object AppUpdater {
                 var chosenSize = 0L
 
                 if (assets != null) {
-                    // 优先选 automotive release APK，其次任意 .apk
+                    // 优先选 automotive APK，其次任意合法 GitHub .apk
                     for (i in 0 until assets.length()) {
                         val item = assets.optJSONObject(i) ?: continue
                         val name = item.optString("name")
                         val url = item.optString("browser_download_url")
-                        if (!name.endsWith(".apk", ignoreCase = true) || !url.startsWith("https://")) {
+                        if (!name.endsWith(".apk", ignoreCase = true) || !isAllowedUpdateUrl(url)) {
                             continue
                         }
                         val isPreferred = name.contains("automotive", ignoreCase = true)
                         if (chosenUrl.isEmpty() || isPreferred) {
-                            chosenName = name
+                            chosenName = sanitizeApkFileName(name)
                             chosenUrl = url
                             chosenSize = item.optLong("size", 0L)
                             if (isPreferred) break
@@ -86,7 +105,7 @@ object AppUpdater {
                     return@withContext CheckOutcome.UpToDate(current)
                 }
                 if (chosenUrl.isEmpty()) {
-                    return@withContext CheckOutcome.Failed("发现新版本 $tag，但该 Release 下未找到 APK 文件")
+                    return@withContext CheckOutcome.Failed("发现新版本 $tag，但该 Release 下未找到可信 APK 文件")
                 }
                 CheckOutcome.Available(
                     ReleaseInfo(
@@ -114,11 +133,26 @@ object AppUpdater {
         release: ReleaseInfo,
         useCnMirror: Boolean,
         onProgress: (Int) -> Unit,
-    ): Result<Unit> = withContext(Dispatchers.IO) {
+    ): Result<InstallOutcome> = withContext(Dispatchers.IO) {
         runCatching {
+            check(isAllowedUpdateUrl(release.downloadUrl)) { "下载地址不在可信域名白名单内" }
+
+            // 若系统尚未允许本应用安装未知来源 APK，先引导授权，避免下载完发生弹窗撞车
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                !context.packageManager.canRequestPackageInstalls()
+            ) {
+                withContext(Dispatchers.Main) {
+                    openUnknownSourcesSettings(context)
+                }
+                return@runCatching InstallOutcome.NeedsInstallPermission
+            }
+
             val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
+            val safeName = sanitizeApkFileName(release.apkName)
             val tempFile = File(updatesDir, "update.apk.part")
-            val finalFile = File(updatesDir, release.apkName.ifBlank { "xingrui-carplay-update.apk" })
+            val finalFile = File(updatesDir, safeName)
+            val baseCanonical = updatesDir.canonicalPath + File.separator
+            check(finalFile.canonicalPath.startsWith(baseCanonical)) { "非法的更新文件路径" }
 
             val urls = buildList {
                 if (useCnMirror) add("$CN_MIRROR_PREFIX${release.downloadUrl}")
@@ -128,7 +162,7 @@ object AppUpdater {
             var downloaded = false
             var lastError: Throwable? = null
             for (url in urls) {
-                if (!url.startsWith("https://")) continue
+                if (!isAllowedUpdateUrl(url)) continue
                 try {
                     downloadFile(url, tempFile, release.sizeBytes, onProgress)
                     downloaded = true
@@ -154,15 +188,20 @@ object AppUpdater {
         }
     }
 
-    private fun launchApkInstaller(context: Context, apkFile: File) {
+    private fun openUnknownSourcesSettings(context: Context) {
+        val permIntent = Intent(
+            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+            Uri.parse("package:${context.packageName}"),
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { context.startActivity(permIntent) }
+    }
+
+    private fun launchApkInstaller(context: Context, apkFile: File): InstallOutcome {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !context.packageManager.canRequestPackageInstalls()
         ) {
-            val permIntent = Intent(
-                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${context.packageName}"),
-            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            runCatching { context.startActivity(permIntent) }
+            openUnknownSourcesSettings(context)
+            return InstallOutcome.NeedsInstallPermission
         }
         val authority = "${context.packageName}.fileprovider"
         val apkUri = FileProvider.getUriForFile(context, authority, apkFile)
@@ -172,10 +211,10 @@ object AppUpdater {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(intent)
+        return InstallOutcome.InstallerLaunched
     }
 
     private fun fetchTextWithFallback(useCnMirror: Boolean): String {
-        // GitHub Releases JSON 仅几 KB，直连 api.github.com 最稳；gh-proxy 仅用于下方大体积 APK 下载加速
         val urls = buildList {
             add(RELEASE_API)
             if (useCnMirror) add("$CN_MIRROR_PREFIX$RELEASE_API")
@@ -183,13 +222,12 @@ object AppUpdater {
         var lastError: Throwable? = null
         for (url in urls) {
             try {
-                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 10_000
-                    readTimeout = 15_000
-                    instanceFollowRedirects = true
-                    setRequestProperty("Accept", "application/vnd.github+json")
-                    setRequestProperty("User-Agent", "XingruiCarPlay-Updater")
-                }
+                val conn = openValidatedConnection(
+                    initialUrl = url,
+                    connectTimeoutMs = 10_000,
+                    readTimeoutMs = 15_000,
+                    accept = "application/vnd.github+json",
+                )
                 try {
                     val code = conn.responseCode
                     if (code in 200..299) {
@@ -212,12 +250,12 @@ object AppUpdater {
         expectedSize: Long,
         onProgress: (Int) -> Unit,
     ) {
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            readTimeout = 60_000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "XingruiCarPlay-Updater")
-        }
+        val conn = openValidatedConnection(
+            initialUrl = url,
+            connectTimeoutMs = 15_000,
+            readTimeoutMs = 60_000,
+            accept = null,
+        )
         try {
             val code = conn.responseCode
             check(code in 200..299) { "下载失败（HTTP $code）" }
@@ -247,6 +285,64 @@ object AppUpdater {
         } finally {
             conn.disconnect()
         }
+    }
+
+    /**
+     * 手动跟随 HTTP 重定向，确保每一跳都严格满足 HTTPS:443 与域名白名单校验。
+     */
+    private fun openValidatedConnection(
+        initialUrl: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        accept: String?,
+    ): HttpURLConnection {
+        var currentUrl = initialUrl
+        repeat(MAX_REDIRECTS + 1) { hop ->
+            check(isAllowedUpdateUrl(currentUrl)) { "拦截不受信任的更新地址" }
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "XingruiCarPlay-Updater")
+                if (accept != null) setRequestProperty("Accept", accept)
+            }
+            val code = conn.responseCode
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                check(!location.isNullOrBlank()) { "重定向缺少目标地址" }
+                check(hop < MAX_REDIRECTS) { "更新地址重定向次数过多" }
+                currentUrl = URI(currentUrl).resolve(location).toString()
+            } else {
+                return conn
+            }
+        }
+        throw IllegalStateException("更新地址重定向次数过多")
+    }
+
+    internal fun isAllowedUpdateUrl(rawUrl: String): Boolean {
+        val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return false
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        if (uri.port != -1 && uri.port != 443) return false
+        val host = uri.host?.lowercase(Locale.US) ?: return false
+        if (host in ALLOWED_GITHUB_HOSTS) return true
+        if (host in ALLOWED_MIRROR_HOSTS) {
+            val embedded = rawUrl.trim().removePrefix(CN_MIRROR_PREFIX)
+            val targetUri = runCatching { URI(embedded) }.getOrNull() ?: return false
+            val targetHost = targetUri.host?.lowercase(Locale.US) ?: return false
+            return targetUri.scheme.equals("https", ignoreCase = true) &&
+                (targetUri.port == -1 || targetUri.port == 443) &&
+                targetHost in ALLOWED_GITHUB_HOSTS
+        }
+        return false
+    }
+
+    internal fun sanitizeApkFileName(raw: String): String {
+        val leaf = File(raw.replace('\\', '/')).name
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .trimStart('.')
+        if (leaf.isBlank() || leaf == ".apk") return "xingrui-carplay-update.apk"
+        return if (leaf.endsWith(".apk", ignoreCase = true)) leaf else "$leaf.apk"
     }
 
     internal fun compareSemver(a: String, b: String): Int {

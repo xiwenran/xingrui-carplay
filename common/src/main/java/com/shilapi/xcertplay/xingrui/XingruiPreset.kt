@@ -1,6 +1,7 @@
 package com.shilapi.xcertplay.xingrui
 
 import android.content.Context
+import android.net.Uri
 import android.os.Environment
 import androidx.core.content.FileProvider
 import com.shilapi.xcertplay.AirPlayPersistence
@@ -62,13 +63,18 @@ object XingruiPreset {
     }
 
     /**
-     * 若用户尚未绑定本地 MFi 证书，自动查找 /sdcard/Download/mfi/{certificate.p7b, identity.pk8}
-     * 并通过应用内 FileProvider 封装为标准 content:// URI，零侵入满足上游 CarPlayRuntimeConfig 校验。
+     * 若用户尚未绑定本地 MFi 证书（或旧 URI 已失效），自动查找
+     * /sdcard/Download/mfi/{certificate.p7b, identity.pk8} 并通过应用内 FileProvider
+     * 封装为标准 content:// URI，零侵入满足上游 CarPlayRuntimeConfig 校验。
      */
     fun autoBindDownloadMfiIfMissing(context: Context): Boolean {
+        val currentTarget = AirPlayPersistence.loadMfiTarget(context)
         val existingCert = AirPlayPersistence.loadLocalMfiCertificateUri(context)
         val existingKey = AirPlayPersistence.loadLocalMfiPrivateKeyUri(context)
-        if (existingCert.startsWith("content://") && existingKey.startsWith("content://")) {
+        if (currentTarget == MfiTarget.LOCAL_FILES &&
+            isContentUriReadable(context, existingCert) &&
+            isContentUriReadable(context, existingKey)
+        ) {
             return true
         }
         val mfiDir = defaultDownloadMfiDir() ?: return false
@@ -85,6 +91,13 @@ object XingruiPreset {
             AirPlayPersistence.saveLocalMfiCertificateUri(context, certUri)
             AirPlayPersistence.saveLocalMfiPrivateKeyUri(context, keyUri)
             true
+        }.getOrDefault(false)
+    }
+
+    fun isContentUriReadable(context: Context, rawUri: String): Boolean {
+        if (!rawUri.startsWith("content://")) return false
+        return runCatching {
+            context.contentResolver.openInputStream(Uri.parse(rawUri))?.use { true } ?: false
         }.getOrDefault(false)
     }
 

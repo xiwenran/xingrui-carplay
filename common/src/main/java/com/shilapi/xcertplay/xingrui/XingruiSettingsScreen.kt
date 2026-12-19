@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -43,6 +44,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.shilapi.xcertplay.ScreenLogLine
@@ -150,8 +152,8 @@ private fun paletteFor(darkMode: Boolean): XingruiPalette = if (darkMode) {
 }
 
 /**
- * 25 款星瑞专属苹果圆角分组设置页（v0.5 视觉基线）：
- * 紧凑左栏 3 分区 + 无硬边框圆角分组列表 + 零废话小字 + 底部保留进入完整原版高级设置入口。
+ * 25 款星瑞专属苹果圆角分组设置页（v0.5 视觉基线 + 响应式防裁切适配）：
+ * 自适应紧凑左栏（支持纵向滚动防底部裁切）+ 无硬边框圆角分组列表 + 底部保留进入完整原版高级设置入口。
  */
 @Composable
 fun XingruiSettingsScreen(
@@ -159,215 +161,245 @@ fun XingruiSettingsScreen(
     actions: XingruiSettingsActions,
     modifier: Modifier = Modifier,
 ) {
-    val palette = remember(state.darkMode) { paletteFor(state.darkMode) }
-    val bgRes = if (state.darkMode) R.drawable.bg_xingrui_dark else R.drawable.bg_xingrui_light
-    var selectedTab by remember { mutableStateOf(XingruiSettingsTab.DISPLAY) }
-    var showLogsDialog by remember { mutableStateOf(false) }
+    ProvideXingruiDensity {
+        val palette = remember(state.darkMode) { paletteFor(state.darkMode) }
+        val bgRes = if (state.darkMode) R.drawable.bg_xingrui_dark else R.drawable.bg_xingrui_light
+        var selectedTab by remember { mutableStateOf(XingruiSettingsTab.DISPLAY) }
+        var showLogsDialog by remember { mutableStateOf(false) }
 
-    Box(modifier.fillMaxSize()) {
-        Image(
-            painter = painterResource(bgRes),
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize(),
-        )
+        Box(modifier.fillMaxSize()) {
+            Image(
+                painter = painterResource(bgRes),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
 
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.safeDrawing)
-                .padding(horizontal = 24.dp, vertical = 18.dp),
-            horizontalArrangement = Arrangement.spacedBy(20.dp),
-        ) {
-            // 左侧紧凑通栏导航
-            Column(
+            BoxWithConstraints(
                 modifier = Modifier
-                    .width(248.dp)
-                    .fillMaxHeight()
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(palette.railBg)
-                    .padding(horizontal = 14.dp, vertical = 18.dp),
+                    .fillMaxSize()
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
             ) {
+                val railWidth = (maxWidth * 0.26f).coerceIn(184.dp, 240.dp)
+                val compactSeg = maxWidth < 760.dp
+
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable(onClick = actions.onCloseAndApply)
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    LvIcon(R.drawable.ic_ms_arrow_back, tint = palette.textPrimary, size = 18.dp)
-                    Text(
-                        text = "保存并返回",
-                        color = palette.textPrimary,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-
-                Spacer(Modifier.height(14.dp))
-
-                XingruiSettingsTab.entries.forEach { tab ->
-                    val active = tab == selectedTab
-                    Row(
+                    // 左侧紧凑通栏导航（可滚动，确保小高度下底部入口永不被裁切）
+                    Column(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .height(46.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (active) palette.railActiveBg else Color.Transparent)
-                            .clickable { selectedTab = tab }
-                            .padding(horizontal = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(11.dp),
+                            .width(railWidth)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(palette.railBg)
+                            .padding(horizontal = 12.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        LvIcon(
-                            icon = tab.icon,
-                            tint = if (active) palette.textPrimary else palette.textSecondary,
-                            size = 18.dp,
-                        )
-                        Text(
-                            text = tab.title,
-                            color = if (active) palette.textPrimary else palette.textSecondary,
-                            fontSize = 15.sp,
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                        )
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .verticalScroll(rememberScrollState()),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable(onClick = actions.onCloseAndApply)
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                LvIcon(R.drawable.ic_ms_arrow_back, tint = palette.textPrimary, size = 18.dp)
+                                Text(
+                                    text = "保存并返回",
+                                    color = palette.textPrimary,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+
+                            Spacer(Modifier.height(10.dp))
+
+                            XingruiSettingsTab.entries.forEach { tab ->
+                                val active = tab == selectedTab
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(44.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(if (active) palette.railActiveBg else Color.Transparent)
+                                        .clickable { selectedTab = tab }
+                                        .padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    LvIcon(
+                                        icon = tab.icon,
+                                        tint = if (active) palette.textPrimary else palette.textSecondary,
+                                        size = 18.dp,
+                                    )
+                                    Text(
+                                        text = tab.title,
+                                        color = if (active) palette.textPrimary else palette.textSecondary,
+                                        fontSize = 15.sp,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Spacer(Modifier.height(4.dp))
+                            }
+                        }
+
+                        Column {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable(onClick = actions.onOpenAdvancedUpstreamSettings)
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "完整高级设置",
+                                    color = palette.textSecondary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                LvIcon(R.drawable.ic_ms_chevron_right, tint = palette.textMuted, size = 16.dp)
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "v${state.versionName}",
+                                    color = palette.textMuted,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                )
+                                Text(
+                                    text = "取消",
+                                    color = palette.textMuted,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable(onClick = actions.onDiscard)
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
                     }
-                    Spacer(Modifier.height(4.dp))
-                }
 
-                Spacer(Modifier.weight(1f))
+                    // 右侧苹果圆角分组列表
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        Text(
+                            text = selectedTab.title,
+                            color = palette.textPrimary,
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(start = 6.dp),
+                        )
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable(onClick = actions.onOpenAdvancedUpstreamSettings)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "完整高级设置",
-                        color = palette.textSecondary,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    LvIcon(R.drawable.ic_ms_chevron_right, tint = palette.textMuted, size = 16.dp)
-                }
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "版本 ${state.versionName}",
-                        color = palette.textMuted,
-                        fontSize = 12.sp,
-                    )
-                    Text(
-                        text = "取消",
-                        color = palette.textMuted,
-                        fontSize = 12.sp,
-                        modifier = Modifier.clickable(onClick = actions.onDiscard),
-                    )
-                }
-            }
-
-            // 右侧苹果圆角分组列表
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
-            ) {
-                Text(
-                    text = selectedTab.title,
-                    color = palette.textPrimary,
-                    fontSize = 26.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(start = 6.dp),
-                )
-
-                when (selectedTab) {
-                    XingruiSettingsTab.DISPLAY -> DisplayTabContent(state, actions, palette)
-                    XingruiSettingsTab.AUDIO -> AudioTabContent(state, actions, palette)
-                    XingruiSettingsTab.UPDATE -> UpdateTabContent(
-                        state = state,
-                        actions = actions,
-                        palette = palette,
-                        onOpenLogs = { showLogsDialog = true },
-                    )
+                        when (selectedTab) {
+                            XingruiSettingsTab.DISPLAY -> DisplayTabContent(state, actions, palette, compactSeg)
+                            XingruiSettingsTab.AUDIO -> AudioTabContent(state, actions, palette)
+                            XingruiSettingsTab.UPDATE -> UpdateTabContent(
+                                state = state,
+                                actions = actions,
+                                palette = palette,
+                                onOpenLogs = { showLogsDialog = true },
+                            )
+                        }
+                    }
                 }
             }
         }
-    }
 
-    // 在线发现新版本弹窗
-    val release = state.pendingRelease
-    if (release != null) {
-        AlertDialog(
-            onDismissRequest = actions.onDismissPendingUpdate,
-            title = { Text("发现新版本 ${release.tagName}") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(release.notes)
-                    state.downloadingProgress?.let { pct ->
-                        Text("正在下载安装包：$pct%", fontWeight = FontWeight.SemiBold)
+        // 在线发现新版本弹窗
+        val release = state.pendingRelease
+        if (release != null) {
+            AlertDialog(
+                onDismissRequest = actions.onDismissPendingUpdate,
+                title = { Text("发现新版本 ${release.tagName}") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(release.notes)
+                        state.downloadingProgress?.let { pct ->
+                            Text("正在下载安装包：$pct%", fontWeight = FontWeight.SemiBold)
+                        }
                     }
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = actions.onInstallPendingUpdate,
-                    enabled = state.downloadingProgress == null,
-                ) {
-                    Text(if (state.downloadingProgress == null) "立即更新" else "下载中…")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = actions.onDismissPendingUpdate) {
-                    Text("稍后再说")
-                }
-            },
-        )
-    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = actions.onInstallPendingUpdate,
+                        enabled = state.downloadingProgress == null,
+                    ) {
+                        Text(if (state.downloadingProgress == null) "立即更新" else "下载中…")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = actions.onDismissPendingUpdate) {
+                        Text("稍后再说")
+                    }
+                },
+            )
+        }
 
-    // 折叠的技术握手日志弹窗
-    if (showLogsDialog) {
-        AlertDialog(
-            onDismissRequest = { showLogsDialog = false },
-            title = { Text("握手调试日志") },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 320.dp)
-                        .verticalScroll(rememberScrollState()),
-                ) {
-                    val text = if (state.logLines.isEmpty()) {
-                        "暂无日志记录"
-                    } else {
-                        state.logLines.takeLast(80).joinToString("\n") { it.text }
+        // 折叠的技术握手日志弹窗
+        if (showLogsDialog) {
+            AlertDialog(
+                onDismissRequest = { showLogsDialog = false },
+                title = { Text("握手调试日志") },
+                text = {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        val text = if (state.logLines.isEmpty()) {
+                            "暂无日志记录"
+                        } else {
+                            state.logLines.takeLast(80).joinToString("\n") { it.text }
+                        }
+                        Text(
+                            text = text,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                        )
                     }
-                    Text(
-                        text = text,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showLogsDialog = false }) {
-                    Text("关闭")
-                }
-            },
-        )
+                },
+                confirmButton = {
+                    TextButton(onClick = { showLogsDialog = false }) {
+                        Text("关闭")
+                    }
+                },
+            )
+        }
     }
 }
 
@@ -376,6 +408,7 @@ private fun DisplayTabContent(
     state: XingruiSettingsState,
     actions: XingruiSettingsActions,
     palette: XingruiPalette,
+    compactSeg: Boolean,
 ) {
     SettingsSection("星瑞画面", palette) {
         SettingsSwitchRow(
@@ -391,6 +424,7 @@ private fun DisplayTabContent(
             selectedIndex = XingruiPreset.ClarityPreset.entries.indexOf(state.clarity),
             onSelected = { idx -> actions.onClarityChange(XingruiPreset.ClarityPreset.entries[idx]) },
             palette = palette,
+            compact = compactSeg,
         )
         SectionDivider(palette)
         SettingsSwitchRow(
@@ -406,6 +440,7 @@ private fun DisplayTabContent(
             selectedIndex = XingruiPreset.AppearanceMode.entries.indexOf(state.appearanceMode),
             onSelected = { idx -> actions.onAppearanceChange(XingruiPreset.AppearanceMode.entries[idx]) },
             palette = palette,
+            compact = compactSeg,
         )
         SectionDivider(palette)
         SettingsValueRow(
@@ -468,12 +503,19 @@ private fun AudioTabContent(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(54.dp)
-                .padding(horizontal = 20.dp),
+                .height(52.dp)
+                .padding(horizontal = 18.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text("麦克风增益", color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Text(
+                "麦克风增益",
+                color = palette.textPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -484,6 +526,7 @@ private fun AudioTabContent(
                     color = palette.textPrimary,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
                 )
                 StepChip("+", palette) { actions.onMicGainStep(25) }
             }
@@ -566,7 +609,8 @@ private fun SettingsSection(
             color = palette.textSecondary,
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(start = 16.dp),
+            maxLines = 1,
+            modifier = Modifier.padding(start = 14.dp),
         )
         Column(
             modifier = Modifier
@@ -582,7 +626,7 @@ private fun SettingsSection(
 @Composable
 private fun SectionDivider(palette: XingruiPalette) {
     HorizontalDivider(
-        modifier = Modifier.padding(horizontal = 20.dp),
+        modifier = Modifier.padding(horizontal = 18.dp),
         thickness = 0.8.dp,
         color = palette.divider,
     )
@@ -598,13 +642,21 @@ private fun SettingsSwitchRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(54.dp)
+            .height(52.dp)
             .clickable { onCheckedChange(!checked) }
-            .padding(horizontal = 20.dp),
+            .padding(horizontal = 18.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Text(label, color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+        Text(
+            text = label,
+            color = palette.textPrimary,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).padding(end = 12.dp),
+        )
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
@@ -626,16 +678,25 @@ private fun SettingsSegmentedRow(
     selectedIndex: Int,
     onSelected: (Int) -> Unit,
     palette: XingruiPalette,
+    compact: Boolean,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(56.dp)
-            .padding(horizontal = 20.dp),
+            .height(54.dp)
+            .padding(horizontal = 18.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Text(label, color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+        Text(
+            text = label,
+            color = palette.textPrimary,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).padding(end = 10.dp),
+        )
         Row(
             modifier = Modifier
                 .clip(RoundedCornerShape(999.dp))
@@ -647,18 +708,20 @@ private fun SettingsSegmentedRow(
                 val active = index == selectedIndex
                 Box(
                     modifier = Modifier
-                        .height(32.dp)
+                        .height(30.dp)
                         .clip(RoundedCornerShape(999.dp))
                         .background(if (active) palette.segActiveBg else Color.Transparent)
                         .clickable { onSelected(index) }
-                        .padding(horizontal = 16.dp),
+                        .padding(horizontal = if (compact) 10.dp else 14.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         text = text,
                         color = if (active) palette.segActiveText else palette.textSecondary,
-                        fontSize = 13.sp,
+                        fontSize = if (compact) 12.sp else 13.sp,
                         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
             }
@@ -677,18 +740,32 @@ private fun SettingsValueRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(54.dp)
+            .height(52.dp)
             .let { if (onClick != null) it.clickable(onClick = onClick) else it }
-            .padding(horizontal = 20.dp),
+            .padding(horizontal = 18.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Text(label, color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+        Text(
+            text = label,
+            color = palette.textPrimary,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).padding(end = 10.dp),
+        )
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(value, color = palette.textSecondary, fontSize = 14.sp)
+            Text(
+                text = value,
+                color = palette.textSecondary,
+                fontSize = 14.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             if (showChevron) {
                 LvIcon(R.drawable.ic_ms_chevron_right, tint = palette.textMuted, size = 16.dp)
             }
@@ -707,13 +784,21 @@ private fun SettingsStatusRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(54.dp)
+            .height(52.dp)
             .clickable(onClick = onClick)
-            .padding(horizontal = 20.dp),
+            .padding(horizontal = 18.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Text(label, color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+        Text(
+            text = label,
+            color = palette.textPrimary,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).padding(end = 10.dp),
+        )
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -729,6 +814,7 @@ private fun SettingsStatusRow(
                 color = if (ready) palette.textSecondary else palette.accentBlue,
                 fontSize = 14.sp,
                 fontWeight = if (ready) FontWeight.Normal else FontWeight.SemiBold,
+                maxLines = 1,
             )
         }
     }
@@ -745,9 +831,9 @@ private fun SettingsActionRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(54.dp)
+            .height(52.dp)
             .let { if (enabled) it.clickable(onClick = onClick) else it }
-            .padding(horizontal = 20.dp),
+            .padding(horizontal = 18.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -756,9 +842,18 @@ private fun SettingsActionRow(
             color = if (enabled) palette.accentBlue else palette.textMuted,
             fontSize = 15.sp,
             fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).padding(end = 10.dp),
         )
         if (trailing.isNotBlank()) {
-            Text(trailing, color = palette.textSecondary, fontSize = 13.sp)
+            Text(
+                text = trailing,
+                color = palette.textSecondary,
+                fontSize = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
