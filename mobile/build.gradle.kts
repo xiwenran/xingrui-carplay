@@ -10,11 +10,11 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.shilapi.xcertplay"
+        applicationId = "com.xili.xingrui.carplay"
         minSdk = 28
         targetSdk = 37
-        versionCode = 1402
-        versionName = "1.4.2"
+        versionCode = 100
+        versionName = "0.1.0"
         testInstrumentationRunner = "com.shilapi.xcertplay.CarPlayMediaServiceLifecycleTest"
     }
 

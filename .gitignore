@@ -30,3 +30,12 @@ mobile/debug/
 Thumbs.db
 *.log
 /.idea
+
+# Signing & MFi secrets
+.env*
+*.jks
+*.p12
+*.keystore
+*.p7b
+*.pk8
+mfi/

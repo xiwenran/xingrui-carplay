@@ -1,7 +1,7 @@
 {
   "_comment": "Optional Simplified Chinese overlay. Missing keys fall back to en.json; {name} marks a placeholder.",
   "_language": "zh-CN",
-  "app.name": "xcertplay",
+  "app.name": "星瑞 CarPlay",
   "common.back": "返回",
   "common.cancel": "取消",
   "common.choose": "选择",

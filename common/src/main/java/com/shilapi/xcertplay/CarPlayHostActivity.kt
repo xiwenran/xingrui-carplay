@@ -146,7 +146,6 @@ import com.shilapi.xcertplay.ui.components.SwitchRow
 import com.shilapi.xcertplay.ui.components.TrailingValue
 import com.shilapi.xcertplay.ui.components.tabular
 import com.shilapi.xcertplay.ui.home.HOME_SCREEN_ICONS
-import com.shilapi.xcertplay.ui.home.HomeScreen
 import com.shilapi.xcertplay.ui.home.StreamingLogOverlay
 import com.shilapi.xcertplay.ui.i18n.I18n
 import com.shilapi.xcertplay.ui.i18n.tr
@@ -180,6 +179,13 @@ import com.shilapi.xcertplay.orchestration.isManualHotspotChannelCompatible
 import com.shilapi.xcertplay.transport.Iap2IdentificationConfig
 import com.shilapi.xcertplay.transport.Iap2LocationProvider
 import com.shilapi.xcertplay.transport.UsbDeviceId
+import com.shilapi.xcertplay.xingrui.AppUpdater
+import com.shilapi.xcertplay.xingrui.VehicleProbeExporter
+import com.shilapi.xcertplay.xingrui.XingruiHomeScreen
+import com.shilapi.xcertplay.xingrui.XingruiPreset
+import com.shilapi.xcertplay.xingrui.XingruiSettingsActions
+import com.shilapi.xcertplay.xingrui.XingruiSettingsScreen
+import com.shilapi.xcertplay.xingrui.XingruiSettingsState
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
@@ -552,9 +558,26 @@ class CarPlayHostActivity : ComponentActivity() {
     private var vpnReady = false
     private var hotspotStatus by mutableStateOf(HotspotStatus(state = "off"))
     private var menuOpen by mutableStateOf(false)
+    private var xingruiAdvancedSettingsOpen by mutableStateOf(false)
+    private var xingruiAppearanceMode by mutableStateOf(XingruiPreset.AppearanceMode.SYSTEM)
+    private var xingruiCnMirrorEnabled by mutableStateOf(true)
+    private var xingruiUpdateStatus by mutableStateOf("")
+    private var xingruiCheckingUpdate by mutableStateOf(false)
+    private var xingruiDownloadingProgress by mutableStateOf<Int?>(null)
+    private var xingruiPendingRelease by mutableStateOf<AppUpdater.ReleaseInfo?>(null)
+    private var xingruiExportStatus by mutableStateOf("")
+    private val storagePermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            if (XingruiPreset.autoBindDownloadMfiIfMissing(this)) {
+                mfiTarget = AirPlayPersistence.loadMfiTarget(this)
+                localMfiCertificateUri = AirPlayPersistence.loadLocalMfiCertificateUri(this)
+                localMfiPrivateKeyUri = AirPlayPersistence.loadLocalMfiPrivateKeyUri(this)
+                Toast.makeText(this, "已自动加载 Download/mfi 本地证书", Toast.LENGTH_SHORT).show()
+            }
+        }
     private var settingsCategory by mutableStateOf<SettingsCategory?>(null)
     private var settingsTwoPane = false
-    private var darkMode = false
+    private var darkMode by mutableStateOf(false)
     private var activeAirPlaySession: AirPlaySession? = null
     private var activeScreenStreamTypes = mutableSetOf<Int>()
     private var mainStreamActive by mutableStateOf(false)
@@ -668,7 +691,11 @@ class CarPlayHostActivity : ComponentActivity() {
         advancedAudioChannelMappingSupported =
             resources.getBoolean(R.bool.config_advanced_audio_channel_mapping)
         airPlayIdentity = AirPlayPersistence.loadIdentity(this)
+        XingruiPreset.applyDefaultsIfNeeded(this)
+        xingruiAppearanceMode = XingruiPreset.loadAppearanceMode(this)
+        xingruiCnMirrorEnabled = XingruiPreset.loadCnMirrorEnabled(this)
         loadPersistedSettings()
+        requestStoragePermissionsIfNeeded()
         locationPermissionAvailable = hasFineLocationPermission()
         setContentView(buildContentView())
         applyFullscreenMode()
@@ -680,6 +707,7 @@ class CarPlayHostActivity : ComponentActivity() {
                         when {
                             safeAreaEditorActive -> closeSafeAreaEditor()
                             audioQualityOpen -> audioQualityOpen = false
+                            xingruiAdvancedSettingsOpen -> xingruiAdvancedSettingsOpen = false
                             settingsCategory != null && !settingsTwoPane -> settingsCategory = null
                             else -> cancelSettingsEdits()
                         }
@@ -3020,24 +3048,194 @@ class CarPlayHostActivity : ComponentActivity() {
         }
         val homeVisible = !mainStreamActive || homeAlpha.targetValue != 0f || homeAlpha.isRunning
         Box(Modifier.fillMaxSize()) {
+            val effectiveDark = XingruiPreset.resolveDarkMode(xingruiAppearanceMode, darkMode)
             when {
                 safeAreaEditorActive -> SafeAreaEditorChrome()
-                menuOpen -> SettingsScreen()
-                homeVisible -> HomeScreen(
-                    timeline = handshakeTimeline,
-                    revision = timelineRevision,
-                    status = connectionStatus,
+                menuOpen && xingruiAdvancedSettingsOpen -> SettingsScreen()
+                menuOpen -> XingruiSettingsOverlay(effectiveDark)
+                homeVisible -> XingruiHomeScreen(
+                    darkMode = effectiveDark,
+                    statusText = connectionStatus,
                     wireless = handshakeTimeline?.wireless ?: wirelessEnabled,
-                    debugLogs = debugLogsEnabled,
-                    logLines = screenLogs,
-                    onOpenSettings = { openSettingsMenu() },
-                    onRetry = if (reconnectExhausted) ::reconnectManually else null,
-                    // Read in the draw phase only: the fade redraws frames without recomposing.
+                    mfiReady = XingruiPreset.hasLocalMfiReady(
+                        mfiTarget,
+                        localMfiCertificateUri,
+                        localMfiPrivateKeyUri,
+                    ) || mfiTarget != MfiTarget.LOCAL_FILES,
+                    onReconnect = { reconnectManually() },
+                    onOpenSettings = {
+                        xingruiAdvancedSettingsOpen = false
+                        openSettingsMenu()
+                    },
                     modifier = Modifier.graphicsLayer { alpha = homeAlpha.value },
                 )
                 debugLogsEnabled -> StreamingLogOverlay(screenLogs, Modifier.align(Alignment.BottomStart))
             }
         }
+    }
+
+    private fun requestStoragePermissionsIfNeeded() {
+        if (Build.VERSION.SDK_INT > Build.VERSION_CODES.S_V2) return
+        val needed = arrayOf(
+            Manifest.permission.READ_EXTERNAL_STORAGE,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE,
+        ).filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (needed.isNotEmpty()) {
+            storagePermissionLauncher.launch(needed.toTypedArray())
+        }
+    }
+
+    @Composable
+    private fun XingruiSettingsOverlay(effectiveDark: Boolean) {
+        val size = currentActivitySize()
+        val hasSafeArea = size != null && AirPlayPersistence.loadSafeAreaRect(this, size.width, size.height) != null
+        val usbConnected = remember(menuOpen, xingruiExportStatus) {
+            VehicleProbeExporter.detectWritableUsbDir(this) != null
+        }
+        val state = XingruiSettingsState(
+            darkMode = effectiveDark,
+            versionName = AppUpdater.currentVersionName(this),
+            keepBottomBar = !hideBottomBar,
+            clarity = XingruiPreset.ClarityPreset.fromWidthMm(widthPhysicalMm),
+            highRefreshRate = fps >= AirPlayDisplaySettings.MAX_FPS,
+            appearanceMode = xingruiAppearanceMode,
+            safeAreaConfigured = hasSafeArea,
+            wirelessEnabled = wirelessEnabled,
+            autoStartOnBoot = autoStartOnBoot,
+            mfiReady = XingruiPreset.hasLocalMfiReady(
+                mfiTarget,
+                localMfiCertificateUri,
+                localMfiPrivateKeyUri,
+            ),
+            audioFocusEnabled = audioFocusEnabled,
+            advancedAudioMappingSupported = advancedAudioChannelMappingSupported,
+            advancedAudioMapping = advancedAudioChannelMapping,
+            micGainPercent = microphoneGainPercent,
+            cnMirrorEnabled = xingruiCnMirrorEnabled,
+            usbConnected = usbConnected,
+            updateStatusText = xingruiUpdateStatus,
+            checkingUpdate = xingruiCheckingUpdate,
+            downloadingProgress = xingruiDownloadingProgress,
+            pendingRelease = xingruiPendingRelease,
+            exportStatusText = xingruiExportStatus,
+            logLines = screenLogs,
+        )
+        val actions = XingruiSettingsActions(
+            onCloseAndApply = {
+                xingruiAdvancedSettingsOpen = false
+                saveSettingsAndReconnect()
+                applyFullscreenMode()
+            },
+            onDiscard = {
+                xingruiAdvancedSettingsOpen = false
+                cancelSettingsEdits()
+            },
+            onKeepBottomBarChange = { keep ->
+                hideBottomBar = !keep
+                applyFullscreenMode()
+            },
+            onClarityChange = { preset ->
+                widthPhysicalMm = preset.widthPhysicalMm
+            },
+            onHighRefreshChange = { high ->
+                fps = if (high) AirPlayDisplaySettings.MAX_FPS else AirPlayDisplaySettings.MIN_FPS
+            },
+            onAppearanceChange = { mode ->
+                xingruiAppearanceMode = mode
+                XingruiPreset.saveAppearanceMode(this, mode)
+            },
+            onOpenSafeAreaEditor = { openSafeAreaEditor() },
+            onWirelessChange = { enabled -> wirelessEnabled = enabled },
+            onAutoStartChange = { enabled -> autoStartOnBoot = enabled },
+            onAutoBindMfi = {
+                if (XingruiPreset.autoBindDownloadMfiIfMissing(this)) {
+                    mfiTarget = AirPlayPersistence.loadMfiTarget(this)
+                    localMfiCertificateUri = AirPlayPersistence.loadLocalMfiCertificateUri(this)
+                    localMfiPrivateKeyUri = AirPlayPersistence.loadLocalMfiPrivateKeyUri(this)
+                    Toast.makeText(this, "已加载 Download/mfi 本地证书", Toast.LENGTH_SHORT).show()
+                } else {
+                    requestStoragePermissionsIfNeeded()
+                    Toast.makeText(this, "未找到 Download/mfi 证书，请到高级设置手动选择", Toast.LENGTH_LONG).show()
+                }
+            },
+            onAudioFocusChange = { enabled -> audioFocusEnabled = enabled },
+            onAdvancedAudioMappingChange = { enabled -> advancedAudioChannelMapping = enabled },
+            onMicGainStep = { delta ->
+                microphoneGainPercent = MicrophoneGain.sanitize(microphoneGainPercent + delta)
+            },
+            onCnMirrorChange = { enabled ->
+                xingruiCnMirrorEnabled = enabled
+                XingruiPreset.saveCnMirrorEnabled(this, enabled)
+            },
+            onCheckUpdate = {
+                if (!xingruiCheckingUpdate) {
+                    xingruiCheckingUpdate = true
+                    xingruiUpdateStatus = "检查中…"
+                    lifecycleScope.launch {
+                        when (val out = AppUpdater.checkLatest(this@CarPlayHostActivity, xingruiCnMirrorEnabled)) {
+                            is AppUpdater.CheckOutcome.Available -> {
+                                xingruiPendingRelease = out.release
+                                xingruiUpdateStatus = "有新版本 ${out.release.tagName}"
+                            }
+                            is AppUpdater.CheckOutcome.UpToDate -> {
+                                xingruiUpdateStatus = "已是最新（v${out.currentVersion}）"
+                            }
+                            is AppUpdater.CheckOutcome.Failed -> {
+                                xingruiUpdateStatus = out.message
+                            }
+                        }
+                        xingruiCheckingUpdate = false
+                    }
+                }
+            },
+            onInstallPendingUpdate = {
+                val target = xingruiPendingRelease ?: return@XingruiSettingsActions
+                if (xingruiDownloadingProgress != null) return@XingruiSettingsActions
+                xingruiDownloadingProgress = 0
+                lifecycleScope.launch {
+                    val res = AppUpdater.downloadAndInstall(
+                        context = this@CarPlayHostActivity,
+                        release = target,
+                        useCnMirror = xingruiCnMirrorEnabled,
+                        onProgress = { pct -> xingruiDownloadingProgress = pct },
+                    )
+                    xingruiDownloadingProgress = null
+                    res.onSuccess {
+                        xingruiPendingRelease = null
+                        xingruiUpdateStatus = "已调起系统安装"
+                    }.onFailure { err ->
+                        xingruiUpdateStatus = "下载失败：${err.message ?: "请检查网络"}"
+                        Toast.makeText(this@CarPlayHostActivity, xingruiUpdateStatus, Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
+            onDismissPendingUpdate = {
+                if (xingruiDownloadingProgress == null) {
+                    xingruiPendingRelease = null
+                }
+            },
+            onExportProbe = {
+                requestStoragePermissionsIfNeeded()
+                val actSize = currentActivitySize()
+                val diagText = lastVehicleDataDiagnostics ?: vehicleDataStatusText
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val result = VehicleProbeExporter.export(
+                        activity = this@CarPlayHostActivity,
+                        vehicleDiagnosticsText = diagText,
+                        currentWidthPx = actSize?.width ?: 0,
+                        currentHeightPx = actSize?.height ?: 0,
+                    )
+                    withContext(Dispatchers.Main) {
+                        xingruiExportStatus = if (result.ok) "导出成功" else "导出失败"
+                        Toast.makeText(this@CarPlayHostActivity, result.summary, Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
+            onOpenAdvancedUpstreamSettings = {
+                xingruiAdvancedSettingsOpen = true
+            },
+        )
+        XingruiSettingsScreen(state = state, actions = actions)
     }
 
     @Composable

@@ -1,0 +1,782 @@
+package com.shilapi.xcertplay.xingrui
+
+import androidx.annotation.DrawableRes
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.shilapi.xcertplay.ScreenLogLine
+import com.shilapi.xcertplay.host.R
+import com.shilapi.xcertplay.ui.components.LvIcon
+
+enum class XingruiSettingsTab(val title: String, @param:DrawableRes val icon: Int) {
+    DISPLAY("显示与连接", R.drawable.ic_ms_display_settings),
+    AUDIO("音频与按键", R.drawable.ic_ms_graphic_eq),
+    UPDATE("更新与诊断", R.drawable.ic_ms_refresh),
+}
+
+data class XingruiSettingsState(
+    val darkMode: Boolean,
+    val versionName: String,
+    val keepBottomBar: Boolean,
+    val clarity: XingruiPreset.ClarityPreset,
+    val highRefreshRate: Boolean,
+    val appearanceMode: XingruiPreset.AppearanceMode,
+    val safeAreaConfigured: Boolean,
+    val wirelessEnabled: Boolean,
+    val autoStartOnBoot: Boolean,
+    val mfiReady: Boolean,
+    val audioFocusEnabled: Boolean,
+    val advancedAudioMappingSupported: Boolean,
+    val advancedAudioMapping: Boolean,
+    val micGainPercent: Int,
+    val cnMirrorEnabled: Boolean,
+    val usbConnected: Boolean,
+    val updateStatusText: String,
+    val checkingUpdate: Boolean,
+    val downloadingProgress: Int?,
+    val pendingRelease: AppUpdater.ReleaseInfo?,
+    val exportStatusText: String,
+    val logLines: List<ScreenLogLine>,
+)
+
+data class XingruiSettingsActions(
+    val onCloseAndApply: () -> Unit,
+    val onDiscard: () -> Unit,
+    val onKeepBottomBarChange: (Boolean) -> Unit,
+    val onClarityChange: (XingruiPreset.ClarityPreset) -> Unit,
+    val onHighRefreshChange: (Boolean) -> Unit,
+    val onAppearanceChange: (XingruiPreset.AppearanceMode) -> Unit,
+    val onOpenSafeAreaEditor: () -> Unit,
+    val onWirelessChange: (Boolean) -> Unit,
+    val onAutoStartChange: (Boolean) -> Unit,
+    val onAutoBindMfi: () -> Unit,
+    val onAudioFocusChange: (Boolean) -> Unit,
+    val onAdvancedAudioMappingChange: (Boolean) -> Unit,
+    val onMicGainStep: (Int) -> Unit,
+    val onCnMirrorChange: (Boolean) -> Unit,
+    val onCheckUpdate: () -> Unit,
+    val onInstallPendingUpdate: () -> Unit,
+    val onDismissPendingUpdate: () -> Unit,
+    val onExportProbe: () -> Unit,
+    val onOpenAdvancedUpstreamSettings: () -> Unit,
+)
+
+private data class XingruiPalette(
+    val railBg: Color,
+    val cardBg: Color,
+    val railActiveBg: Color,
+    val textPrimary: Color,
+    val textSecondary: Color,
+    val textMuted: Color,
+    val divider: Color,
+    val accentBlue: Color,
+    val appleGreen: Color,
+    val segTrack: Color,
+    val segActiveBg: Color,
+    val segActiveText: Color,
+)
+
+private fun paletteFor(darkMode: Boolean): XingruiPalette = if (darkMode) {
+    XingruiPalette(
+        railBg = Color(0xC2181A20),
+        cardBg = Color(0xC2181A20),
+        railActiveBg = Color(0x21FFFFFF),
+        textPrimary = Color(0xFFF5F5F7),
+        textSecondary = Color(0x8CEBEBF5),
+        textMuted = Color(0x66EBEBF5),
+        divider = Color(0x14FFFFFF),
+        accentBlue = Color(0xFF0A84FF),
+        appleGreen = Color(0xFF30D158),
+        segTrack = Color(0x14FFFFFF),
+        segActiveBg = Color(0x30FFFFFF),
+        segActiveText = Color(0xFFFFFFFF),
+    )
+} else {
+    XingruiPalette(
+        railBg = Color(0xB8FFFFFF),
+        cardBg = Color(0xBAFFFFFF),
+        railActiveBg = Color(0xFFFFFFFF),
+        textPrimary = Color(0xFF1D1D1F),
+        textSecondary = Color(0xFF636874),
+        textMuted = Color(0xFF7C828F),
+        divider = Color(0x100F172A),
+        accentBlue = Color(0xFF0071E3),
+        appleGreen = Color(0xFF30D158),
+        segTrack = Color(0x100F172A),
+        segActiveBg = Color(0xFFFFFFFF),
+        segActiveText = Color(0xFF1D1D1F),
+    )
+}
+
+/**
+ * 25 款星瑞专属苹果圆角分组设置页（v0.5 视觉基线）：
+ * 紧凑左栏 3 分区 + 无硬边框圆角分组列表 + 零废话小字 + 底部保留进入完整原版高级设置入口。
+ */
+@Composable
+fun XingruiSettingsScreen(
+    state: XingruiSettingsState,
+    actions: XingruiSettingsActions,
+    modifier: Modifier = Modifier,
+) {
+    val palette = remember(state.darkMode) { paletteFor(state.darkMode) }
+    val bgRes = if (state.darkMode) R.drawable.bg_xingrui_dark else R.drawable.bg_xingrui_light
+    var selectedTab by remember { mutableStateOf(XingruiSettingsTab.DISPLAY) }
+    var showLogsDialog by remember { mutableStateOf(false) }
+
+    Box(modifier.fillMaxSize()) {
+        Image(
+            painter = painterResource(bgRes),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(horizontal = 24.dp, vertical = 18.dp),
+            horizontalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
+            // 左侧紧凑通栏导航
+            Column(
+                modifier = Modifier
+                    .width(248.dp)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(palette.railBg)
+                    .padding(horizontal = 14.dp, vertical = 18.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(onClick = actions.onCloseAndApply)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    LvIcon(R.drawable.ic_ms_arrow_back, tint = palette.textPrimary, size = 18.dp)
+                    Text(
+                        text = "保存并返回",
+                        color = palette.textPrimary,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+
+                Spacer(Modifier.height(14.dp))
+
+                XingruiSettingsTab.entries.forEach { tab ->
+                    val active = tab == selectedTab
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (active) palette.railActiveBg else Color.Transparent)
+                            .clickable { selectedTab = tab }
+                            .padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(11.dp),
+                    ) {
+                        LvIcon(
+                            res = tab.icon,
+                            tint = if (active) palette.textPrimary else palette.textSecondary,
+                            size = 18.dp,
+                        )
+                        Text(
+                            text = tab.title,
+                            color = if (active) palette.textPrimary else palette.textSecondary,
+                            fontSize = 15.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                }
+
+                Spacer(Modifier.weight(1f))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(onClick = actions.onOpenAdvancedUpstreamSettings)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "完整高级设置",
+                        color = palette.textSecondary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    LvIcon(R.drawable.ic_ms_chevron_right, tint = palette.textMuted, size = 16.dp)
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "版本 ${state.versionName}",
+                        color = palette.textMuted,
+                        fontSize = 12.sp,
+                    )
+                    Text(
+                        text = "取消",
+                        color = palette.textMuted,
+                        fontSize = 12.sp,
+                        modifier = Modifier.clickable(onClick = actions.onDiscard),
+                    )
+                }
+            }
+
+            // 右侧苹果圆角分组列表
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
+            ) {
+                Text(
+                    text = selectedTab.title,
+                    color = palette.textPrimary,
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(start = 6.dp),
+                )
+
+                when (selectedTab) {
+                    XingruiSettingsTab.DISPLAY -> DisplayTabContent(state, actions, palette)
+                    XingruiSettingsTab.AUDIO -> AudioTabContent(state, actions, palette)
+                    XingruiSettingsTab.UPDATE -> UpdateTabContent(
+                        state = state,
+                        actions = actions,
+                        palette = palette,
+                        onOpenLogs = { showLogsDialog = true },
+                    )
+                }
+            }
+        }
+    }
+
+    // 在线发现新版本弹窗
+    val release = state.pendingRelease
+    if (release != null) {
+        AlertDialog(
+            onDismissRequest = actions.onDismissPendingUpdate,
+            title = { Text("发现新版本 ${release.tagName}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(release.notes)
+                    state.downloadingProgress?.let { pct ->
+                        Text("正在下载安装包：$pct%", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = actions.onInstallPendingUpdate,
+                    enabled = state.downloadingProgress == null,
+                ) {
+                    Text(if (state.downloadingProgress == null) "立即更新" else "下载中…")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = actions.onDismissPendingUpdate) {
+                    Text("稍后再说")
+                }
+            },
+        )
+    }
+
+    // 折叠的技术握手日志弹窗
+    if (showLogsDialog) {
+        AlertDialog(
+            onDismissRequest = { showLogsDialog = false },
+            title = { Text("握手调试日志") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    val text = if (state.logLines.isEmpty()) {
+                        "暂无日志记录"
+                    } else {
+                        state.logLines.takeLast(80).joinToString("\n") { it.text }
+                    }
+                    Text(
+                        text = text,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showLogsDialog = false }) {
+                    Text("关闭")
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun DisplayTabContent(
+    state: XingruiSettingsState,
+    actions: XingruiSettingsActions,
+    palette: XingruiPalette,
+) {
+    SettingsSection("星瑞画面", palette) {
+        SettingsSwitchRow(
+            label = "保留原车底部空调栏",
+            checked = state.keepBottomBar,
+            onCheckedChange = actions.onKeepBottomBarChange,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsSegmentedRow(
+            label = "画面清晰度",
+            options = XingruiPreset.ClarityPreset.entries.map { it.label },
+            selectedIndex = XingruiPreset.ClarityPreset.entries.indexOf(state.clarity),
+            onSelected = { idx -> actions.onClarityChange(XingruiPreset.ClarityPreset.entries[idx]) },
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsSwitchRow(
+            label = "60 fps 高刷新率",
+            checked = state.highRefreshRate,
+            onCheckedChange = actions.onHighRefreshChange,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsSegmentedRow(
+            label = "外观模式",
+            options = XingruiPreset.AppearanceMode.entries.map { it.label },
+            selectedIndex = XingruiPreset.AppearanceMode.entries.indexOf(state.appearanceMode),
+            onSelected = { idx -> actions.onAppearanceChange(XingruiPreset.AppearanceMode.entries[idx]) },
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsValueRow(
+            label = "安全区微调",
+            value = if (state.safeAreaConfigured) "已自定义" else "默认",
+            showChevron = true,
+            onClick = actions.onOpenSafeAreaEditor,
+            palette = palette,
+        )
+    }
+
+    SettingsSection("连接", palette) {
+        SettingsSwitchRow(
+            label = "无线 CarPlay",
+            checked = state.wirelessEnabled,
+            onCheckedChange = actions.onWirelessChange,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsSwitchRow(
+            label = "开机自动启动",
+            checked = state.autoStartOnBoot,
+            onCheckedChange = actions.onAutoStartChange,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsStatusRow(
+            label = "本地证书",
+            ready = state.mfiReady,
+            statusText = if (state.mfiReady) "已就绪" else "点此自动加载",
+            onClick = actions.onAutoBindMfi,
+            palette = palette,
+        )
+    }
+}
+
+@Composable
+private fun AudioTabContent(
+    state: XingruiSettingsState,
+    actions: XingruiSettingsActions,
+    palette: XingruiPalette,
+) {
+    SettingsSection("车机音频", palette) {
+        SettingsSwitchRow(
+            label = "音频焦点管理",
+            checked = state.audioFocusEnabled,
+            onCheckedChange = actions.onAudioFocusChange,
+            palette = palette,
+        )
+        if (state.advancedAudioMappingSupported) {
+            SectionDivider(palette)
+            SettingsSwitchRow(
+                label = "车机多通道音频映射",
+                checked = state.advancedAudioMapping,
+                onCheckedChange = actions.onAdvancedAudioMappingChange,
+                palette = palette,
+            )
+        }
+        SectionDivider(palette)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(54.dp)
+                .padding(horizontal = 20.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("麦克风增益", color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                StepChip("−", palette) { actions.onMicGainStep(-25) }
+                Text(
+                    text = "${state.micGainPercent}%",
+                    color = palette.textPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                StepChip("+", palette) { actions.onMicGainStep(25) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UpdateTabContent(
+    state: XingruiSettingsState,
+    actions: XingruiSettingsActions,
+    palette: XingruiPalette,
+    onOpenLogs: () -> Unit,
+) {
+    SettingsSection("软件更新", palette) {
+        SettingsValueRow(
+            label = "当前版本",
+            value = "v${state.versionName}",
+            showChevron = false,
+            onClick = null,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsSwitchRow(
+            label = "国内加速下载",
+            checked = state.cnMirrorEnabled,
+            onCheckedChange = actions.onCnMirrorChange,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsActionRow(
+            label = if (state.checkingUpdate) "正在检查更新…" else "检查更新",
+            trailing = state.updateStatusText,
+            enabled = !state.checkingUpdate,
+            onClick = actions.onCheckUpdate,
+            palette = palette,
+        )
+    }
+
+    SettingsSection("车机诊断", palette) {
+        SettingsActionRow(
+            label = "一键导出车机档案到 U 盘",
+            trailing = state.exportStatusText.ifBlank {
+                if (state.usbConnected) "U 盘已连接" else "将备份至 Download"
+            },
+            enabled = true,
+            onClick = actions.onExportProbe,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsValueRow(
+            label = "查看握手日志",
+            value = "${state.logLines.size} 条",
+            showChevron = true,
+            onClick = onOpenLogs,
+            palette = palette,
+        )
+    }
+
+    SettingsSection("关于", palette) {
+        SettingsValueRow(
+            label = "车型预设",
+            value = XingruiPreset.MODEL_NAME,
+            showChevron = false,
+            onClick = null,
+            palette = palette,
+        )
+    }
+}
+
+@Composable
+private fun SettingsSection(
+    title: String,
+    palette: XingruiPalette,
+    content: @Composable () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = title,
+            color = palette.textSecondary,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(start = 16.dp),
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(20.dp))
+                .background(palette.cardBg),
+        ) {
+            content()
+        }
+    }
+}
+
+@Composable
+private fun SectionDivider(palette: XingruiPalette) {
+    HorizontalDivider(
+        modifier = Modifier.padding(horizontal = 20.dp),
+        thickness = 0.8.dp,
+        color = palette.divider,
+    )
+}
+
+@Composable
+private fun SettingsSwitchRow(
+    label: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    palette: XingruiPalette,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(54.dp)
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 20.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(label, color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = palette.appleGreen,
+                uncheckedThumbColor = Color.White,
+                uncheckedTrackColor = palette.segTrack,
+                uncheckedBorderColor = Color.Transparent,
+            ),
+        )
+    }
+}
+
+@Composable
+private fun SettingsSegmentedRow(
+    label: String,
+    options: List<String>,
+    selectedIndex: Int,
+    onSelected: (Int) -> Unit,
+    palette: XingruiPalette,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(56.dp)
+            .padding(horizontal = 20.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(label, color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(palette.segTrack)
+                .padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            options.forEachIndexed { index, text ->
+                val active = index == selectedIndex
+                Box(
+                    modifier = Modifier
+                        .height(32.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (active) palette.segActiveBg else Color.Transparent)
+                        .clickable { onSelected(index) }
+                        .padding(horizontal = 16.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = text,
+                        color = if (active) palette.segActiveText else palette.textSecondary,
+                        fontSize = 13.sp,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsValueRow(
+    label: String,
+    value: String,
+    showChevron: Boolean,
+    onClick: (() -> Unit)?,
+    palette: XingruiPalette,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(54.dp)
+            .let { if (onClick != null) it.clickable(onClick = onClick) else it }
+            .padding(horizontal = 20.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(label, color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(value, color = palette.textSecondary, fontSize = 14.sp)
+            if (showChevron) {
+                LvIcon(R.drawable.ic_ms_chevron_right, tint = palette.textMuted, size = 16.dp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsStatusRow(
+    label: String,
+    ready: Boolean,
+    statusText: String,
+    onClick: () -> Unit,
+    palette: XingruiPalette,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(54.dp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 20.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(label, color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(if (ready) palette.appleGreen else palette.accentBlue),
+            )
+            Text(
+                text = statusText,
+                color = if (ready) palette.textSecondary else palette.accentBlue,
+                fontSize = 14.sp,
+                fontWeight = if (ready) FontWeight.Normal else FontWeight.SemiBold,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsActionRow(
+    label: String,
+    trailing: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    palette: XingruiPalette,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(54.dp)
+            .let { if (enabled) it.clickable(onClick = onClick) else it }
+            .padding(horizontal = 20.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = label,
+            color = if (enabled) palette.accentBlue else palette.textMuted,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        if (trailing.isNotBlank()) {
+            Text(trailing, color = palette.textSecondary, fontSize = 13.sp)
+        }
+    }
+}
+
+@Composable
+private fun StepChip(
+    symbol: String,
+    palette: XingruiPalette,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(32.dp)
+            .clip(CircleShape)
+            .background(palette.segTrack)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(symbol, color = palette.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
