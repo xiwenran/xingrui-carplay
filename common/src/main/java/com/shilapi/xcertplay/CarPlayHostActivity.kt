@@ -246,7 +246,16 @@ class CarPlayHostActivity : ComponentActivity() {
         wifiHighPerformanceEnabled = wifiHighPerformanceEnabled,
         manualHotspotSsid = manualHotspotSsid,
         manualHotspotPassphrase = manualHotspotPassphrase,
-        manualHotspotBand = manualHotspotBand,
+        // Android 9/10 WifiConfiguration.apBand=1 表示 5GHz，但上游 ManualHotspotManager 按 Android 11
+        // 常量将 1 误判为 2.4GHz；传入 AUTO 可绕开该误判并按真实信道协商。
+        manualHotspotBand = if (
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.R &&
+            wirelessHotspotMode == WirelessHotspotMode.MANUAL
+        ) {
+            ManualHotspotBand.AUTO
+        } else {
+            manualHotspotBand
+        },
         manualHotspotChannel = manualHotspotChannel,
         manualHotspotSecurity = manualHotspotSecurity,
         locationReportingEnabled = locationReportingEnabled,
@@ -568,19 +577,49 @@ class CarPlayHostActivity : ComponentActivity() {
     private var xingruiExportStatus by mutableStateOf("")
     private var storagePermissionAttempted = false
     private var awaitingStoragePermission = false
+    private var externalMfiImportAttempted = false
+    private var externalMfiImporting = false
     private var settingsLogSnapshot by mutableStateOf<List<ScreenLogLine>>(emptyList())
     private val storagePermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
             awaitingStoragePermission = false
             storagePermissionAttempted = true
-            if (XingruiPreset.autoBindDownloadMfiIfMissing(this)) {
-                mfiTarget = AirPlayPersistence.loadMfiTarget(this)
-                localMfiCertificateUri = AirPlayPersistence.loadLocalMfiCertificateUri(this)
-                localMfiPrivateKeyUri = AirPlayPersistence.loadLocalMfiPrivateKeyUri(this)
-                Toast.makeText(this, "已自动加载 Download/mfi 本地证书", Toast.LENGTH_SHORT).show()
+            importExternalMfiAsync(showFeedback = true, promptOnMissing = false) {
+                if (!menuOpen) requestStartupPrerequisites()
             }
-            if (!menuOpen) requestStartupPrerequisites()
         }
+
+    private fun importExternalMfiAsync(
+        showFeedback: Boolean,
+        promptOnMissing: Boolean = showFeedback,
+        onDone: ((Boolean) -> Unit)? = null,
+    ) {
+        if (externalMfiImporting) return
+        externalMfiImporting = true
+        lifecycleScope.launch {
+            val bound = withContext(Dispatchers.IO) {
+                XingruiPreset.importAndBindExternalMfi(applicationContext)
+            }
+            externalMfiImporting = false
+            if (bound) {
+                mfiTarget = AirPlayPersistence.loadMfiTarget(this@CarPlayHostActivity)
+                localMfiCertificateUri = AirPlayPersistence.loadLocalMfiCertificateUri(this@CarPlayHostActivity)
+                localMfiPrivateKeyUri = AirPlayPersistence.loadLocalMfiPrivateKeyUri(this@CarPlayHostActivity)
+                mfiError = null
+                if (showFeedback) {
+                    Toast.makeText(this@CarPlayHostActivity, "已自动从本地或 U 盘导入 MFi 证书", Toast.LENGTH_SHORT).show()
+                }
+            } else if (promptOnMissing) {
+                requestStoragePermissionsIfNeeded()
+                Toast.makeText(
+                    this@CarPlayHostActivity,
+                    "未找到证书，请确保 U 盘或内部存储 Download/mfi 下含 certificate.p7b 与 identity.pk8",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+            onDone?.invoke(bound)
+        }
+    }
     private var settingsCategory by mutableStateOf<SettingsCategory?>(null)
     private var settingsTwoPane = false
     private var darkMode by mutableStateOf(false)
@@ -738,7 +777,14 @@ class CarPlayHostActivity : ComponentActivity() {
         } else if (microphonePermissionResolved) {
             requestStartupPrerequisites()
         } else {
-            microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+            runCatching {
+                microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+            }.onFailure {
+                microphoneAvailable =
+                    checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                microphonePermissionResolved = true
+                requestStartupPrerequisites()
+            }
         }
     }
 
@@ -807,10 +853,12 @@ class CarPlayHostActivity : ComponentActivity() {
             requestStoragePermissionsIfNeeded()
             return
         }
-        if (XingruiPreset.autoBindDownloadMfiIfMissing(this)) {
-            mfiTarget = AirPlayPersistence.loadMfiTarget(this)
-            localMfiCertificateUri = AirPlayPersistence.loadLocalMfiCertificateUri(this)
-            localMfiPrivateKeyUri = AirPlayPersistence.loadLocalMfiPrivateKeyUri(this)
+        if (!isMfiReadyForStart() && !externalMfiImportAttempted) {
+            externalMfiImportAttempted = true
+            importExternalMfiAsync(showFeedback = false, promptOnMissing = false) {
+                if (!menuOpen) requestStartupPrerequisites()
+            }
+            return
         }
         if (locationReportingEnabled && !locationPermissionAvailable) {
             requestLocationPermission()
@@ -831,12 +879,19 @@ class CarPlayHostActivity : ComponentActivity() {
     private fun requestLocationPermission() {
         if (locationPermissionAvailable || awaitingLocationPermission) return
         awaitingLocationPermission = true
-        locationPermission.launch(
-            arrayOf(
-                Manifest.permission.ACCESS_FINE_LOCATION,
-                Manifest.permission.ACCESS_COARSE_LOCATION,
-            ),
-        )
+        runCatching {
+            locationPermission.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                ),
+            )
+        }.onFailure {
+            awaitingLocationPermission = false
+            locationPermissionAvailable = hasFineLocationPermission()
+            if (!locationPermissionAvailable) locationReportingEnabled = false
+            maybeStartCarPlay()
+        }
     }
 
     private fun hasFineLocationPermission(): Boolean =
@@ -844,13 +899,30 @@ class CarPlayHostActivity : ComponentActivity() {
             PackageManager.PERMISSION_GRANTED
 
     private fun requestVpnConsent() {
-        val consent = CarPlayVpnService.prepare(this)
+        if (Process.myUid() == Process.SYSTEM_UID) {
+            awaitingVpnConsent = false
+            vpnReady = false
+            setStatus("车机系统共签版专用于无线 CarPlay；如需 USB 有线连接请改用通用版（mobile）")
+            return
+        }
+        val consent = runCatching { CarPlayVpnService.prepare(this) }.getOrElse { err ->
+            awaitingVpnConsent = false
+            vpnReady = false
+            setStatus("当前车机不支持 VPN 服务：${err.message ?: err.javaClass.simpleName}")
+            return
+        }
         if (consent == null) {
             vpnReady = true
             maybeStartCarPlay()
         } else {
             awaitingVpnConsent = true
-            vpnConsent.launch(consent)
+            runCatching {
+                vpnConsent.launch(consent)
+            }.onFailure {
+                awaitingVpnConsent = false
+                vpnReady = false
+                setStatus("无法打开系统 VPN 授权弹窗")
+            }
         }
     }
 
@@ -865,7 +937,15 @@ class CarPlayHostActivity : ComponentActivity() {
         wirelessPermissionsReady = false
         updateHotspotStatusBlock()
         awaitingWirelessPermissions = true
-        wirelessPermissions.launch(permissions.toTypedArray())
+        runCatching {
+            wirelessPermissions.launch(permissions.toTypedArray())
+        }.onFailure {
+            awaitingWirelessPermissions = false
+            wirelessPermissionsReady =
+                hasRequiredWirelessPermissions() || Process.myUid() == Process.SYSTEM_UID
+            updateHotspotStatusBlock()
+            maybeStartCarPlay()
+        }
     }
 
     private fun hasRequiredWirelessPermissions(): Boolean =
@@ -1459,7 +1539,12 @@ class CarPlayHostActivity : ComponentActivity() {
             !canRequestVehicleSpeedPermission() || checkSelfPermission("android.car.permission.CAR_SPEED") == PackageManager.PERMISSION_GRANTED) return
         vehicleSpeedPermissionAttempted = true
         vehicleSpeedPermissionPending = true
-        vehicleSpeedPermission.launch("android.car.permission.CAR_SPEED")
+        runCatching {
+            vehicleSpeedPermission.launch("android.car.permission.CAR_SPEED")
+        }.onFailure {
+            vehicleSpeedPermissionPending = false
+            maybeStartCarPlay()
+        }
     }
 
     private fun updateVehicleDataStatus() {
@@ -1511,7 +1596,12 @@ class CarPlayHostActivity : ComponentActivity() {
         if (!microphoneAvailable) {
             microphoneGainTestAfterPermission = true
             micLevelText = tr("settings.audio.permission_required")
-            microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+            runCatching {
+                microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+            }.onFailure {
+                microphoneGainTestAfterPermission = false
+                micLevelText = tr("settings.audio.test_failed")
+            }
             return
         }
 
@@ -2384,7 +2474,15 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     private fun maybeStartCarPlay() {
-        if (shuttingDown.get() || menuOpen || handshakeResetInProgress || awaitingStoragePermission) return
+        if (
+            shuttingDown.get() ||
+            menuOpen ||
+            handshakeResetInProgress ||
+            awaitingStoragePermission ||
+            externalMfiImporting
+        ) {
+            return
+        }
         if (controller == null && adoptBackgroundSession()) return
         val size = activeDisplaySize ?: return
         val transportReady = if (wirelessEnabled) wirelessPermissionsReady else vpnReady
@@ -2456,19 +2554,22 @@ class CarPlayHostActivity : ComponentActivity() {
 
     /** 星瑞首页「重新连接」按钮：任何未连接/重试退避状态均可立即触发重连，缺证书或权限时自动引导。 */
     private fun forceReconnectManually() {
-        if (shuttingDown.get() || menuOpen || handshakeResetInProgress) return
+        if (shuttingDown.get() || menuOpen || handshakeResetInProgress || externalMfiImporting) return
         if (!isMfiReadyForStart()) {
-            if (XingruiPreset.autoBindDownloadMfiIfMissing(this)) {
-                mfiTarget = AirPlayPersistence.loadMfiTarget(this)
-                localMfiCertificateUri = AirPlayPersistence.loadLocalMfiCertificateUri(this)
-                localMfiPrivateKeyUri = AirPlayPersistence.loadLocalMfiPrivateKeyUri(this)
+            importExternalMfiAsync(showFeedback = false, promptOnMissing = false) { bound ->
+                if (bound) {
+                    forceReconnectManually()
+                } else {
+                    Toast.makeText(
+                        this,
+                        "未找到证书，请确保 U 盘或内部存储 Download/mfi 下含证书文件",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    xingruiAdvancedSettingsOpen = false
+                    openSettingsMenu()
+                }
             }
-            if (!isMfiReadyForStart()) {
-                Toast.makeText(this, "未找到 Download/mfi 证书，请先在偏好设置中配置", Toast.LENGTH_LONG).show()
-                xingruiAdvancedSettingsOpen = false
-                openSettingsMenu()
-                return
-            }
+            return
         }
         val transportReady = if (wirelessEnabled) wirelessPermissionsReady else vpnReady
         if (!microphonePermissionResolved || !transportReady || (locationReportingEnabled && !locationPermissionAvailable)) {
@@ -3171,7 +3272,13 @@ class CarPlayHostActivity : ComponentActivity() {
         ).filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (needed.isNotEmpty()) {
             awaitingStoragePermission = true
-            storagePermissionLauncher.launch(needed.toTypedArray())
+            runCatching {
+                storagePermissionLauncher.launch(needed.toTypedArray())
+            }.onFailure {
+                awaitingStoragePermission = false
+                storagePermissionAttempted = true
+                if (!menuOpen) requestStartupPrerequisites()
+            }
         }
     }
 
@@ -3179,8 +3286,11 @@ class CarPlayHostActivity : ComponentActivity() {
     private fun XingruiSettingsOverlay(effectiveDark: Boolean) {
         val size = currentActivitySize()
         val hasSafeArea = size != null && AirPlayPersistence.loadSafeAreaRect(this, size.width, size.height) != null
-        val usbConnected = remember(menuOpen, xingruiExportStatus) {
-            VehicleProbeExporter.detectWritableUsbDir(this) != null
+        var usbConnected by remember { mutableStateOf(false) }
+        LaunchedEffect(menuOpen, xingruiExportStatus) {
+            usbConnected = withContext(Dispatchers.IO) {
+                VehicleProbeExporter.detectWritableUsbDir(this@CarPlayHostActivity) != null
+            }
         }
         val state = XingruiSettingsState(
             darkMode = effectiveDark,
@@ -3191,6 +3301,9 @@ class CarPlayHostActivity : ComponentActivity() {
             appearanceMode = xingruiAppearanceMode,
             safeAreaConfigured = hasSafeArea,
             wirelessEnabled = wirelessEnabled,
+            hotspotMode = wirelessHotspotMode,
+            manualHotspotSsid = manualHotspotSsid,
+            manualHotspotPassphrase = manualHotspotPassphrase,
             autoStartOnBoot = autoStartOnBoot,
             mfiReady = XingruiPreset.hasLocalMfiReady(
                 mfiTarget,
@@ -3215,8 +3328,8 @@ class CarPlayHostActivity : ComponentActivity() {
                 saveSettingsAndReconnect()
                 if (menuOpen) {
                     val reason = when {
-                        mfiError != null -> "请先完成本地证书配置（Download/mfi 或高级设置手动选择）"
-                        manualHotspotError != null -> "手动热点参数无效，请到完整高级设置检查"
+                        mfiError != null -> "请先完成本地证书配置（点击「本地证书」自动导入 U 盘或 Download/mfi）"
+                        manualHotspotError != null -> "车机热点需填写名称，且密码需为 8–63 位（无密码请留空）"
                         else -> "存在未完成的配置项，请检查后重试"
                     }
                     Toast.makeText(this, reason, Toast.LENGTH_LONG).show()
@@ -3241,18 +3354,31 @@ class CarPlayHostActivity : ComponentActivity() {
             },
             onOpenSafeAreaEditor = { openSafeAreaEditor() },
             onWirelessChange = { enabled -> onWirelessChanged(enabled) },
+            onHotspotModeChange = { mode ->
+                onHotspotModeSelected(mode)
+                if (mode == WirelessHotspotMode.MANUAL && Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                    manualHotspotBand = ManualHotspotBand.AUTO
+                }
+            },
+            onManualHotspotSsidChange = { ssid ->
+                manualHotspotSsid = ssid
+                manualHotspotError = null
+            },
+            onManualHotspotPassphraseChange = { passphrase ->
+                manualHotspotPassphrase = passphrase
+                if (passphrase.isEmpty()) {
+                    manualHotspotSecurity = ManualHotspotSecurity.OPEN
+                } else if (manualHotspotSecurity == ManualHotspotSecurity.OPEN) {
+                    manualHotspotSecurity = ManualHotspotSecurity.WPA2
+                }
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                    manualHotspotBand = ManualHotspotBand.AUTO
+                }
+                manualHotspotError = null
+            },
             onAutoStartChange = { enabled -> autoStartOnBoot = enabled },
             onAutoBindMfi = {
-                if (XingruiPreset.autoBindDownloadMfiIfMissing(this)) {
-                    mfiTarget = AirPlayPersistence.loadMfiTarget(this)
-                    localMfiCertificateUri = AirPlayPersistence.loadLocalMfiCertificateUri(this)
-                    localMfiPrivateKeyUri = AirPlayPersistence.loadLocalMfiPrivateKeyUri(this)
-                    mfiError = null
-                    Toast.makeText(this, "已加载 Download/mfi 本地证书", Toast.LENGTH_SHORT).show()
-                } else {
-                    requestStoragePermissionsIfNeeded()
-                    Toast.makeText(this, "未找到 Download/mfi 证书，请到完整高级设置手动选择", Toast.LENGTH_LONG).show()
-                }
+                importExternalMfiAsync(showFeedback = true)
             },
             onAudioFocusChange = { enabled -> onAudioFocusEnabledChanged(enabled) },
             onAdvancedAudioMappingChange = { enabled -> onAdvancedAudioChannelMappingChanged(enabled) },
@@ -3578,7 +3704,12 @@ class CarPlayHostActivity : ComponentActivity() {
                         DocumentRow(tr("settings.mfi.certificate"), localMfiCertificateUri) {
                             externalActivityInProgress = true
                             launchDocumentPicker(localMfiCertificatePicker, arrayOf("*/*")) {
-                                externalActivityInProgress = false; mfiError = "No document picker on this device: $it"
+                                externalActivityInProgress = false
+                                importExternalMfiAsync(showFeedback = true, promptOnMissing = false) { bound ->
+                                    if (!bound) {
+                                        mfiError = "车机无文件选择器且未扫到证书，请将 certificate.p7b 与 identity.pk8 放入 U 盘 mfi/ 或内部 Download/mfi/"
+                                    }
+                                }
                             }
                         }
                     }
@@ -3586,7 +3717,12 @@ class CarPlayHostActivity : ComponentActivity() {
                         DocumentRow(tr("settings.mfi.private_key"), localMfiPrivateKeyUri) {
                             externalActivityInProgress = true
                             launchDocumentPicker(localMfiPrivateKeyPicker, arrayOf("*/*")) {
-                                externalActivityInProgress = false; mfiError = "No document picker on this device: $it"
+                                externalActivityInProgress = false
+                                importExternalMfiAsync(showFeedback = true, promptOnMissing = false) { bound ->
+                                    if (!bound) {
+                                        mfiError = "车机无文件选择器且未扫到私钥，请将 certificate.p7b 与 identity.pk8 放入 U 盘 mfi/ 或内部 Download/mfi/"
+                                    }
+                                }
                             }
                         }
                     }

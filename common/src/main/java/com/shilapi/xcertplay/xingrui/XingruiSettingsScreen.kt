@@ -1,9 +1,11 @@
 package com.shilapi.xcertplay.xingrui
 
+import android.os.Build
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -40,8 +42,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -49,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.shilapi.xcertplay.ScreenLogLine
 import com.shilapi.xcertplay.host.R
+import com.shilapi.xcertplay.orchestration.WirelessHotspotMode
 import com.shilapi.xcertplay.ui.components.LvIcon
 
 enum class XingruiSettingsTab(val title: String, @param:DrawableRes val icon: Int) {
@@ -66,6 +71,9 @@ data class XingruiSettingsState(
     val appearanceMode: XingruiPreset.AppearanceMode,
     val safeAreaConfigured: Boolean,
     val wirelessEnabled: Boolean,
+    val hotspotMode: WirelessHotspotMode,
+    val manualHotspotSsid: String,
+    val manualHotspotPassphrase: String,
     val autoStartOnBoot: Boolean,
     val mfiReady: Boolean,
     val audioFocusEnabled: Boolean,
@@ -91,6 +99,9 @@ data class XingruiSettingsActions(
     val onAppearanceChange: (XingruiPreset.AppearanceMode) -> Unit,
     val onOpenSafeAreaEditor: () -> Unit,
     val onWirelessChange: (Boolean) -> Unit,
+    val onHotspotModeChange: (WirelessHotspotMode) -> Unit,
+    val onManualHotspotSsidChange: (String) -> Unit,
+    val onManualHotspotPassphraseChange: (String) -> Unit,
     val onAutoStartChange: (Boolean) -> Unit,
     val onAutoBindMfi: () -> Unit,
     val onAudioFocusChange: (Boolean) -> Unit,
@@ -459,6 +470,45 @@ private fun DisplayTabContent(
             onCheckedChange = actions.onWirelessChange,
             palette = palette,
         )
+        if (state.wirelessEnabled) {
+            SectionDivider(palette)
+            val isManual = state.hotspotMode == WirelessHotspotMode.MANUAL
+            SettingsSegmentedRow(
+                label = "无线通道",
+                options = listOf("本地直连", "车机热点"),
+                selectedIndex = if (isManual) 1 else 0,
+                onSelected = { idx ->
+                    val targetMode = if (idx == 1) {
+                        WirelessHotspotMode.MANUAL
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WirelessHotspotMode.WIFI_P2P
+                    } else {
+                        WirelessHotspotMode.LOCAL_ONLY_HOTSPOT
+                    }
+                    actions.onHotspotModeChange(targetMode)
+                },
+                palette = palette,
+                compact = compactSeg,
+            )
+            if (isManual) {
+                SectionDivider(palette)
+                SettingsTextFieldRow(
+                    label = "车机热点名称",
+                    value = state.manualHotspotSsid,
+                    placeholder = "填写车机 Wi-Fi 热点名称",
+                    onValueChange = actions.onManualHotspotSsidChange,
+                    palette = palette,
+                )
+                SectionDivider(palette)
+                SettingsTextFieldRow(
+                    label = "车机热点密码",
+                    value = state.manualHotspotPassphrase,
+                    placeholder = "8 位以上密码（无密码留空）",
+                    onValueChange = actions.onManualHotspotPassphraseChange,
+                    palette = palette,
+                )
+            }
+        }
         SectionDivider(palette)
         SettingsSwitchRow(
             label = "开机自动启动",
@@ -853,6 +903,65 @@ private fun SettingsActionRow(
                 fontSize = 13.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsTextFieldRow(
+    label: String,
+    value: String,
+    placeholder: String,
+    onValueChange: (String) -> Unit,
+    palette: XingruiPalette,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(52.dp)
+            .padding(horizontal = 18.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = label,
+            color = palette.textPrimary,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(end = 12.dp),
+        )
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .height(34.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(palette.segTrack)
+                .padding(horizontal = 12.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            if (value.isEmpty()) {
+                Text(
+                    text = placeholder,
+                    color = palette.textMuted,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            BasicTextField(
+                value = value,
+                onValueChange = { next -> onValueChange(next.replace("\n", "").replace("\r", "")) },
+                singleLine = true,
+                textStyle = TextStyle(
+                    color = palette.textPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                ),
+                cursorBrush = SolidColor(palette.accentBlue),
+                modifier = Modifier.fillMaxWidth(),
             )
         }
     }

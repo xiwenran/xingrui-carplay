@@ -2,11 +2,14 @@ package com.shilapi.xcertplay.xingrui
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import androidx.core.content.FileProvider
 import com.shilapi.xcertplay.AirPlayPersistence
 import com.shilapi.xcertplay.airplay.AirPlayDisplaySettings
+import com.shilapi.xcertplay.orchestration.ManualHotspotBand
 import com.shilapi.xcertplay.orchestration.MfiTarget
+import com.shilapi.xcertplay.orchestration.WirelessHotspotMode
 import java.io.File
 
 /**
@@ -16,8 +19,10 @@ import java.io.File
 object XingruiPreset {
     private const val PREFS = "xingrui_carplay_prefs"
     private const val KEY_PRESET_APPLIED = "preset_v1_applied"
+    private const val KEY_HOTSPOT_V2_APPLIED = "preset_hotspot_v2_applied"
     private const val KEY_APPEARANCE_MODE = "appearance_mode"
     private const val KEY_CN_MIRROR_ENABLED = "cn_mirror_enabled"
+    private const val MIN_MFI_FILE_BYTES = 64L
 
     const val MODEL_NAME = "25 款星瑞昆仑版"
 
@@ -44,7 +49,10 @@ object XingruiPreset {
         }
     }
 
-    /** 首次启动套用 25 款星瑞昆仑版推荐预设（保留原车底部空调栏、60fps、细腻比例、无线连接）。 */
+    /**
+     * 首次启动套用 25 款星瑞昆仑版推荐预设（保留原车底部空调栏、60fps、细腻比例、无线本地直连）。
+     * 主线程仅快速检查应用内部已缓存的证书，外部盘与 U 盘证书扫描统一交由后台 IO 线程执行。
+     */
     fun applyDefaultsIfNeeded(context: Context) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         if (!prefs.getBoolean(KEY_PRESET_APPLIED, false)) {
@@ -59,45 +67,119 @@ object XingruiPreset {
             AirPlayPersistence.saveModel(context, "Xingrui25")
             prefs.edit().putBoolean(KEY_PRESET_APPLIED, true).apply()
         }
-        autoBindDownloadMfiIfMissing(context)
+        if (!prefs.getBoolean(KEY_HOTSPOT_V2_APPLIED, false)) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                AirPlayPersistence.saveWirelessHotspotMode(context, WirelessHotspotMode.LOCAL_ONLY_HOTSPOT)
+            }
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                AirPlayPersistence.saveManualHotspotBand(context, ManualHotspotBand.AUTO)
+            }
+            prefs.edit().putBoolean(KEY_HOTSPOT_V2_APPLIED, true).apply()
+        }
+        bindCachedInternalMfiIfPresent(context)
     }
 
     /**
-     * 若用户尚未绑定本地 MFi 证书（或旧 URI 已失效），自动查找
-     * /sdcard/Download/mfi/{certificate.p7b, identity.pk8} 并通过应用内 FileProvider
-     * 封装为标准 content:// URI，零侵入满足上游 CarPlayRuntimeConfig 校验。
+     * 主线程轻量路径：仅当应用私有目录 filesDir/mfi 已存在成对证书时快速绑定 FileProvider URI，
+     * 绝不扫描外部挂载点或拷贝文件，杜绝主线程阻塞与 uid 1000 外部路径隔离异常。
      */
-    fun autoBindDownloadMfiIfMissing(context: Context): Boolean {
+    fun bindCachedInternalMfiIfPresent(context: Context): Boolean {
+        val internalDir = File(context.filesDir, "mfi")
+        val certFile = File(internalDir, "certificate.p7b")
+        val keyFile = File(internalDir, "identity.pk8")
+        if (!isValidMfiPair(certFile, keyFile)) return false
+        return bindInternalPairUris(context, certFile, keyFile)
+    }
+
+    /**
+     * 后台 IO 线程路径：若尚未绑定可读证书，按优先级扫描内部缓存、多挂载空间 Download/mfi
+     * 以及已插 U 盘（含只读挂载的 /storage/usbotg-otg1/mfi），成对原子拷入 filesDir/mfi 并绑定。
+     */
+    @Synchronized
+    fun importAndBindExternalMfi(context: Context): Boolean {
         val currentTarget = AirPlayPersistence.loadMfiTarget(context)
         val existingCert = AirPlayPersistence.loadLocalMfiCertificateUri(context)
         val existingKey = AirPlayPersistence.loadLocalMfiPrivateKeyUri(context)
         if (currentTarget == MfiTarget.LOCAL_FILES &&
+            existingCert.contains("/internal_mfi/") &&
+            existingKey.contains("/internal_mfi/") &&
             isContentUriReadable(context, existingCert) &&
             isContentUriReadable(context, existingKey)
         ) {
             return true
         }
-        val mfiDir = defaultDownloadMfiDir() ?: return false
-        val certFile = File(mfiDir, "certificate.p7b")
-        val keyFile = File(mfiDir, "identity.pk8")
-        if (!certFile.isFile || !keyFile.isFile || !certFile.canRead() || !keyFile.canRead()) {
-            return false
+        if (bindCachedInternalMfiIfPresent(context)) {
+            return true
         }
-        return runCatching {
-            val authority = "${context.packageName}.fileprovider"
-            val certUri = FileProvider.getUriForFile(context, authority, certFile).toString()
-            val keyUri = FileProvider.getUriForFile(context, authority, keyFile).toString()
-            AirPlayPersistence.saveMfiTarget(context, MfiTarget.LOCAL_FILES)
-            AirPlayPersistence.saveLocalMfiCertificateUri(context, certUri)
-            AirPlayPersistence.saveLocalMfiPrivateKeyUri(context, keyUri)
+
+        val sourceDir = candidateExternalMfiDirs(context).firstOrNull { dir ->
+            isValidMfiPair(File(dir, "certificate.p7b"), File(dir, "identity.pk8"))
+        } ?: return if (
+            currentTarget == MfiTarget.LOCAL_FILES &&
+            isContentUriReadable(context, existingCert) &&
+            isContentUriReadable(context, existingKey)
+        ) {
             true
+        } else {
+            false
+        }
+
+        val internalDir = File(context.filesDir, "mfi").apply { mkdirs() }
+        val certTmp = File(internalDir, "certificate.p7b.tmp")
+        val keyTmp = File(internalDir, "identity.pk8.tmp")
+        val certDest = File(internalDir, "certificate.p7b")
+        val keyDest = File(internalDir, "identity.pk8")
+
+        return runCatching {
+            File(sourceDir, "certificate.p7b").inputStream().use { input ->
+                certTmp.outputStream().use { output -> input.copyTo(output) }
+            }
+            File(sourceDir, "identity.pk8").inputStream().use { input ->
+                keyTmp.outputStream().use { output -> input.copyTo(output) }
+            }
+            check(isValidMfiPair(certTmp, keyTmp)) { "copied MFi pair is incomplete" }
+            if (certDest.exists()) certDest.delete()
+            if (keyDest.exists()) keyDest.delete()
+            check(certTmp.renameTo(certDest) && keyTmp.renameTo(keyDest)) { "failed to commit MFi pair" }
+            bindInternalPairUris(context, certDest, keyDest)
+        }.onFailure {
+            certTmp.delete()
+            keyTmp.delete()
         }.getOrDefault(false)
     }
+
+    /** 兼容入口：供后台调用。 */
+    fun autoBindDownloadMfiIfMissing(context: Context): Boolean =
+        bindCachedInternalMfiIfPresent(context) || importAndBindExternalMfi(context)
+
+    private fun bindInternalPairUris(
+        context: Context,
+        certFile: File,
+        keyFile: File,
+    ): Boolean = runCatching {
+        val authority = "${context.packageName}.fileprovider"
+        val certUri = FileProvider.getUriForFile(context, authority, certFile).toString()
+        val keyUri = FileProvider.getUriForFile(context, authority, keyFile).toString()
+        AirPlayPersistence.saveMfiTarget(context, MfiTarget.LOCAL_FILES)
+        AirPlayPersistence.saveLocalMfiCertificateUri(context, certUri)
+        AirPlayPersistence.saveLocalMfiPrivateKeyUri(context, keyUri)
+        true
+    }.getOrDefault(false)
+
+    internal fun isValidMfiPair(certFile: File, keyFile: File): Boolean =
+        certFile.isFile &&
+            keyFile.isFile &&
+            certFile.canRead() &&
+            keyFile.canRead() &&
+            certFile.length() >= MIN_MFI_FILE_BYTES &&
+            keyFile.length() >= MIN_MFI_FILE_BYTES
 
     fun isContentUriReadable(context: Context, rawUri: String): Boolean {
         if (!rawUri.startsWith("content://")) return false
         return runCatching {
-            context.contentResolver.openInputStream(Uri.parse(rawUri))?.use { true } ?: false
+            context.contentResolver.openInputStream(Uri.parse(rawUri))?.use { stream ->
+                stream.read() != -1
+            } ?: false
         }.getOrDefault(false)
     }
 
@@ -110,12 +192,20 @@ object XingruiPreset {
         keyUri.startsWith("content://")
 
     @Suppress("DEPRECATION")
-    private fun defaultDownloadMfiDir(): File? {
-        val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        val direct = File(downloads, "mfi")
-        if (direct.isDirectory) return direct
-        val fallback = File("/sdcard/Download/mfi")
-        return fallback.takeIf { it.isDirectory }
+    private fun candidateExternalMfiDirs(context: Context): List<File> {
+        val dirs = linkedSetOf<File>()
+        dirs.add(File("/storage/emulated/0/Download/mfi"))
+        dirs.add(File("/data/media/0/Download/mfi"))
+        runCatching {
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        }.getOrNull()?.let { dirs.add(File(it, "mfi")) }
+        dirs.add(File("/sdcard/Download/mfi"))
+        dirs.add(File("/storage/usbotg-otg1/mfi"))
+        VehicleProbeExporter.detectReadableUsbDirs(context).forEach { usbRoot ->
+            dirs.add(File(usbRoot, "mfi"))
+            dirs.add(File(File(usbRoot, "Download"), "mfi"))
+        }
+        return dirs.toList()
     }
 
     fun loadAppearanceMode(context: Context): AppearanceMode {

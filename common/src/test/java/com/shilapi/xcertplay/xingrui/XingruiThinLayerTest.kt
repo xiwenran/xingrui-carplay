@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.file.Files
 
 class XingruiThinLayerTest {
     @Test
@@ -46,5 +47,22 @@ class XingruiThinLayerTest {
         assertEquals("app-debug.apk", AppUpdater.sanitizeApkFileName("../../etc/app-debug.apk"))
         assertEquals("xingrui-carplay-update.apk", AppUpdater.sanitizeApkFileName(".."))
         assertEquals("my_release.apk", AppUpdater.sanitizeApkFileName("my release.apk"))
+    }
+
+    @Test
+    fun validMfiPairRequiresBothFilesWithMinimumLength() {
+        val dir = Files.createTempDirectory("xingrui-mfi-test").toFile()
+        try {
+            val cert = dir.resolve("certificate.p7b")
+            val key = dir.resolve("identity.pk8")
+            cert.writeBytes(ByteArray(128) { 1 })
+            assertFalse(XingruiPreset.isValidMfiPair(cert, key))
+            key.writeBytes(ByteArray(16) { 2 })
+            assertFalse(XingruiPreset.isValidMfiPair(cert, key))
+            key.writeBytes(ByteArray(128) { 2 })
+            assertTrue(XingruiPreset.isValidMfiPair(cert, key))
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

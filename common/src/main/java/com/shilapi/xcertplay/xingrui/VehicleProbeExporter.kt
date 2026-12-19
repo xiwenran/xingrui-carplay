@@ -29,7 +29,16 @@ object VehicleProbeExporter {
         val summary: String,
     )
 
-    fun detectWritableUsbDir(context: Context): File? {
+    fun detectWritableUsbDir(context: Context): File? =
+        detectExternalVolumeDirs(context, requireWritable = true).firstOrNull()
+
+    fun detectReadableUsbDirs(context: Context): List<File> =
+        detectExternalVolumeDirs(context, requireWritable = false)
+
+    private fun detectExternalVolumeDirs(
+        context: Context,
+        requireWritable: Boolean,
+    ): List<File> {
         val candidates = linkedSetOf<File>()
         val primaryPath = runCatching {
             @Suppress("DEPRECATION")
@@ -38,7 +47,7 @@ object VehicleProbeExporter {
 
         context.getExternalFilesDirs(null).filterNotNull().forEach { dir ->
             val root = extractVolumeRoot(dir)
-            if (root != null && root.canonicalPath != primaryPath) {
+            if (root != null && runCatching { root.canonicalPath }.getOrNull() != primaryPath) {
                 candidates.add(root)
             }
         }
@@ -67,8 +76,8 @@ object VehicleProbeExporter {
             }
         }
 
-        return candidates.firstOrNull { dir ->
-            dir.isDirectory && dir.canWrite()
+        return candidates.filter { dir ->
+            dir.isDirectory && dir.canRead() && (!requireWritable || dir.canWrite())
         }
     }
 
