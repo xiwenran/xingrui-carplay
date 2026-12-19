@@ -175,9 +175,10 @@ object AppUpdater {
     }
 
     private fun fetchTextWithFallback(useCnMirror: Boolean): String {
+        // GitHub Releases JSON 仅几 KB，直连 api.github.com 最稳；gh-proxy 仅用于下方大体积 APK 下载加速
         val urls = buildList {
-            if (useCnMirror) add("$CN_MIRROR_PREFIX$RELEASE_API")
             add(RELEASE_API)
+            if (useCnMirror) add("$CN_MIRROR_PREFIX$RELEASE_API")
         }
         var lastError: Throwable? = null
         for (url in urls) {

@@ -47,6 +47,7 @@ object XingruiPreset {
     fun applyDefaultsIfNeeded(context: Context) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         if (!prefs.getBoolean(KEY_PRESET_APPLIED, false)) {
+            AirPlayPersistence.saveMfiTarget(context, MfiTarget.LOCAL_FILES)
             AirPlayPersistence.saveHideBottomBar(context, false)
             AirPlayPersistence.saveHideTopBar(context, false)
             AirPlayPersistence.saveFps(context, AirPlayDisplaySettings.MAX_FPS)

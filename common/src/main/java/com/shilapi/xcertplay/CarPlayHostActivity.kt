@@ -566,14 +566,17 @@ class CarPlayHostActivity : ComponentActivity() {
     private var xingruiDownloadingProgress by mutableStateOf<Int?>(null)
     private var xingruiPendingRelease by mutableStateOf<AppUpdater.ReleaseInfo?>(null)
     private var xingruiExportStatus by mutableStateOf("")
+    private var storagePermissionAttempted = false
     private val storagePermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            storagePermissionAttempted = true
             if (XingruiPreset.autoBindDownloadMfiIfMissing(this)) {
                 mfiTarget = AirPlayPersistence.loadMfiTarget(this)
                 localMfiCertificateUri = AirPlayPersistence.loadLocalMfiCertificateUri(this)
                 localMfiPrivateKeyUri = AirPlayPersistence.loadLocalMfiPrivateKeyUri(this)
                 Toast.makeText(this, "已自动加载 Download/mfi 本地证书", Toast.LENGTH_SHORT).show()
             }
+            if (!menuOpen) requestStartupPrerequisites()
         }
     private var settingsCategory by mutableStateOf<SettingsCategory?>(null)
     private var settingsTwoPane = false
@@ -695,7 +698,6 @@ class CarPlayHostActivity : ComponentActivity() {
         xingruiAppearanceMode = XingruiPreset.loadAppearanceMode(this)
         xingruiCnMirrorEnabled = XingruiPreset.loadCnMirrorEnabled(this)
         loadPersistedSettings()
-        requestStoragePermissionsIfNeeded()
         locationPermissionAvailable = hasFineLocationPermission()
         setContentView(buildContentView())
         applyFullscreenMode()
@@ -797,6 +799,16 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     private fun requestStartupPrerequisites() {
+        if (!storagePermissionAttempted && needsStoragePermissions()) {
+            storagePermissionAttempted = true
+            requestStoragePermissionsIfNeeded()
+            return
+        }
+        if (XingruiPreset.autoBindDownloadMfiIfMissing(this)) {
+            mfiTarget = AirPlayPersistence.loadMfiTarget(this)
+            localMfiCertificateUri = AirPlayPersistence.loadLocalMfiCertificateUri(this)
+            localMfiPrivateKeyUri = AirPlayPersistence.loadLocalMfiPrivateKeyUri(this)
+        }
         if (locationReportingEnabled && !locationPermissionAvailable) {
             requestLocationPermission()
             return
@@ -3074,6 +3086,14 @@ class CarPlayHostActivity : ComponentActivity() {
         }
     }
 
+    private fun needsStoragePermissions(): Boolean {
+        if (Build.VERSION.SDK_INT > Build.VERSION_CODES.S_V2) return false
+        return arrayOf(
+            Manifest.permission.READ_EXTERNAL_STORAGE,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE,
+        ).any { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+    }
+
     private fun requestStoragePermissionsIfNeeded() {
         if (Build.VERSION.SDK_INT > Build.VERSION_CODES.S_V2) return
         val needed = arrayOf(
@@ -3123,12 +3143,17 @@ class CarPlayHostActivity : ComponentActivity() {
         val actions = XingruiSettingsActions(
             onCloseAndApply = {
                 xingruiAdvancedSettingsOpen = false
+                XingruiPreset.saveAppearanceMode(this, xingruiAppearanceMode)
+                XingruiPreset.saveCnMirrorEnabled(this, xingruiCnMirrorEnabled)
                 saveSettingsAndReconnect()
                 applyFullscreenMode()
             },
             onDiscard = {
                 xingruiAdvancedSettingsOpen = false
+                xingruiAppearanceMode = XingruiPreset.loadAppearanceMode(this)
+                xingruiCnMirrorEnabled = XingruiPreset.loadCnMirrorEnabled(this)
                 cancelSettingsEdits()
+                applyFullscreenMode()
             },
             onKeepBottomBarChange = { keep ->
                 hideBottomBar = !keep
@@ -3142,7 +3167,6 @@ class CarPlayHostActivity : ComponentActivity() {
             },
             onAppearanceChange = { mode ->
                 xingruiAppearanceMode = mode
-                XingruiPreset.saveAppearanceMode(this, mode)
             },
             onOpenSafeAreaEditor = { openSafeAreaEditor() },
             onWirelessChange = { enabled -> wirelessEnabled = enabled },
@@ -3165,7 +3189,6 @@ class CarPlayHostActivity : ComponentActivity() {
             },
             onCnMirrorChange = { enabled ->
                 xingruiCnMirrorEnabled = enabled
-                XingruiPreset.saveCnMirrorEnabled(this, enabled)
             },
             onCheckUpdate = {
                 if (!xingruiCheckingUpdate) {
@@ -3215,19 +3238,35 @@ class CarPlayHostActivity : ComponentActivity() {
                 }
             },
             onExportProbe = {
-                requestStoragePermissionsIfNeeded()
-                val actSize = currentActivitySize()
-                val diagText = lastVehicleDataDiagnostics ?: vehicleDataStatusText
-                lifecycleScope.launch(Dispatchers.IO) {
-                    val result = VehicleProbeExporter.export(
-                        activity = this@CarPlayHostActivity,
-                        vehicleDiagnosticsText = diagText,
-                        currentWidthPx = actSize?.width ?: 0,
-                        currentHeightPx = actSize?.height ?: 0,
-                    )
-                    withContext(Dispatchers.Main) {
-                        xingruiExportStatus = if (result.ok) "导出成功" else "导出失败"
-                        Toast.makeText(this@CarPlayHostActivity, result.summary, Toast.LENGTH_LONG).show()
+                if (needsStoragePermissions()) {
+                    requestStoragePermissionsIfNeeded()
+                    Toast.makeText(this, "请先授予存储权限后再点一次导出", Toast.LENGTH_SHORT).show()
+                } else {
+                    val actSize = currentActivitySize()
+                    xingruiExportStatus = "正在采集…"
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        val diagText = (lastVehicleDataDiagnostics ?: vehicleDataStatusText)
+                            .takeIf { it.isNotBlank() }
+                            ?: runCatching {
+                                val probe = createVehicleDataSource(diagnostic = true)
+                                try {
+                                    probe.start()
+                                    kotlinx.coroutines.delay(400)
+                                    probe.diagnostics()
+                                } finally {
+                                    probe.close()
+                                }
+                            }.getOrNull()
+                        val result = VehicleProbeExporter.export(
+                            activity = this@CarPlayHostActivity,
+                            vehicleDiagnosticsText = diagText,
+                            currentWidthPx = actSize?.width ?: 0,
+                            currentHeightPx = actSize?.height ?: 0,
+                        )
+                        withContext(Dispatchers.Main) {
+                            xingruiExportStatus = if (result.ok) "导出成功" else "导出失败"
+                            Toast.makeText(this@CarPlayHostActivity, result.summary, Toast.LENGTH_LONG).show()
+                        }
                     }
                 }
             },
