@@ -84,7 +84,7 @@ fun XingruiHomeScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 LvIcon(
-                    res = R.drawable.ic_ms_settings,
+                    icon = R.drawable.ic_ms_settings,
                     tint = gearTint,
                     size = 22.dp,
                 )
@@ -117,7 +117,7 @@ fun XingruiHomeScreen(
                     contentAlignment = Alignment.Center,
                 ) {
                     LvIcon(
-                        res = R.drawable.ic_ms_play_circle,
+                        icon = R.drawable.ic_ms_play_circle,
                         tint = Color.White,
                         size = 42.dp,
                     )

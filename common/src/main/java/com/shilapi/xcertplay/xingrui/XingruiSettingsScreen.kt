@@ -222,7 +222,7 @@ fun XingruiSettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(11.dp),
                     ) {
                         LvIcon(
-                            res = tab.icon,
+                            icon = tab.icon,
                             tint = if (active) palette.textPrimary else palette.textSecondary,
                             size = 18.dp,
                         )
