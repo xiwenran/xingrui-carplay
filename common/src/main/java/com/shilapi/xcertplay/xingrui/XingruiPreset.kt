@@ -80,10 +80,20 @@ object XingruiPreset {
     }
 
     /**
-     * 主线程轻量路径：仅当应用私有目录 filesDir/mfi 已存在成对证书时快速绑定 FileProvider URI，
-     * 绝不扫描外部挂载点或拷贝文件，杜绝主线程阻塞与 uid 1000 外部路径隔离异常。
+     * 主线程轻量路径：仅当当前目标为 LOCAL_FILES、尚未就绪且应用私有目录 filesDir/mfi
+     * 已存在成对证书时快速绑定 FileProvider URI，不覆盖用户主动选择的 REMOTE/CH341/I2C 模式。
      */
     fun bindCachedInternalMfiIfPresent(context: Context): Boolean {
+        if (AirPlayPersistence.loadMfiTarget(context) != MfiTarget.LOCAL_FILES) return false
+        val existingCert = AirPlayPersistence.loadLocalMfiCertificateUri(context)
+        val existingKey = AirPlayPersistence.loadLocalMfiPrivateKeyUri(context)
+        if (existingCert.contains("/internal_mfi/") &&
+            existingKey.contains("/internal_mfi/") &&
+            isContentUriReadable(context, existingCert) &&
+            isContentUriReadable(context, existingKey)
+        ) {
+            return true
+        }
         val internalDir = File(context.filesDir, "mfi")
         val certFile = File(internalDir, "certificate.p7b")
         val keyFile = File(internalDir, "identity.pk8")
@@ -92,36 +102,45 @@ object XingruiPreset {
     }
 
     /**
-     * 后台 IO 线程路径：若尚未绑定可读证书，按优先级扫描内部缓存、多挂载空间 Download/mfi
-     * 以及已插 U 盘（含只读挂载的 /storage/usbotg-otg1/mfi），成对原子拷入 filesDir/mfi 并绑定。
+     * 后台 IO 线程路径：按优先级扫描多挂载空间 Download/mfi 与已插 U 盘（含只读挂载），
+     * 成对原子拷入 filesDir/mfi 并绑定。当 [forceRefreshFromExternal] 为 true（用户手动点击导入）时，
+     * 优先从外部 U 盘或 Download/mfi 重新拉取覆盖旧缓存，防止首次误拷坏证书后无法更新。
      */
     @Synchronized
-    fun importAndBindExternalMfi(context: Context): Boolean {
+    fun importAndBindExternalMfi(
+        context: Context,
+        forceRefreshFromExternal: Boolean = false,
+    ): Boolean {
         val currentTarget = AirPlayPersistence.loadMfiTarget(context)
         val existingCert = AirPlayPersistence.loadLocalMfiCertificateUri(context)
         val existingKey = AirPlayPersistence.loadLocalMfiPrivateKeyUri(context)
-        if (currentTarget == MfiTarget.LOCAL_FILES &&
-            existingCert.contains("/internal_mfi/") &&
-            existingKey.contains("/internal_mfi/") &&
-            isContentUriReadable(context, existingCert) &&
-            isContentUriReadable(context, existingKey)
-        ) {
-            return true
-        }
-        if (bindCachedInternalMfiIfPresent(context)) {
-            return true
+        if (!forceRefreshFromExternal) {
+            if (currentTarget == MfiTarget.LOCAL_FILES &&
+                existingCert.contains("/internal_mfi/") &&
+                existingKey.contains("/internal_mfi/") &&
+                isContentUriReadable(context, existingCert) &&
+                isContentUriReadable(context, existingKey)
+            ) {
+                return true
+            }
+            if (bindCachedInternalMfiIfPresent(context)) {
+                return true
+            }
         }
 
         val sourceDir = candidateExternalMfiDirs(context).firstOrNull { dir ->
             isValidMfiPair(File(dir, "certificate.p7b"), File(dir, "identity.pk8"))
-        } ?: return if (
-            currentTarget == MfiTarget.LOCAL_FILES &&
-            isContentUriReadable(context, existingCert) &&
-            isContentUriReadable(context, existingKey)
-        ) {
-            true
-        } else {
-            false
+        }
+        if (sourceDir == null) {
+            val internalDir = File(context.filesDir, "mfi")
+            val cachedCert = File(internalDir, "certificate.p7b")
+            val cachedKey = File(internalDir, "identity.pk8")
+            if (isValidMfiPair(cachedCert, cachedKey)) {
+                return bindInternalPairUris(context, cachedCert, cachedKey)
+            }
+            return currentTarget == MfiTarget.LOCAL_FILES &&
+                isContentUriReadable(context, existingCert) &&
+                isContentUriReadable(context, existingKey)
         }
 
         val internalDir = File(context.filesDir, "mfi").apply { mkdirs() }

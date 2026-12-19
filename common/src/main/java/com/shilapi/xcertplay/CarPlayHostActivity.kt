@@ -577,6 +577,7 @@ class CarPlayHostActivity : ComponentActivity() {
     private var xingruiExportStatus by mutableStateOf("")
     private var storagePermissionAttempted = false
     private var awaitingStoragePermission = false
+    private var wirelessPermissionFallbackAllowed = false
     private var externalMfiImportAttempted = false
     private var externalMfiImporting = false
     private var settingsLogSnapshot by mutableStateOf<List<ScreenLogLine>>(emptyList())
@@ -592,13 +593,17 @@ class CarPlayHostActivity : ComponentActivity() {
     private fun importExternalMfiAsync(
         showFeedback: Boolean,
         promptOnMissing: Boolean = showFeedback,
+        forceRefreshFromExternal: Boolean = false,
         onDone: ((Boolean) -> Unit)? = null,
     ) {
         if (externalMfiImporting) return
         externalMfiImporting = true
         lifecycleScope.launch {
             val bound = withContext(Dispatchers.IO) {
-                XingruiPreset.importAndBindExternalMfi(applicationContext)
+                XingruiPreset.importAndBindExternalMfi(
+                    context = applicationContext,
+                    forceRefreshFromExternal = forceRefreshFromExternal,
+                )
             }
             externalMfiImporting = false
             if (bound) {
@@ -770,7 +775,8 @@ class CarPlayHostActivity : ComponentActivity() {
         )
         val reusedBackgroundSession = adoptBackgroundSession()
         microphoneAvailable =
-            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            Process.myUid() == Process.SYSTEM_UID ||
+                checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         microphonePermissionResolved = microphoneAvailable
         if (reusedBackgroundSession) {
             updateDebugOverlays()
@@ -781,7 +787,8 @@ class CarPlayHostActivity : ComponentActivity() {
                 microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
             }.onFailure {
                 microphoneAvailable =
-                    checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                    Process.myUid() == Process.SYSTEM_UID ||
+                        checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
                 microphonePermissionResolved = true
                 requestStartupPrerequisites()
             }
@@ -889,13 +896,20 @@ class CarPlayHostActivity : ComponentActivity() {
         }.onFailure {
             awaitingLocationPermission = false
             locationPermissionAvailable = hasFineLocationPermission()
-            if (!locationPermissionAvailable) locationReportingEnabled = false
-            maybeStartCarPlay()
+            if (!locationPermissionAvailable && locationReportingEnabled) {
+                locationReportingEnabled = false
+                if (!menuOpen) {
+                    AirPlayPersistence.saveLocationReportingEnabled(this, false)
+                }
+            }
+            updateResolutionMenu()
+            if (!menuOpen) requestStartupPrerequisites()
         }
     }
 
     private fun hasFineLocationPermission(): Boolean =
-        checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) ==
+        Process.myUid() == Process.SYSTEM_UID ||
+            checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) ==
             PackageManager.PERMISSION_GRANTED
 
     private fun requestVpnConsent() {
@@ -927,13 +941,13 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     private fun requestWirelessPermissions() {
-        val permissions = requiredWirelessPermissions()
-        if (permissions.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) {
+        if (hasRequiredWirelessPermissions()) {
             wirelessPermissionsReady = true
             updateHotspotStatusBlock()
             maybeStartCarPlay()
             return
         }
+        val permissions = requiredWirelessPermissions()
         wirelessPermissionsReady = false
         updateHotspotStatusBlock()
         awaitingWirelessPermissions = true
@@ -941,17 +955,21 @@ class CarPlayHostActivity : ComponentActivity() {
             wirelessPermissions.launch(permissions.toTypedArray())
         }.onFailure {
             awaitingWirelessPermissions = false
-            wirelessPermissionsReady =
-                hasRequiredWirelessPermissions() || Process.myUid() == Process.SYSTEM_UID
+            if (Process.myUid() == Process.SYSTEM_UID) {
+                wirelessPermissionFallbackAllowed = true
+            }
+            wirelessPermissionsReady = hasRequiredWirelessPermissions()
             updateHotspotStatusBlock()
             maybeStartCarPlay()
         }
     }
 
     private fun hasRequiredWirelessPermissions(): Boolean =
-        requiredWirelessPermissions().all {
-            checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
-        }
+        Process.myUid() == Process.SYSTEM_UID ||
+            wirelessPermissionFallbackAllowed ||
+            requiredWirelessPermissions().all {
+                checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
+            }
 
     private fun requiredWirelessPermissions(): List<String> = when {
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> listOf(
@@ -1543,7 +1561,8 @@ class CarPlayHostActivity : ComponentActivity() {
             vehicleSpeedPermission.launch("android.car.permission.CAR_SPEED")
         }.onFailure {
             vehicleSpeedPermissionPending = false
-            maybeStartCarPlay()
+            updateVehicleDataStatus()
+            if (!menuOpen) requestStartupPrerequisites()
         }
     }
 
@@ -3257,7 +3276,9 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     private fun needsStoragePermissions(): Boolean {
-        if (Build.VERSION.SDK_INT > Build.VERSION_CODES.S_V2) return false
+        if (Build.VERSION.SDK_INT > Build.VERSION_CODES.S_V2 || Process.myUid() == Process.SYSTEM_UID) {
+            return false
+        }
         return arrayOf(
             Manifest.permission.READ_EXTERNAL_STORAGE,
             Manifest.permission.WRITE_EXTERNAL_STORAGE,
@@ -3378,7 +3399,7 @@ class CarPlayHostActivity : ComponentActivity() {
             },
             onAutoStartChange = { enabled -> autoStartOnBoot = enabled },
             onAutoBindMfi = {
-                importExternalMfiAsync(showFeedback = true)
+                importExternalMfiAsync(showFeedback = true, forceRefreshFromExternal = true)
             },
             onAudioFocusChange = { enabled -> onAudioFocusEnabledChanged(enabled) },
             onAdvancedAudioMappingChange = { enabled -> onAdvancedAudioChannelMappingChanged(enabled) },
@@ -3705,7 +3726,11 @@ class CarPlayHostActivity : ComponentActivity() {
                             externalActivityInProgress = true
                             launchDocumentPicker(localMfiCertificatePicker, arrayOf("*/*")) {
                                 externalActivityInProgress = false
-                                importExternalMfiAsync(showFeedback = true, promptOnMissing = false) { bound ->
+                                importExternalMfiAsync(
+                                    showFeedback = true,
+                                    promptOnMissing = false,
+                                    forceRefreshFromExternal = true,
+                                ) { bound ->
                                     if (!bound) {
                                         mfiError = "车机无文件选择器且未扫到证书，请将 certificate.p7b 与 identity.pk8 放入 U 盘 mfi/ 或内部 Download/mfi/"
                                     }
@@ -3718,7 +3743,11 @@ class CarPlayHostActivity : ComponentActivity() {
                             externalActivityInProgress = true
                             launchDocumentPicker(localMfiPrivateKeyPicker, arrayOf("*/*")) {
                                 externalActivityInProgress = false
-                                importExternalMfiAsync(showFeedback = true, promptOnMissing = false) { bound ->
+                                importExternalMfiAsync(
+                                    showFeedback = true,
+                                    promptOnMissing = false,
+                                    forceRefreshFromExternal = true,
+                                ) { bound ->
                                     if (!bound) {
                                         mfiError = "车机无文件选择器且未扫到私钥，请将 certificate.p7b 与 identity.pk8 放入 U 盘 mfi/ 或内部 Download/mfi/"
                                     }
