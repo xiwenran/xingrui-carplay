@@ -5,9 +5,9 @@
 ## 项目坐标
 
 - **定位与仓库映射**：`~/xingrui-carplay/` ↔ GitHub `xiwenran/xingrui-carplay`（完全独立维护，不再迁就上游目录约束）
-- **唯一进度真源与双篇核心方案**：`docs/roadmap.md`（进度与里程碑）、`docs/product-plan.md`（完整产品方案）、`docs/technical-plan.md`（完整技术架构与 E02 性能优化方案）、`docs/e02-database-catalog.md`（全车 5 套数据库零遗漏字典）
-- **Obsidian 常青操作指南**：`~/Obsidian/PersonalWiki/操作/25款吉利星瑞昆仑版无盒子CarPlay安装与工具指南.md`
-- **本机配套制盘与实车诊断档案**：`~/乱七八糟/xingrui-carplay-tool/`（实车 VHAL 与硬件真值见 `probes/`）
+- **唯一进度真源与双篇核心方案**：`docs/roadmap.md`（进度与里程碑）、`docs/product-plan.md`（完整产品方案）、`docs/technical-plan.md`（完整技术架构与 E02 性能优化方案）、`docs/e02-database-catalog.md`（全车 5 套数据库零遗漏字典）、`docs/probes/ihu623g_v010_probe.txt`（实车 VHAL 与硬件探测基线）
+- **Obsidian 常青指南与方案**：`~/Obsidian/PersonalWiki/方案/工程项目/星瑞CarPlay-产品方案.md`、`~/Obsidian/PersonalWiki/方案/工程项目/星瑞CarPlay-技术架构方案.md`、`~/Obsidian/PersonalWiki/操作/25款吉利星瑞昆仑版无盒子CarPlay安装与工具指南.md`
+- **本机配套制盘工具箱**：`~/乱七八糟/xingrui-carplay-tool/`
 - **项目使用说明**：`README_XINGRUI.md`
 
 ## 项目专属安全红线（违反即阻断）
