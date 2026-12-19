@@ -27,7 +27,7 @@
 - **第一级（`v0.1.0` 已枚举目录元数据）**：包含 `HVAC_*`、`SEAT_*`、`WINDOW_*`、`PERF_VEHICLE_SPEED`、`CURRENT_GEAR`、`FUEL_LEVEL (0x11600307)`、`INFO_FUEL_CAPACITY (0x11600104)`、`OBD2_LIVE_FRAME (0x11E00D00)` 等标准 VHAL ID。**硬门禁**：`v0.1.0` 仅枚举了目录（含平台纯电占位项，且 VHAL 油量标准单位为 `mL`），一切读写功能必须以 **`v0.2` 探针调用 `getProperty` 读回非空合法实值** 作为激活开关。
 - **第二级（E02 官方库与参考包已定位 ID，待 `v0.2` 无截断探针实车复核）**：
   - 官方 E02 `property.json` / `scene-engine-db` 精确 ID：舱内温度 `1051648`、车外温度 `1051392`、座椅重力感应 `356518832` / `759237888`、雨量传感器 `1052160`、后挡除霜与外后视镜电加热 `320865556`、后视镜折叠 `287312709`、车窗/天窗(`area=65536`)/遮阳帘(`area=131072`) `0–100%` 开度 `322964416`、四门状态 `588267520`、中控门锁 `537921792`、空气循环 `269764096`、风向 `356517121`、风量 `356517120`、座椅通风 `356517139`、座椅加热 `356517131`、显示日夜模式 `538247424`。
-  - `v0.2` 探针专项锁定项：① 原车设置点按 **「驾驶模式（经济/舒适/运动/智能）」** 时唯一跳变的 `0x2140xxxx` 属性 ID 与 4 个官方整数值；② `SEAT_*_POS` 与 `MIRROR_Y/Z_POS` 连续位置回读有效性；③ 8 颗雷达（重点 4 个橙色角）、`TIRE_TEMP` 四轮胎温、`STEERING_ANGLE_DEG`、`ODOMETER_TOTAL_KM`、`CHARGE_VOLTAGE_V` 精确通道；④ `10.2"` 仪表 `DisplayManager` 副屏 ID、亿咖通系统库（`DimInteraction` / `IDrPosClient` / `MediaCenterAPI` / `VrMusicCtrlAPI`）在 `uid 1000` 非 `/system/priv-app` 下的类加载可达性、方向盘 `KeyEvent` 键码与内置 `DCIM` 路径。
+  - `v0.2` 探针专项锁定项（解除 `VehicleProbeExporter.kt` 中 `take(1000)` 与 `take(500)` 两处截断）：① 原车设置点按 **「驾驶模式（经济/舒适/运动/智能）」** 时唯一跳变的 `0x2140xxxx` 属性 ID 与 4 个官方整数值；② `SEAT_*_POS` 与 `MIRROR_Y/Z_POS` 连续位置回读有效性；③ 8 颗雷达（重点 4 个橙色角）、`TIRE_TEMP` 四轮胎温、`STEERING_ANGLE_DEG`、`ODOMETER_TOTAL_KM`、`CHARGE_VOLTAGE_V` 精确通道，以及 `OBD2_LIVE_FRAME (0x11E00D00)` 实际填充的电压/瞬时燃油 PID 位图；④ `CameraManager`（验证 `CAMERA_ID_AVM` 独占策略与出厂 `avm_calib_res` 标定路径）、`10.2"` 仪表 `DisplayManager` 副屏 ID、亿咖通系统库（`DimInteraction` / `IDrPosClient` / `MediaCenterAPI` / `VrMusicCtrlAPI` / `IDayNightMode`）在 `uid 1000` 非 `/system/priv-app` 下的类加载可达性、方向盘 `KeyEvent` 键码与内置 `DCIM` 读写权限。
 - **第三级（物理无硬件或物理断电边界）**：25 款 1.5TD 昆仑版无原厂氛围灯、无座椅按摩气袋、无车内 OMS 摄像头、无电动关尾门撑杆；主驾推门下电后车机进入 `STRMODE` 断电休眠，离车锁车归原车 BCM 与吉利手机 App。
 
 ---
@@ -35,7 +35,7 @@
 ## 三、车规安全红线、两态电源管理与执行器硬互锁
 
 ### 3.1 两态零耗电电源总闸与「一键彻底退出归还原车」状态机
-1. **拔除历史常驻锁**：直接删除 `shared/AndroidManifest.xml` 的 `WAKE_LOCK` 权限，清理 `CarPlayHostActivity`、`WirelessPerformanceLock` 与 `CarPlayMediaSessionService` 后台保活逻辑，零 `AlarmManager` 定时唤醒。
+1. **拔除历史常驻锁**：直接删除 `shared/src/main/AndroidManifest.xml` 的 `WAKE_LOCK` 权限，清理 `CarPlayHostActivity`、`WirelessPerformanceLock` 与 `CarPlayMediaSessionService` 后台保活逻辑，零 `AlarmManager` 定时唤醒。
 2. **状态 A · 通电期退后台 / 手动关背光态（`AVNOFF` 仅关屏或切回原车桌面，未熄火或熄火未开主驾门）**：立即挂起 UI 帧循环与 OpenGL 相机渲染省算力，按需保持当前音乐输出或供手机 60fps 扫码秒看记录仪的本地 Wi-Fi HTTP 服务。
 3. **状态 B · 真实熄火推门休眠态（收到 `ecarx.intent.action.power.STRMODE` / 整车下电信号）**：**100ms 内**停止后台重连协程，强制销毁 `LocalOnlyHotspotManager`、`WifiLock`、`CarPlayMediaSessionService`、全量 VHAL/传感器回调与相机句柄，确保锁车后待机电流增量为 **`0 mA`**。
 4. **状态 C · 用户点击「一键彻底退出并归还原车」**：**500ms 内**按序执行 ① 释放 `DimInteraction` / `Presentation` 归还液晶仪表原厂画面 → ② 注销 `*` 键与 `R` 档倒车接管标志（100% 恢复弹原厂 `cn.carlinx.avm`） → ③ 注销 `MediaCenterAPI` 音源焦点与电话按键拦截 → ④ 关闭本地热点、落盘当前行程增量快照并解绑全部 VHAL 回调 → ⑤ 调用 `finishAndRemoveTask()` 配合进程干净退出（后台残留进程 `0`、内存占用 `0 MB`；若勾选暂停开机自启则同步写入 `BootReceiver` 跳过标志）。
@@ -44,7 +44,7 @@
 1. **转向、制动、油门、转向灯、前大灯、ADAS 域**：100% 只读不写。
 2. **默认驾驶模式「单一属性 4 枚举常量白名单」硬锁**：执行器仅接受 `v0.2` 实车捕获的唯一驾驶模式属性 ID 及 `{ECO, COMFORT, SPORT, SMART}` 4 个精确整数常量，配 `≥ 1000ms` 冷却防抖，支持抽屉手动切换与点火单次自动恢复（若网关限制非设置包名写入，自动降级为 `uid 1000` 一键弹窗拉起原车驾驶模式卡片）。
 3. **舒适与雨天/通话/倒车联动防抖复位契约**：
-   - 所有空调、除雾、循环、座椅冷暖、车窗/天窗、后视镜加热、媒体音量写操作强制 `≥ 300ms` 防抖与上下限硬限幅（温度 `16.0°C–32.0°C`、风量 `1–7`、座椅冷暖 `-3..+3`、车窗开度 `0–100%`）。
+   - 所有空调、除雾、循环、座椅冷暖、车窗/天窗、后视镜加热、媒体音量写操作强制 `≥ 300ms` 防抖，并严格按**实车 `CarPropertyConfig.minValue..maxValue` 与 E02 官方合法区间交集**执行动态硬限幅（E02 扩展属性：温度 `15.5°C–28.5°C`、风量 `1–9 档`、座椅通风 `356517139` / 加热 `356517131` 各自 `0–3 档`、车窗/天窗/遮阳帘开度 `0–100%`、系统媒体音量 `0–39`；若走标准 VHAL ID 则按实测硬件上下限校验）。
    - **成对状态快照与必达复位**：① **通话自动降空调风速**（接通时记录原风量 `F_prev`，若 `F_prev ≥ 3` 则降至 `1–2 档`；挂断或蓝牙断开瞬间无条件恢复 `F_prev`）；② **挂 `R` 档移动压低媒体音**（记录原音量 `V_prev`，若 `V_prev > 8` 压至 `8`；离开 `R` 档无条件恢复 `V_prev`）；③ **中大雨自动后视镜加热**（启动 10 分钟单次协程倒计时或熄火前强制发 `false` 关闭）；④ **雨雾护航雾灯**（手动关闭或熄火前强制复位关闭）；⑤ **飘雨自动关窗与一键升四窗**（仅发单次 `0%` 关窗指令，100% 依托原车 BCM 车窗防夹硬件）。
 4. **电动座椅与倒车后视镜下翻三重硬件级硬锁**：
    - **座椅自动移位**必须同时满足 ① `CURRENT_GEAR == GEAR_PARK`、② `PERF_VEHICLE_SPEED == 0.0f`（信号时间戳新鲜度 `< 500ms`）、③ `SEAT_*_POS` 连续位置回读实测有效（**若无位置回读传感器则严禁启用盲定时 `MOVE`**）；移动途中一旦车速 `> 0`、离开 P 档、检测到原车座椅实体键动作或触碰屏幕任意处，`50ms` 内发停止指令急停。
@@ -52,7 +52,9 @@
 
 ### 3.3 本地高危接口防越权安全五标尺（针对公开 `platform` 签名环境）
 - **局域网秒推 APK 升级双因子门禁**：因 AOSP `platform` 属公开 `test-keys`，上传接口强制校验车机端生成的**单次高熵随机 Token**（禁透传子进程），校验包名与 `SHA-256` 后必须在**车机物理屏幕弹出人工确认框**，由车主点击一次「确认升级」才调用 `PackageInstaller` 覆盖安装；GitHub 在线更新剔除第三方镜像，锁死官方 `https:443` 白名单逐跳复验重定向并强校 `SHA-256`。
-- **60fps 记录仪 HTTP 服务与寻车向导安全隔离**：HTTP 请求路径与记录仪根目录执行**双端对称 `canonicalPath` 前缀校验**（防软链逃逸与 `../` 目录穿越），锁死小写归一化 `.mp4/.ts/.jpg/.html` 只读白名单，URL 绑定单次会话随机 Token；手机离线寻车向导页采用纯原生 HTML/Canvas 内联单页（通过 HTTP `Cache-Control` / ServiceWorker 或 Blob 离线驻留 iPhone Safari，无任何外部远程脚本请求）；所有错误日志脱敏凭据与个人路径。
+- **60fps 记录仪 HTTP 服务与离线寻车向导安全隔离（符合 iOS 非 HTTPS 物理边界）**：
+  - 记录仪磁盘静态文件路由执行请求路径与记录仪根目录**双端对称 `canonicalPath` 前缀校验**（防软链逃逸与 `../` 目录穿越），**严格锁定纯媒体后缀（`.mp4/.ts/.jpg`）只读白名单**（严禁放行 U 盘/磁盘上的 `.html` 文件，彻底阻断外插 U 盘同源 XSS），URL 绑定单次会话随机 Token。
+  - 寻车交互向导页固定由应用内存路由 `/park/{token}` 动态渲染（全部动态字段转义，不依赖非 HTTPS 下被 iOS 硬禁用的 `ServiceWorker` 与 `DeviceOrientationEvent` 磁力计指南针）：采用**相对人体/车头朝向步进引导**，同时提供 **① 一键保存「倒放寻车路线＋四向周边车牌留证高清拼图」至 iPhone 相册** 与 **② `Content-Disposition: attachment` 一键下载自包含 `.html` 单文件至 iPhone 本地『文件』App**（本地打开 100% 永久离线可点「上一步/下一步」按钮，不怕 Safari 后台回收标签页）；所有错误日志脱敏凭据与个人路径。
 
 ---
 
@@ -74,7 +76,7 @@
 3. **Rust / C++ ARM64 NEON 无锁 0-GC 音频 DSP 与多音区分流**：重构 `shared/.../AudioStream` 与非静音 `MediaTap`，48kHz 16-bit PCM 直入原生 SPSC 无锁环形队列，由 `URGENT_AUDIO` 实时线程用 ARMv8 NEON SIMD 指令跑响度增益、软削波限幅、Mid/Side 3D 声场展宽、65Hz 动态低音与 10 段参量 EQ；通过 `AudioTrack.setPreferredDevice` 绑定 `CAR_AUDIO_BUS` 对应硬件总线实现主驾独立提示音闪避；未关门窗与胎温报警采用 APK 内置 `res/raw` 真人女声词条常驻 `SoundPool` 内存（**`< 30ms` 零依赖瞬时发声**）。
 4. **清除 `shared` 200ms 轮询，全栈 VHAL 事件回调 ＋ 死区过滤**：废除 `CarPropertyVehicleProvider` 轮询器，离散信号（挡位/四门/转向灯/雨量/防滑/ABS）全走 `ON_CHANGE`（不变时 0 唤醒）；连续信号（车速/转速/8 雷达/方向盘转角/胎温）限频 `5Hz–10Hz` 并设死区阈值过滤。
 5. **Android 9 界面禁用实时高斯模糊 ＋ 局部重组隔离**：Android 9 无硬件 `RenderEffect` 模糊，苹果液态玻璃质感一律采用**预烘焙多层半透明渐变纹理 ＋ 1px 高光描边**（`< 0.3 ms/帧`）；高频雷达光弧与数字通过 Compose `Modifier.drawWithCache` + lambda state 隔离，外层主容器 **0 重组**；顶底双栏全屏具备 `1920×1080` 沉浸与 `1920×968` 固定底栏零黑边自适应降级契约。
-6. **废除 `shared` 30MB 刷盘日志 ＋ 免手按循环切片锁存防 eMMC 磨损**：关闭 `SessionLogFile` 持续刷写闪存，日常运行日志与行程积分全部驻留 **`512 KB` 内存环形缓冲区**，仅在 P 档驻车结账（`< 4 KB` 原子落盘 `fsync + rename`）或手动导出 U 盘时写磁盘；记录仪异常事件锁存（急刹 `>0.55g` / `ABS_ACTIVE` / `TRACTION_CONTROL_ACTIVE` / 急转向 / 双闪）直接对原厂或外置固态 U 盘中的前后分段文件执行轻量硬链接/只读锁定索引，不重新转码复制大视频文件。
+6. **废除 `common` 30MB 刷盘日志 ＋ 免手按零转码流式锁存防覆盖**：关闭 `common/.../SessionLogFile.kt` 的 30MB 持续刷写闪存，日常运行日志与行程积分全部驻留 **`512 KB` 内存环形缓冲区**，仅在 P 档驻车结账（`< 4 KB` 原子落盘 `fsync + rename`）或手动导出 U 盘时写磁盘；记录仪异常事件锁存（急刹 `>0.55g` / `ABS_ACTIVE` / `TRACTION_CONTROL_ACTIVE` / 急转向 / 双闪）针对车载 FAT32/exFAT U 盘与 Android FUSE 不支持硬链接的物理特性，在当前录像分段封口后由后台低优 IO 线程**零转码原始字节流式拷贝（Stream Copy，0 CPU 编码开销）** 前后分段至独立防覆盖目录 `XingruiLockedEvents/`（拦住原厂记录仪循环 `unlink` 覆盖）。
 
 ---
 
