@@ -1,0 +1,171 @@
+package com.shilapi.xcertplay.xingrui.climate
+
+import com.shilapi.xcertplay.xingrui.vhal.XingruiVehicleActuator
+
+/**
+ * 车辆挡位（对齐 E02 289408001 与 VHAL 0x11400401：1=N, 2=R, 4=P, 8=D）。
+ */
+enum class VehicleGear(val rawCode: Int, val label: String) {
+    UNKNOWN(0, "未知"),
+    NEUTRAL(1, "N"),
+    REVERSE(2, "R"),
+    PARK(4, "P"),
+    DRIVE(8, "D"),
+    ;
+
+    companion object {
+        fun fromRawCode(code: Int): VehicleGear =
+            entries.firstOrNull { it.rawCode == code } ?: UNKNOWN
+    }
+}
+
+/** 当前激活的除雾/雨雾场景预设。 */
+enum class DefogPreset(val label: String) {
+    NONE("未开启"),
+    SILENT_FAST_DEFOG("静音速除雾"),
+    WARM_GLASS_DEFOG("暖风护玻璃"),
+    RAIN_FOG_ESCORT("雨雾护航"),
+}
+
+/** 「暖风护玻璃」冷车分阶段除湿状态。 */
+enum class WarmDefogPhase(val label: String) {
+    IDLE("待机"),
+    COLD_AC_PRE_DEHUMIDIFY("冷车 60s A/C 先除湿"),
+    WARM_AIR_ACTIVE("25°C 暖风护玻璃"),
+}
+
+/** 抽屉分组标签页（面向 14.6" 1920x1080 宽屏盲操零深滚动）。 */
+enum class ClimateDrawerTab(val title: String) {
+    HVAC_SEAT("空调与座椅"),
+    DEFOG_WEATHER("除雾与雨雾"),
+    WINDOWS_SHIELD("门窗与护眼"),
+}
+
+/** 持久化舒适车控用户偏好（可在设置或抽屉内即时调整）。 */
+data class ClimatePreferences(
+    val preferredDriveMode: XingruiVehicleActuator.DriveMode = XingruiVehicleActuator.DriveMode.COMFORT,
+    val autoRestoreDriveModeOnIgnition: Boolean = true,
+    val driveModeCalibration: XingruiVehicleActuator.DriveModeCalibration =
+        XingruiVehicleActuator.DriveModeCalibration.DEFAULT,
+    val autoSeatComfortOnStart: Boolean = true,
+    val autoPassengerSeatOffWhenEmpty: Boolean = true,
+    val autoMirrorHeatOnHeavyRain: Boolean = true,
+    val autoCloseWindowsOnRain: Boolean = true,
+    val autoRecircStrategyEnabled: Boolean = true,
+    val hometownOdorLockRecircInPark: Boolean = false,
+    val nightEyeShieldEnabled: Boolean = false,
+    val nightEyeShieldDimPercent: Int = DEFAULT_NIGHT_SHIELD_DIM_PERCENT,
+) {
+    fun normalized(): ClimatePreferences = copy(
+        nightEyeShieldDimPercent = nightEyeShieldDimPercent.coerceIn(
+            MIN_NIGHT_SHIELD_DIM_PERCENT,
+            MAX_NIGHT_SHIELD_DIM_PERCENT,
+        ),
+    )
+
+    companion object {
+        const val MIN_NIGHT_SHIELD_DIM_PERCENT = 15
+        const val MAX_NIGHT_SHIELD_DIM_PERCENT = 65
+        const val DEFAULT_NIGHT_SHIELD_DIM_PERCENT = 35
+    }
+}
+
+/** 车控抽屉与微胶囊实时状态快照（全不可变 data class，避免 Compose 误重组）。 */
+data class ClimateCockpitState(
+    // 驾驶模式
+    val driveMode: XingruiVehicleActuator.DriveMode = XingruiVehicleActuator.DriveMode.COMFORT,
+    val preferredDriveMode: XingruiVehicleActuator.DriveMode = XingruiVehicleActuator.DriveMode.COMFORT,
+    val autoRestoreDriveModeOnIgnition: Boolean = true,
+    // 双区空调
+    val hvacPowerOn: Boolean = true,
+    val acEnabled: Boolean = false,
+    val dualZoneSync: Boolean = true,
+    val driverTempC: Float = 24.0f,
+    val passengerTempC: Float = 24.0f,
+    val fanSpeed: Int = 2,
+    val fanDirection: XingruiVehicleActuator.FanDirection = XingruiVehicleActuator.FanDirection.FACE,
+    val recirculationMode: XingruiVehicleActuator.RecirculationMode =
+        XingruiVehicleActuator.RecirculationMode.INNER,
+    // 座椅冷暖与重力感应
+    val driverSeatVentLevel: Int = 0,
+    val driverSeatHeatLevel: Int = 0,
+    val passengerSeatVentLevel: Int = 0,
+    val passengerSeatHeatLevel: Int = 0,
+    val passengerOccupied: Boolean? = null,
+    val cabinTempC: Float? = null,
+    val engineOilTempC: Float? = null,
+    // 双静音除雾、雨雾护航与后视镜烘干
+    val activeDefogPreset: DefogPreset = DefogPreset.NONE,
+    val warmDefogPhase: WarmDefogPhase = WarmDefogPhase.IDLE,
+    val warmDefogPreDehumidifyRemainingSec: Int = 0,
+    val fogLightsEnabled: Boolean = false,
+    val mirrorHeatEnabled: Boolean = false,
+    val mirrorHeatRemainingSec: Int = 0,
+    val rainLevel: Int = 0,
+    // 行驶与内外循环策略
+    val vehicleSpeedKmh: Float = 0f,
+    val currentGear: VehicleGear = VehicleGear.PARK,
+    val oxygenRefreshActive: Boolean = false,
+    val hometownOdorLockRecircInPark: Boolean = false,
+    val autoMirrorHeatOnHeavyRain: Boolean = true,
+    val autoCloseWindowsOnRain: Boolean = true,
+    val autoSeatComfortOnStart: Boolean = true,
+    val autoPassengerSeatOffWhenEmpty: Boolean = true,
+    val autoRecircStrategyEnabled: Boolean = true,
+    // 四窗、天窗、遮阳帘、儿童锁与后视镜折叠
+    val windowFlPercent: Int = 0,
+    val windowFrPercent: Int = 0,
+    val windowRlPercent: Int = 0,
+    val windowRrPercent: Int = 0,
+    val sunroofPercent: Int = 0,
+    val sunroofTilted: Boolean = false,
+    val sunshadePercent: Int = 0,
+    val rearChildWindowLocked: Boolean = false,
+    val mirrorFolded: Boolean = false,
+    // 深夜高速极暗护眼蒙层
+    val nightEyeShieldEnabled: Boolean = false,
+    val nightEyeShieldDimPercent: Int = ClimatePreferences.DEFAULT_NIGHT_SHIELD_DIM_PERCENT,
+    // 最近一次执行反馈提示
+    val lastStatusBanner: String? = null,
+) {
+    /** 供边缘微胶囊展示的精简摘要，例如 "24.0° · 风2 · 舒适"。 */
+    fun formatCapsuleSummary(): String =
+        "${XingruiVehicleActuator.formatTemp(driverTempC).removeSuffix("C")} · 风$fanSpeed · ${driveMode.label}"
+}
+
+/** 抽屉 UI 回调集合（解耦 Compose 视图与 Controller，方便预览与宿主装配）。 */
+data class ClimateDrawerActions(
+    val onSelectDriveMode: (XingruiVehicleActuator.DriveMode) -> Unit = {},
+    val onToggleAutoRestoreDriveMode: (Boolean) -> Unit = {},
+    val onSetPreferredDriveMode: (XingruiVehicleActuator.DriveMode) -> Unit = {},
+    val onSetDriverTemp: (Float) -> Unit = {},
+    val onSetPassengerTemp: (Float) -> Unit = {},
+    val onToggleDualZoneSync: (Boolean) -> Unit = {},
+    val onSetFanSpeed: (Int) -> Unit = {},
+    val onSetFanDirection: (XingruiVehicleActuator.FanDirection) -> Unit = {},
+    val onToggleAc: (Boolean) -> Unit = {},
+    val onSetRecirculation: (XingruiVehicleActuator.RecirculationMode) -> Unit = {},
+    val onToggleHometownOdorLock: (Boolean) -> Unit = {},
+    val onSetDriverSeatVent: (Int) -> Unit = {},
+    val onSetDriverSeatHeat: (Int) -> Unit = {},
+    val onSetPassengerSeatVent: (Int) -> Unit = {},
+    val onSetPassengerSeatHeat: (Int) -> Unit = {},
+    val onActivateSilentFastDefog: () -> Unit = {},
+    val onActivateWarmGlassDefog: () -> Unit = {},
+    val onToggleRainFogEscort: (Boolean) -> Unit = {},
+    val onToggleMirrorHeat: (Boolean) -> Unit = {},
+    val onToggleAutoMirrorHeatOnRain: (Boolean) -> Unit = {},
+    val onToggleAutoCloseWindowsOnRain: (Boolean) -> Unit = {},
+    val onSetWindowPosition: (XingruiVehicleActuator.WindowZone, Int) -> Unit = { _, _ -> },
+    val onApplyMicroVentilation15: () -> Unit = {},
+    val onCloseAllWindows: () -> Unit = {},
+    val onTiltSunroof: (Boolean) -> Unit = {},
+    val onOpenSunroofFull: () -> Unit = {},
+    val onCloseSunroofFull: () -> Unit = {},
+    val onSetSunroofPercent: (Int) -> Unit = {},
+    val onSetSunshadePercent: (Int) -> Unit = {},
+    val onToggleChildWindowLock: (Boolean) -> Unit = {},
+    val onToggleMirrorFold: (Boolean) -> Unit = {},
+    val onToggleNightEyeShield: (Boolean) -> Unit = {},
+    val onSetNightEyeShieldDimPercent: (Int) -> Unit = {},
+)
