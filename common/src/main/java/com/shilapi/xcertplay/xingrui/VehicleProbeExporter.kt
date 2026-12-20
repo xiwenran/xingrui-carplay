@@ -326,6 +326,14 @@ object VehicleProbeExporter {
     ): String = buildString {
         appendLine("--- SignalRegistry VHAL × E02 AdaptAPI 双通道实值对账 (${SignalRegistry.ALL_SPECS.size} 项) ---")
         appendLine("AdaptAPI 状态: ${adaptApiMap["_adaptapi_status"] ?: "未探测"}")
+        adaptApiMap["_adaptapi_methods"]?.takeIf { it.isNotBlank() }?.let {
+            appendLine("AdaptAPI ICar 方法清单: $it")
+        }
+        adaptApiMap["_adaptapi_seat_mirror_drive_report"]?.takeIf { it.isNotBlank() }?.let {
+            appendLine()
+            appendLine(it)
+            appendLine()
+        }
         val byId = catalog.properties.associateBy { it.propertyId }
         for (spec in SignalRegistry.ALL_SPECS) {
             val vhalText = if (spec.vhalPropertyId != null && backend != null) {

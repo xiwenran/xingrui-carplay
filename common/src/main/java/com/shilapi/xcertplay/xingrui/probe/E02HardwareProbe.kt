@@ -12,8 +12,12 @@ import com.shilapi.xcertplay.xingrui.core.LogSanitizer
 import com.shilapi.xcertplay.xingrui.vhal.SignalRegistry
 import java.io.File
 import java.io.FileInputStream
+import java.lang.reflect.Modifier
+import java.lang.reflect.Proxy
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * v0.2 吉利星瑞 E02 专属纯只读硬件与系统子探针（严禁修改系统分区、严禁 openCamera 强占、严禁写车控）：
@@ -248,10 +252,25 @@ object E02HardwareProbe {
         }
     }.trimEnd()
 
+    private val ADAPT_CONSTANT_INTERFACES = listOf(
+        "com.ecarx.xui.adaptapi.car.vehicle.ISeat",
+        "com.ecarx.xui.adaptapi.car.vehicle.IBcm",
+        "com.ecarx.xui.adaptapi.car.vehicle.IVehicle",
+        "com.ecarx.xui.adaptapi.car.vehicle.IDriveMode",
+        "com.ecarx.xui.adaptapi.car.hvac.IHvac",
+        "com.ecarx.xui.adaptapi.car.sensor.ISensor",
+        "com.ecarx.xui.adaptapi.car.base.ICarFunction",
+    )
+
+    private val ADAPT_FOCUS_KEYWORDS = listOf(
+        "SEAT", "MIRROR", "MEMORY", "POS", "TILT", "DIP", "WELCOME", "DRIVE_MODE", "DRIVING", "REARVIEW",
+    )
+
     /**
      * 5) 亿咖通 AdaptAPI（ISensor / ICarFunction）纯只读反射采样：
-     * 专门覆盖 E02 官方数据库十进制 ID（1051648 / 1051392 / 1052160 / 4211968 / 588267520 /
-     * 537921792 / 538247424 / 759237888 / 269764096 / 322964416 等），避免只走 VHAL 导致扑空。
+     * - 完整等待 IConnectable 异步 connect() 就绪（最多 2 秒），兼容 getICarFunction() / getCarFunction()；
+     * - 采样 SignalRegistry 全部 E02 十进制 ID，并额外扫描 ISeat / IBcm / IVehicle / IDriveMode 接口，
+     *   直接探测实车亿咖通私有通道是否支持座椅位置坐标、后视镜坐标与驾驶模式。
      */
     fun probeAdaptApiSignalsReadOnly(context: Context): Map<String, String> {
         val results = LinkedHashMap<String, String>()
@@ -267,30 +286,204 @@ object E02HardwareProbe {
             results["_adaptapi_status"] = "CREATE_RETURNED_NULL"
             return results
         }
-        val sensorMgr = runCatching { carInstance.javaClass.getMethod("getSensorManager").invoke(carInstance) }.getOrNull()
-        val carFunc = runCatching { carInstance.javaClass.getMethod("getCarFunction").invoke(carInstance) }.getOrNull()
-        results["_adaptapi_status"] = "CONNECTED(sensorMgr=${sensorMgr != null}, carFunction=${carFunc != null})"
 
-        for (spec in SignalRegistry.ALL_SPECS) {
-            val id = spec.adaptApiId ?: continue
-            val parts = mutableListOf<String>()
-            if (spec.channel == SignalRegistry.Channel.ADAPT_API_SENSOR || spec.channel == SignalRegistry.Channel.DUAL) {
-                if (sensorMgr != null) {
-                    val v = readAdaptSensor(sensorMgr, id)
-                    if (v != null) parts.add("sensor=$v")
+        val methodNames = runCatching {
+            carInstance.javaClass.methods
+                .filter { it.parameterCount == 0 && (it.name.startsWith("get") || it.name.startsWith("is") || it.name == "connect") }
+                .map { it.name }
+                .distinct()
+                .sorted()
+                .take(40)
+        }.getOrDefault(emptyList())
+        results["_adaptapi_methods"] = methodNames.joinToString(", ")
+
+        var connectedEvent = false
+        try {
+            connectedEvent = connectAdaptApiIfSupported(carInstance, timeoutMs = 2_000L)
+            val sensorMgr = invokeFirstNoArg(carInstance, listOf("getSensorManager", "getISensor"))
+            val carFunc = invokeFirstNoArg(carInstance, listOf("getICarFunction", "getCarFunction"))
+            val carInfo = invokeFirstNoArg(carInstance, listOf("getCarInfoManager", "getICarInfo"))
+            results["_adaptapi_status"] =
+                "CONNECTED(watcherOk=$connectedEvent, sensorMgr=${sensorMgr != null}, " +
+                    "carFunction=${carFunc != null}, carInfo=${carInfo != null})"
+
+            for (spec in SignalRegistry.ALL_SPECS) {
+                val id = spec.adaptApiId ?: continue
+                val parts = mutableListOf<String>()
+                if (spec.channel == SignalRegistry.Channel.ADAPT_API_SENSOR || spec.channel == SignalRegistry.Channel.DUAL) {
+                    if (sensorMgr != null) {
+                        val v = readAdaptSensor(sensorMgr, id)
+                        if (v != null) parts.add("sensor=$v")
+                    }
+                }
+                if (spec.channel == SignalRegistry.Channel.ADAPT_API_FUNCTION || spec.channel == SignalRegistry.Channel.DUAL) {
+                    if (carFunc != null) {
+                        spec.adaptApiAreas.forEach { area ->
+                            val v = readAdaptFunction(carFunc, id, area)
+                            if (v != null) parts.add("fn[area=$area]=$v")
+                        }
+                    }
+                }
+                results[spec.key] = if (parts.isEmpty()) "no_value" else parts.joinToString(", ")
+            }
+
+            // 专项深度探测：亿咖通私有通道座椅位置、后视镜坐标与驾驶模式支持情况（全只读）
+            results["_adaptapi_seat_mirror_drive_report"] = probeAdaptSeatMirrorDriveConstants(
+                sensorMgr = sensorMgr,
+                carFunc = carFunc,
+            )
+        } finally {
+            runCatching { carInstance.javaClass.getMethod("disconnect").invoke(carInstance) }
+        }
+        return results
+    }
+
+    private fun connectAdaptApiIfSupported(carInstance: Any, timeoutMs: Long): Boolean {
+        val alreadyConnected = runCatching {
+            carInstance.javaClass.getMethod("isConnected").invoke(carInstance) as? Boolean
+        }.getOrDefault(false)
+        if (alreadyConnected == true) return true
+
+        val latch = CountDownLatch(1)
+        val watcherRegistered = runCatching {
+            val watcherInterface = Class.forName("com.ecarx.xui.adaptapi.binder.IConnectable\$IConnectWatcher")
+            val proxy = Proxy.newProxyInstance(
+                watcherInterface.classLoader,
+                arrayOf(watcherInterface),
+            ) { instance, method, args ->
+                when (method.name) {
+                    "equals" -> instance === args?.firstOrNull()
+                    "hashCode" -> System.identityHashCode(instance)
+                    "toString" -> "XingruiAdaptConnectWatcher"
+                    "onConnected" -> {
+                        latch.countDown()
+                        Unit
+                    }
+                    else -> Unit
                 }
             }
-            if (spec.channel == SignalRegistry.Channel.ADAPT_API_FUNCTION || spec.channel == SignalRegistry.Channel.DUAL) {
-                if (carFunc != null) {
-                    spec.adaptApiAreas.forEach { area ->
-                        val v = readAdaptFunction(carFunc, id, area)
-                        if (v != null) parts.add("fn[area=$area]=$v")
+            carInstance.javaClass.getMethod("registerConnectWatcher", watcherInterface)
+                .invoke(carInstance, proxy)
+            true
+        }.getOrDefault(false)
+
+        runCatching { carInstance.javaClass.getMethod("connect").invoke(carInstance) }
+        if (watcherRegistered) {
+            runCatching { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }
+            if (latch.count == 0L) return true
+        }
+        // 若固件不支持 watcher，做有限等待直到 getICarFunction / getSensorManager 非空
+        val deadline = System.currentTimeMillis() + minOf(timeoutMs, 1_500L)
+        while (System.currentTimeMillis() < deadline) {
+            val sm = invokeFirstNoArg(carInstance, listOf("getSensorManager", "getISensor"))
+            val cf = invokeFirstNoArg(carInstance, listOf("getICarFunction", "getCarFunction"))
+            if (sm != null || cf != null) return true
+            runCatching { Thread.sleep(100L) }
+        }
+        return false
+    }
+
+    private fun invokeFirstNoArg(target: Any, names: List<String>): Any? {
+        for (name in names) {
+            val v = runCatching { target.javaClass.getMethod(name).invoke(target) }.getOrNull()
+            if (v != null) return v
+        }
+        return null
+    }
+
+    private fun probeAdaptSeatMirrorDriveConstants(
+        sensorMgr: Any?,
+        carFunc: Any?,
+    ): String = buildString {
+        appendLine("--- 亿咖通 AdaptAPI 座椅/后视镜坐标与驾驶模式专项探测 ---")
+        if (sensorMgr == null && carFunc == null) {
+            appendLine("(sensorMgr 与 carFunction 均为空，无法通过 AdaptAPI 探测座椅/后视镜/驾驶模式)")
+            return@buildString
+        }
+        val discovered = linkedMapOf<Int, MutableList<String>>()
+        for (ifaceName in ADAPT_CONSTANT_INTERFACES) {
+            val cls = runCatching { Class.forName(ifaceName) }.getOrNull() ?: continue
+            val shortCls = ifaceName.substringAfterLast('.')
+            cls.fields.forEach { field ->
+                if (field.type == Int::class.javaPrimitiveType && Modifier.isStatic(field.modifiers)) {
+                    val nameUpper = field.name.uppercase(Locale.US)
+                    if (ADAPT_FOCUS_KEYWORDS.any { it in nameUpper }) {
+                        val id = runCatching { field.getInt(null) }.getOrNull() ?: return@forEach
+                        discovered.getOrPut(id) { mutableListOf() }.add("$shortCls.${field.name}")
                     }
                 }
             }
-            results[spec.key] = if (parts.isEmpty()) "no_value" else parts.joinToString(", ")
         }
-        return results
+        appendLine("亿咖通接口反射命中座椅/后视镜/驾驶模式常量数: ${discovered.size}")
+        if (discovered.isEmpty()) {
+            appendLine("(未在标准 AdaptAPI 接口发现相关常量)")
+            return@buildString
+        }
+        val probeAreas = listOf(0, 1, 2, 4, 5)
+        var supportedCount = 0
+        discovered.entries.take(400).forEach { (id, names) ->
+            val label = names.distinct().joinToString("|")
+            val isSensor = label.contains("ISensor.")
+            if (isSensor && sensorMgr != null) {
+                val sup = checkAdaptSensorSupported(sensorMgr, id)
+                val valStr = readAdaptSensor(sensorMgr, id)
+                if (sup == "SUPPORTED" || valStr != null) {
+                    supportedCount++
+                    appendLine("- [SENSOR] id=$id (0x${id.toUInt().toString(16)}) $label sup=$sup val=$valStr")
+                }
+            } else if (carFunc != null) {
+                val supNoArea = checkAdaptFunctionSupported(carFunc, id, null)
+                val hits = mutableListOf<String>()
+                for (area in probeAreas) {
+                    val supArea = checkAdaptFunctionSupported(carFunc, id, area)
+                    if (supArea == "SUPPORTED" || supNoArea == "SUPPORTED") {
+                        val v = readAdaptFunction(carFunc, id, area)
+                        if (v != null || supArea == "SUPPORTED") {
+                            hits.add("area=$area($supArea):${v ?: "null"}")
+                        }
+                    }
+                }
+                if (supNoArea == "SUPPORTED" || hits.isNotEmpty()) {
+                    supportedCount++
+                    appendLine(
+                        "- [FUNC]   id=$id (0x${id.toUInt().toString(16)}) $label sup=$supNoArea " +
+                            if (hits.isNotEmpty()) hits.joinToString(", ") else "",
+                    )
+                }
+            }
+        }
+        appendLine("实车 AdaptAPI 返回 SUPPORTED 或有效值的座椅/后视镜/驾驶模式项总数: $supportedCount")
+    }.trimEnd()
+
+    private fun checkAdaptSensorSupported(sensorMgr: Any, sensorId: Int): String = runCatching {
+        val v = sensorMgr.javaClass.getMethod("isSensorSupported", Int::class.javaPrimitiveType!!)
+            .invoke(sensorMgr, sensorId)
+        formatFunctionStatus(v)
+    }.getOrDefault("unknown")
+
+    private fun checkAdaptFunctionSupported(carFunc: Any, functionId: Int, area: Int?): String = runCatching {
+        val v = if (area == null) {
+            carFunc.javaClass.getMethod("isFunctionSupported", Int::class.javaPrimitiveType!!)
+                .invoke(carFunc, functionId)
+        } else {
+            carFunc.javaClass.getMethod(
+                "isFunctionSupported",
+                Int::class.javaPrimitiveType!!,
+                Int::class.javaPrimitiveType!!,
+            ).invoke(carFunc, functionId, area)
+        }
+        formatFunctionStatus(v)
+    }.getOrDefault("unknown")
+
+    private fun formatFunctionStatus(raw: Any?): String {
+        val name = raw?.toString()?.uppercase(Locale.US) ?: return "null"
+        return when {
+            "NOTACTIVE" in name || "NOT_ACTIVE" in name -> "NOT_ACTIVE"
+            "NOTAVAILABLE" in name || "NOT_AVAILABLE" in name -> "NOT_AVAILABLE"
+            "ERROR" in name -> "ERROR"
+            name == "ACTIVE" || name.endsWith("_ACTIVE") || name == "0" || name == "TRUE" -> "SUPPORTED"
+            else -> name
+        }
     }
 
     private fun readAdaptSensor(sensorMgr: Any, sensorId: Int): String? {
