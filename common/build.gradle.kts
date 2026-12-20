@@ -24,7 +24,7 @@ android {
 
     lint {
         textReport = true
-        textOutput = file("stdout")
+        textOutput = java.io.File("stdout")
     }
 }
 

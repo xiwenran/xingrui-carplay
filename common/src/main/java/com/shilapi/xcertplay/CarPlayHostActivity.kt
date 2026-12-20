@@ -78,6 +78,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface as M3Surface
+import android.annotation.SuppressLint
 import android.view.KeyEvent
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
@@ -1013,6 +1014,7 @@ class CarPlayHostActivity : ComponentActivity() {
         )
     }
 
+    @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         KeyEventProbeRecorder.record(event)
         xingruiLatestKeyText = KeyEventProbeRecorder.latestSummary()
