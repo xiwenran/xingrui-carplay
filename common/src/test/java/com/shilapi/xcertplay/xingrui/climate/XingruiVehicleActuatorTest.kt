@@ -1,0 +1,227 @@
+package com.shilapi.xcertplay.xingrui.climate
+
+import com.shilapi.xcertplay.xingrui.vhal.XingruiVehicleActuator
+import org.junit.Assert.*
+import org.junit.Test
+
+class XingruiVehicleActuatorTest {
+    private data class RecordedWrite(
+        val channel: String,
+        val id: Int,
+        val area: Int,
+        val value: Any,
+    )
+
+    private class FakeTransport : XingruiVehicleActuator.VehicleActuatorTransport {
+        val writes = mutableListOf<RecordedWrite>()
+        var failAdaptIds = mutableSetOf<Int>()
+        var failVhalIds = mutableSetOf<Int>()
+        var vhalBounds = mutableMapOf<Pair<Int, Int>, XingruiVehicleActuator.Bounds>()
+        var fallbackLaunchCount = 0
+        var fallbackLaunchResult = true
+
+        override fun writeAdaptInt(functionId: Int, area: Int, value: Int): XingruiVehicleActuator.WriteAttempt {
+            if (functionId in failAdaptIds) {
+                return XingruiVehicleActuator.WriteAttempt(false, "AdaptAPI", "simulated failure")
+            }
+            writes.add(RecordedWrite("AdaptAPI", functionId, area, value))
+            return XingruiVehicleActuator.WriteAttempt(true, "AdaptAPI")
+        }
+
+        override fun writeAdaptFloat(functionId: Int, area: Int, value: Float): XingruiVehicleActuator.WriteAttempt {
+            if (functionId in failAdaptIds) {
+                return XingruiVehicleActuator.WriteAttempt(false, "AdaptAPI", "simulated failure")
+            }
+            writes.add(RecordedWrite("AdaptAPI", functionId, area, value))
+            return XingruiVehicleActuator.WriteAttempt(true, "AdaptAPI")
+        }
+
+        override fun writeAdaptBoolean(functionId: Int, area: Int, value: Boolean): XingruiVehicleActuator.WriteAttempt {
+            if (functionId in failAdaptIds) {
+                return XingruiVehicleActuator.WriteAttempt(false, "AdaptAPI", "simulated failure")
+            }
+            writes.add(RecordedWrite("AdaptAPI", functionId, area, value))
+            return XingruiVehicleActuator.WriteAttempt(true, "AdaptAPI")
+        }
+
+        override fun writeVhalInt(propertyId: Int, area: Int, value: Int): XingruiVehicleActuator.WriteAttempt {
+            if (propertyId in failVhalIds) {
+                return XingruiVehicleActuator.WriteAttempt(false, "VHAL", "gateway denied")
+            }
+            writes.add(RecordedWrite("VHAL", propertyId, area, value))
+            return XingruiVehicleActuator.WriteAttempt(true, "VHAL")
+        }
+
+        override fun writeVhalFloat(propertyId: Int, area: Int, value: Float): XingruiVehicleActuator.WriteAttempt {
+            if (propertyId in failVhalIds) {
+                return XingruiVehicleActuator.WriteAttempt(false, "VHAL", "gateway denied")
+            }
+            writes.add(RecordedWrite("VHAL", propertyId, area, value))
+            return XingruiVehicleActuator.WriteAttempt(true, "VHAL")
+        }
+
+        override fun writeVhalBoolean(propertyId: Int, area: Int, value: Boolean): XingruiVehicleActuator.WriteAttempt {
+            if (propertyId in failVhalIds) {
+                return XingruiVehicleActuator.WriteAttempt(false, "VHAL", "gateway denied")
+            }
+            writes.add(RecordedWrite("VHAL", propertyId, area, value))
+            return XingruiVehicleActuator.WriteAttempt(true, "VHAL")
+        }
+
+        override fun queryVhalBounds(propertyId: Int, area: Int): XingruiVehicleActuator.Bounds? =
+            vhalBounds[propertyId to area]
+
+        override fun launchCarDriveModeSettingsFallback(): Boolean {
+            fallbackLaunchCount++
+            return fallbackLaunchResult
+        }
+
+        override fun close() = Unit
+    }
+
+    @Test
+    fun driveModeEnforcesFourValueWhitelistCooldownAndFallbackOnWriteFailure() {
+        var now = 10_000L
+        val transport = FakeTransport()
+        val calib = XingruiVehicleActuator.DriveModeCalibration(
+            ecoValue = 11,
+            comfortValue = 22,
+            sportValue = 33,
+            smartValue = 44,
+        )
+        val actuator = XingruiVehicleActuator(transport, nowMillis = { now }, initialDriveModeCalibration = calib)
+
+        // 1) 未在白名单内的任意整数必须被硬拦截，0 写入
+        val rejected = actuator.setDriveModeRawChecked(99)
+        assertTrue(rejected is XingruiVehicleActuator.ActuatorResult.Rejected)
+        assertTrue(transport.writes.isEmpty())
+
+        // 2) 白名单枚举正常写入 VHAL 0x2140A595
+        val ok = actuator.setDriveMode(XingruiVehicleActuator.DriveMode.SPORT)
+        assertTrue(ok is XingruiVehicleActuator.ActuatorResult.Applied)
+        assertEquals(
+            RecordedWrite("VHAL", 0x2140A595, 0, 33),
+            transport.writes.last(),
+        )
+
+        // 3) < 1000ms 内重复切换必须被防抖节流
+        now += 999L
+        val throttled = actuator.setDriveMode(XingruiVehicleActuator.DriveMode.ECO)
+        assertTrue(throttled is XingruiVehicleActuator.ActuatorResult.Throttled)
+        assertEquals(1, transport.writes.size)
+
+        // 4) >= 1000ms 后且网关拒写时，自动优雅拉起原车设置页兜底
+        now += 1L
+        transport.failVhalIds.add(0x2140A595)
+        val fallback = actuator.setDriveMode(XingruiVehicleActuator.DriveMode.ECO)
+        assertTrue(fallback is XingruiVehicleActuator.ActuatorResult.FallbackLaunched)
+        assertEquals(1, transport.fallbackLaunchCount)
+    }
+
+    @Test
+    fun hvacTemperatureAndFanAndSeatsAndWindowsEnforceHardBoundsAndStepQuantization() {
+        var now = 20_000L
+        val transport = FakeTransport()
+        val actuator = XingruiVehicleActuator(transport, nowMillis = { now })
+
+        // 温度低于 15.5℃ -> 夹紧 15.5℃；0.5℃ 步进量化
+        val lowRes = actuator.setHvacTemperature(XingruiVehicleActuator.HvacTempZone.DRIVER, 12.0f)
+        assertTrue(lowRes is XingruiVehicleActuator.ActuatorResult.Applied)
+        assertEquals(15.5f, (lowRes as XingruiVehicleActuator.ActuatorResult.Applied).clampedValue)
+        assertEquals(RecordedWrite("AdaptAPI", 358614275, 1, 15.5f), transport.writes.last())
+
+        now += 350L
+        val stepRes = actuator.setHvacTemperature(XingruiVehicleActuator.HvacTempZone.DRIVER, 23.3f)
+        assertEquals(23.5f, (stepRes as XingruiVehicleActuator.ActuatorResult.Applied).clampedValue)
+
+        now += 350L
+        val highRes = actuator.setHvacTemperature(XingruiVehicleActuator.HvacTempZone.PASSENGER, 34.0f)
+        assertEquals(28.5f, (highRes as XingruiVehicleActuator.ActuatorResult.Applied).clampedValue)
+        assertEquals(RecordedWrite("AdaptAPI", 358614275, 4, 28.5f), transport.writes.last())
+
+        // 与实车 CarPropertyConfig 区间求交集（例如车机限定 16.0..28.0）
+        now += 350L
+        transport.vhalBounds[0x15600503 to 0x31] = XingruiVehicleActuator.Bounds(16.0f, 28.0f)
+        val intersectRes = actuator.setHvacTemperature(XingruiVehicleActuator.HvacTempZone.DRIVER, 15.5f)
+        assertEquals(16.0f, (intersectRes as XingruiVehicleActuator.ActuatorResult.Applied).clampedValue)
+
+        // 风量 1..9 硬限幅
+        val fanLow = actuator.setFanSpeed(0)
+        assertEquals(1, (fanLow as XingruiVehicleActuator.ActuatorResult.Applied).clampedValue)
+        now += 350L
+        val fanHigh = actuator.setFanSpeed(15)
+        assertEquals(9, (fanHigh as XingruiVehicleActuator.ActuatorResult.Applied).clampedValue)
+
+        // 座椅通风 0..3（AdaptAPI 356517139 优先，失败自动回退 VHAL 0x1540050B 负值）
+        val ventAdapt = actuator.setSeatVentilation(XingruiVehicleActuator.SeatZone.DRIVER, 5)
+        assertEquals(3, (ventAdapt as XingruiVehicleActuator.ActuatorResult.Applied).clampedValue)
+        assertEquals(RecordedWrite("AdaptAPI", 356517139, 1, 3), transport.writes.last())
+
+        now += 350L
+        transport.failAdaptIds.add(356517139)
+        val ventVhal = actuator.setSeatVentilation(XingruiVehicleActuator.SeatZone.DRIVER, 2)
+        assertEquals(-2, (ventVhal as XingruiVehicleActuator.ActuatorResult.Applied).clampedValue)
+        assertEquals(RecordedWrite("VHAL", 0x1540050B, 0x1, -2), transport.writes.last())
+
+        // 座椅加热 0..3（AdaptAPI 356517131 优先，失败自动回退 VHAL 0x1540050B 正值）
+        transport.failAdaptIds.add(356517131)
+        val heatVhal = actuator.setSeatHeating(XingruiVehicleActuator.SeatZone.PASSENGER, 4)
+        assertEquals(3, (heatVhal as XingruiVehicleActuator.ActuatorResult.Applied).clampedValue)
+        assertEquals(RecordedWrite("VHAL", 0x1540050B, 0x4, 3), transport.writes.last())
+
+        // 车窗/天窗/遮阳帘 0..100% 硬限幅
+        val winRes = actuator.setWindowOrRoofPosition(XingruiVehicleActuator.WindowZone.SUNROOF, 140)
+        assertEquals(100, (winRes as XingruiVehicleActuator.ActuatorResult.Applied).clampedValue)
+        assertEquals(RecordedWrite("AdaptAPI", 322964416, 65536, 100), transport.writes.last())
+
+        val shadeRes = actuator.setWindowOrRoofPosition(XingruiVehicleActuator.WindowZone.SUNSHADE, -20)
+        assertEquals(0, (shadeRes as XingruiVehicleActuator.ActuatorResult.Applied).clampedValue)
+        assertEquals(RecordedWrite("AdaptAPI", 322964416, 131072, 0), transport.writes.last())
+    }
+
+    @Test
+    fun comfortThrottleIsolatesPerActionKeyAndAllowsUrgentResetOnShutdown() {
+        var now = 5_000L
+        val transport = FakeTransport()
+        val actuator = XingruiVehicleActuator(transport, nowMillis = { now })
+
+        // 同动作 299ms 内必须防抖
+        assertTrue(actuator.setFanSpeed(2).isApplied)
+        now += 299L
+        val throttled = actuator.setFanSpeed(3)
+        assertTrue(throttled is XingruiVehicleActuator.ActuatorResult.Throttled)
+
+        // 不同动作（温度 / 吹风方向 / 雾灯）互不阻塞
+        assertTrue(actuator.setFanDirection(XingruiVehicleActuator.FanDirection.WINDSHIELD).isApplied)
+        assertTrue(actuator.setFogLightsEnabled(true).isApplied)
+
+        // 刚开雾灯 50ms 遇到 STRMODE 熄火强制复位：urgentReset 必须绕过冷却保证必达关闭
+        now += 50L
+        val reset = actuator.setFogLightsEnabled(false, urgentReset = true)
+        assertTrue(reset.isApplied)
+        assertEquals(RecordedWrite("VHAL", 0x11400E12, 0, 0), transport.writes.last())
+
+        // 满 300ms 后常规风量放行
+        now += 1L
+        assertTrue(actuator.setFanSpeed(4).isApplied)
+
+        // 关闭执行器后一切写入一律拒写
+        actuator.close()
+        assertTrue(actuator.setFanSpeed(5) is XingruiVehicleActuator.ActuatorResult.Rejected)
+    }
+
+    @Test
+    fun acDualChannelPrefersVhal0x15200505AndFallsBackToAdaptApi() {
+        var now = 1_000L
+        val transport = FakeTransport()
+        val actuator = XingruiVehicleActuator(transport, nowMillis = { now })
+
+        assertTrue(actuator.setAcEnabled(true).isApplied)
+        assertEquals(RecordedWrite("VHAL", 0x15200505, 0x75, true), transport.writes.last())
+
+        now += 350L
+        transport.failVhalIds.add(0x15200505)
+        assertTrue(actuator.setAcEnabled(false).isApplied)
+        assertEquals(RecordedWrite("AdaptAPI", 354419976, 117, false), transport.writes.last())
+    }
+}

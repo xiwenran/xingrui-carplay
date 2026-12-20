@@ -1,0 +1,102 @@
+package com.shilapi.xcertplay.xingrui.climate
+
+import android.content.Context
+import com.shilapi.xcertplay.xingrui.vhal.XingruiVehicleActuator
+
+interface ClimatePreferencesStore {
+    fun load(): ClimatePreferences
+    fun save(prefs: ClimatePreferences)
+}
+
+/** 内存存储实现（供纯 JVM 单测与无状态预览使用）。 */
+class InMemoryClimatePreferencesStore(
+    initial: ClimatePreferences = ClimatePreferences(),
+) : ClimatePreferencesStore {
+    @Volatile
+    private var cached: ClimatePreferences = initial.normalized()
+
+    override fun load(): ClimatePreferences = cached
+
+    override fun save(prefs: ClimatePreferences) {
+        cached = prefs.normalized()
+    }
+}
+
+/** 车机端 SharedPreferences 轻量持久化（独立文件名，不触碰上游或 XingruiPreset）。 */
+class SharedPreferencesClimateStore(context: Context) : ClimatePreferencesStore {
+    private val sharedPrefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    override fun load(): ClimatePreferences {
+        val preferredModeName = sharedPrefs.getString(
+            KEY_PREFERRED_DRIVE_MODE,
+            XingruiVehicleActuator.DriveMode.COMFORT.name,
+        )
+        val preferredMode = XingruiVehicleActuator.DriveMode.entries.firstOrNull {
+            it.name == preferredModeName
+        } ?: XingruiVehicleActuator.DriveMode.COMFORT
+
+        val calib = runCatching {
+            XingruiVehicleActuator.DriveModeCalibration(
+                ecoValue = sharedPrefs.getInt(KEY_CALIB_ECO, XingruiVehicleActuator.DriveModeCalibration.DEFAULT.ecoValue),
+                comfortValue = sharedPrefs.getInt(KEY_CALIB_COMFORT, XingruiVehicleActuator.DriveModeCalibration.DEFAULT.comfortValue),
+                sportValue = sharedPrefs.getInt(KEY_CALIB_SPORT, XingruiVehicleActuator.DriveModeCalibration.DEFAULT.sportValue),
+                smartValue = sharedPrefs.getInt(KEY_CALIB_SMART, XingruiVehicleActuator.DriveModeCalibration.DEFAULT.smartValue),
+            )
+        }.getOrDefault(XingruiVehicleActuator.DriveModeCalibration.DEFAULT)
+
+        return ClimatePreferences(
+            preferredDriveMode = preferredMode,
+            autoRestoreDriveModeOnIgnition = sharedPrefs.getBoolean(KEY_AUTO_RESTORE_DRIVE_MODE, true),
+            driveModeCalibration = calib,
+            autoSeatComfortOnStart = sharedPrefs.getBoolean(KEY_AUTO_SEAT_COMFORT_START, true),
+            autoPassengerSeatOffWhenEmpty = sharedPrefs.getBoolean(KEY_AUTO_PASSENGER_SEAT_EMPTY_OFF, true),
+            autoMirrorHeatOnHeavyRain = sharedPrefs.getBoolean(KEY_AUTO_MIRROR_HEAT_RAIN, true),
+            autoCloseWindowsOnRain = sharedPrefs.getBoolean(KEY_AUTO_CLOSE_WINDOWS_RAIN, true),
+            autoRecircStrategyEnabled = sharedPrefs.getBoolean(KEY_AUTO_RECIRC_STRATEGY, true),
+            hometownOdorLockRecircInPark = sharedPrefs.getBoolean(KEY_HOMETOWN_ODOR_LOCK_RECIRC, false),
+            nightEyeShieldEnabled = sharedPrefs.getBoolean(KEY_NIGHT_EYE_SHIELD_ENABLED, false),
+            nightEyeShieldDimPercent = sharedPrefs.getInt(
+                KEY_NIGHT_EYE_SHIELD_DIM_PERCENT,
+                ClimatePreferences.DEFAULT_NIGHT_SHIELD_DIM_PERCENT,
+            ),
+        ).normalized()
+    }
+
+    override fun save(prefs: ClimatePreferences) {
+        val norm = prefs.normalized()
+        sharedPrefs.edit()
+            .putString(KEY_PREFERRED_DRIVE_MODE, norm.preferredDriveMode.name)
+            .putBoolean(KEY_AUTO_RESTORE_DRIVE_MODE, norm.autoRestoreDriveModeOnIgnition)
+            .putInt(KEY_CALIB_ECO, norm.driveModeCalibration.ecoValue)
+            .putInt(KEY_CALIB_COMFORT, norm.driveModeCalibration.comfortValue)
+            .putInt(KEY_CALIB_SPORT, norm.driveModeCalibration.sportValue)
+            .putInt(KEY_CALIB_SMART, norm.driveModeCalibration.smartValue)
+            .putBoolean(KEY_AUTO_SEAT_COMFORT_START, norm.autoSeatComfortOnStart)
+            .putBoolean(KEY_AUTO_PASSENGER_SEAT_EMPTY_OFF, norm.autoPassengerSeatOffWhenEmpty)
+            .putBoolean(KEY_AUTO_MIRROR_HEAT_RAIN, norm.autoMirrorHeatOnHeavyRain)
+            .putBoolean(KEY_AUTO_CLOSE_WINDOWS_RAIN, norm.autoCloseWindowsOnRain)
+            .putBoolean(KEY_AUTO_RECIRC_STRATEGY, norm.autoRecircStrategyEnabled)
+            .putBoolean(KEY_HOMETOWN_ODOR_LOCK_RECIRC, norm.hometownOdorLockRecircInPark)
+            .putBoolean(KEY_NIGHT_EYE_SHIELD_ENABLED, norm.nightEyeShieldEnabled)
+            .putInt(KEY_NIGHT_EYE_SHIELD_DIM_PERCENT, norm.nightEyeShieldDimPercent)
+            .apply()
+    }
+
+    companion object {
+        private const val PREFS_NAME = "xingrui_climate_cockpit_prefs"
+        private const val KEY_PREFERRED_DRIVE_MODE = "preferred_drive_mode"
+        private const val KEY_AUTO_RESTORE_DRIVE_MODE = "auto_restore_drive_mode"
+        private const val KEY_CALIB_ECO = "drive_mode_calib_eco"
+        private const val KEY_CALIB_COMFORT = "drive_mode_calib_comfort"
+        private const val KEY_CALIB_SPORT = "drive_mode_calib_sport"
+        private const val KEY_CALIB_SMART = "drive_mode_calib_smart"
+        private const val KEY_AUTO_SEAT_COMFORT_START = "auto_seat_comfort_start"
+        private const val KEY_AUTO_PASSENGER_SEAT_EMPTY_OFF = "auto_passenger_seat_empty_off"
+        private const val KEY_AUTO_MIRROR_HEAT_RAIN = "auto_mirror_heat_rain"
+        private const val KEY_AUTO_CLOSE_WINDOWS_RAIN = "auto_close_windows_rain"
+        private const val KEY_AUTO_RECIRC_STRATEGY = "auto_recirc_strategy"
+        private const val KEY_HOMETOWN_ODOR_LOCK_RECIRC = "hometown_odor_lock_recirc"
+        private const val KEY_NIGHT_EYE_SHIELD_ENABLED = "night_eye_shield_enabled"
+        private const val KEY_NIGHT_EYE_SHIELD_DIM_PERCENT = "night_eye_shield_dim_percent"
+    }
+}
