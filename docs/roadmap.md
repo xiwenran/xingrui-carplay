@@ -4,6 +4,7 @@
 
 ## 当前主线
 
+- 🚧 **`v0.2` 第一批确定性底座施工（分支 `feat/v0.2-foundation`）**：已完成 ① 移除 `WAKE_LOCK`、`AVNOFF` 通电后台 vs `STRMODE` 熄火 100ms 全断两态电源总闸与「一键彻底退出并 100% 归还原车机」；② 废除 200ms 传感器轮询与 30MB 刷盘日志，切换为 VHAL 回调死区总线与 512 KB 内存环形日志；③ 清除 `gh-proxy.com` 第三方镜像并补齐 GitHub Release SHA-256 强制校验，实装单次高熵随机 Token ＋ 车机屏幕人工确认 5GHz 局域网秒推升级；④ 解除 `take(1000)` / `take(500)` 双截断并落地 `v0.2` 无截断全量实值硬件探针（双通道 VHAL × AdaptAPI、驾驶模式/座椅后视镜跳变捕获、标定路径、副屏 Display、亿咖通库可达性与方向盘键码）。待推送分支触发 GitHub Actions 编译单测并上车实测。
 - 🚧 **`v0.1.1` 实车无线首连验证**（构建提交 `6bd4da0`，已单包写入车载 U 盘 `XingruiCarPlay-v0.1.1-automotive.apk`）：上车验证 AOSP `platform` 共签 `uid 1000` 下 `LocalOnlyHotspot` 无线零流量直连 iPhone、私有目录 MFi 证书拔 U 盘独立运行、音频播放与方向盘基础切歌。
 - ✅ **产品方案 ＋ 技术架构双方案拆分定稿**（[`docs/product-plan.md`](product-plan.md) / [`docs/technical-plan.md`](technical-plan.md)）：完成全栈自维护 Rust/C++ 超轻内核架构、本车原厂鱼眼标定自研方案、`*` 键与倒车全景接管、单一枚举驾驶模式、一键彻底退出归还原车及全车雨天/胎温/驻车四向留证设计。
 

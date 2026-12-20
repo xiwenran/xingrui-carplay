@@ -10,24 +10,40 @@ import android.os.Environment
 import android.os.StatFs
 import android.view.WindowManager
 import com.shilapi.xcertplay.vehicle.AndroidCarPropertyBackend
+import com.shilapi.xcertplay.vehicle.profile.PropertyCatalog
 import com.shilapi.xcertplay.vehicle.profile.PropertyDescriptor
+import com.shilapi.xcertplay.vehicle.profile.PropertyKey
+import com.shilapi.xcertplay.vehicle.profile.VehiclePropertyBackend
+import com.shilapi.xcertplay.xingrui.core.LogSanitizer
+import com.shilapi.xcertplay.xingrui.probe.DriveModeCaptureSession
+import com.shilapi.xcertplay.xingrui.probe.E02HardwareProbe
+import com.shilapi.xcertplay.xingrui.probe.KeyEventProbeRecorder
+import com.shilapi.xcertplay.xingrui.vhal.SignalRegistry
 import java.io.File
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
- * 车机内「一键导出星瑞车机档案到 U 盘」纯只读采集器。
- * 零写入任何系统属性或车控接口，仅采集屏幕可用尺寸、系统属性、音频设备以及实车 VHAL 属性目录，
- * 优先写入已挂载 U 盘根目录，并在 /sdcard/Download 保留一份副本。
+ * v0.2 无截断全量实值硬件探针（100% 纯只读零写入）：
+ * 1) 彻底解除 AndroidCarPropertyBackend take(1000) 与本文件 take(500) 双截断，全量输出全部属性与实值；
+ * 2) 双通道对账：VHAL (CarPropertyManager) × E02 AdaptAPI (ISensor / ICarFunction) 并列实值采样；
+ * 3) 覆盖驾驶模式枚举跳变捕获、座椅/后视镜坐标采样、本车出厂鱼眼标定路径、10.2" 副屏 Display、
+ *    亿咖通系统库可达性、DCIM/DVR 权限与方向盘 KeyEvent 键码；
+ * 4) 统一经同目录 .tmp + fsync + 原子 renameTo 落盘，保护车机 eMMC 闪存。
  */
 object VehicleProbeExporter {
+    private const val LIVE_VALUE_READ_BUDGET_MS = 12_000L
+
     data class ExportResult(
         val ok: Boolean,
         val usbPath: String? = null,
         val downloadPath: String? = null,
         val summary: String,
     )
+
+    val driveModeCaptureSession = DriveModeCaptureSession()
 
     fun detectWritableUsbDir(context: Context): File? =
         detectExternalVolumeDirs(context, requireWritable = true).firstOrNull()
@@ -92,22 +108,63 @@ object VehicleProbeExporter {
         return null
     }
 
-    /** 必须在后台线程调用：包含实车 CarPropertyService 只读枚举（最长等待 1.2s）。 */
+    /** 后台线程调用：执行一次只读驾驶模式 / 座椅 / 后视镜坐标快照捕获并纳入 Diff。 */
+    fun captureDriveModeSnapshot(context: Context, label: String): Result<String> = runCatching {
+        val backend = AndroidCarPropertyBackend(context.applicationContext)
+        try {
+            check(backend.connect()) { "CarPropertyService 连接失败：${backend.availabilityReason ?: "unknown"}" }
+            val deadline = System.currentTimeMillis() + 1_500L
+            while (!backend.isConnected && System.currentTimeMillis() < deadline) {
+                runCatching { Thread.sleep(80L) }
+            }
+            check(backend.isConnected) { "CarPropertyService 连接超时" }
+            val catalog = backend.discoverProperties()
+            val snap = driveModeCaptureSession.captureFromBackend(label, backend, catalog)
+            val diffs = driveModeCaptureSession.computeDiffs()
+            val driveCandidates = diffs.count { it.isDriveModeCandidate }
+            "已采集「$label」（${snap.values.size} 项），累计 ${driveModeCaptureSession.snapshotCount()} 组快照，" +
+                "发现 ${diffs.size} 项跳变（驾驶模式候选 $driveCandidates 项）"
+        } finally {
+            runCatching { backend.close() }
+        }
+    }
+
+    /** 必须在后台线程调用：执行 v0.2 全量无截断只读硬件探测并原子落盘至 U 盘与 Download。 */
     fun export(
         activity: Activity,
         extraVehicleDiagnosticsText: String?,
         currentWidthPx: Int,
         currentHeightPx: Int,
+        memoryRingLogSnapshot: String? = null,
     ): ExportResult {
+        val appContext = activity.applicationContext
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val fileName = "xingrui_probe_$timestamp.txt"
-        val vhalCatalogReport = probeVhalCatalogReadOnly(activity.applicationContext)
-        val report = buildReport(
-            activity = activity,
-            vhalCatalogReport = vhalCatalogReport,
-            extraVehicleDiagnosticsText = extraVehicleDiagnosticsText,
-            currentWidthPx = currentWidthPx,
-            currentHeightPx = currentHeightPx,
+        val fileName = "xingrui_probe_v02_$timestamp.txt"
+
+        val adaptApiMap = E02HardwareProbe.probeAdaptApiSignalsReadOnly(appContext)
+        val vhalSection = probeVhalFullReadOnly(appContext, adaptApiMap)
+        val displaysSection = E02HardwareProbe.probeDisplays(appContext)
+        val camerasSection = E02HardwareProbe.probeCamerasReadOnly(appContext)
+        val calibSection = E02HardwareProbe.formatCalibrationReport(
+            E02HardwareProbe.scanFactoryCalibrationFiles(),
+        )
+        val ecarxLibsSection = E02HardwareProbe.probeEcarxLibraries()
+        val dvrPathsSection = E02HardwareProbe.probeDvrStoragePaths(appContext)
+
+        val report = LogSanitizer.sanitize(
+            buildReport(
+                activity = activity,
+                displaysSection = displaysSection,
+                camerasSection = camerasSection,
+                calibSection = calibSection,
+                ecarxLibsSection = ecarxLibsSection,
+                dvrPathsSection = dvrPathsSection,
+                vhalSection = vhalSection,
+                extraVehicleDiagnosticsText = extraVehicleDiagnosticsText,
+                memoryRingLogSnapshot = memoryRingLogSnapshot,
+                currentWidthPx = currentWidthPx,
+                currentHeightPx = currentHeightPx,
+            ),
         )
 
         var usbWritten: File? = null
@@ -117,38 +174,30 @@ object VehicleProbeExporter {
         val usbDir = detectWritableUsbDir(activity)
         if (usbDir != null) {
             runCatching {
-                val target = File(usbDir, fileName)
-                target.writeText(report, Charsets.UTF_8)
-                usbWritten = target
-            }.onFailure { errors.add("U盘写入失败: ${it.message}") }
+                usbWritten = writeTextAtomic(File(usbDir, fileName), report)
+            }.onFailure { errors.add("U盘写入失败: ${LogSanitizer.sanitize(it.message)}") }
         }
 
         runCatching {
             @Suppress("DEPRECATION")
             val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            if (!dlDir.exists()) dlDir.mkdirs()
-            val target = File(dlDir, fileName)
-            target.writeText(report, Charsets.UTF_8)
-            downloadWritten = target
-        }.onFailure { err ->
+            downloadWritten = writeTextAtomic(File(dlDir, fileName), report)
+        }.onFailure {
             runCatching {
                 val fallbackDir = activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
                     ?: activity.filesDir
-                if (!fallbackDir.exists()) fallbackDir.mkdirs()
-                val target = File(fallbackDir, fileName)
-                target.writeText(report, Charsets.UTF_8)
-                downloadWritten = target
-            }.onFailure { errors.add("本地保存失败: ${err.message}") }
+                downloadWritten = writeTextAtomic(File(fallbackDir, fileName), report)
+            }.onFailure { errors.add("本地保存失败: ${LogSanitizer.sanitize(it.message)}") }
         }
 
         val ok = usbWritten != null || downloadWritten != null
         val summary = when {
             usbWritten != null && downloadWritten != null ->
-                "已导出到 U 盘（${usbWritten?.name}）并同步备份至 Download"
+                "v0.2 全量探针已导出到 U 盘（${usbWritten?.name}）并备份至 Download"
             usbWritten != null ->
-                "已导出到 U 盘：${usbWritten?.absolutePath}"
+                "v0.2 全量探针已导出到 U 盘：${usbWritten?.name}"
             downloadWritten != null ->
-                "未检测到可写 U 盘，已保存至 ${downloadWritten?.absolutePath}"
+                "未检测到可写 U 盘，已保存至 Download（${downloadWritten?.name}）"
             else ->
                 "导出失败：${errors.joinToString("；")}"
         }
@@ -160,59 +209,160 @@ object VehicleProbeExporter {
         )
     }
 
-    /**
-     * 独立直连 Android CarPropertyService 做一次性只读属性枚举，
-     * 专门用于确认吉利星瑞实车暴露的空调 / 车身 / Vendor VHAL 属性清单。
-     */
-    private fun probeVhalCatalogReadOnly(appContext: Context): String = buildString {
-        val backend = AndroidCarPropertyBackend(appContext)
+    internal fun writeTextAtomic(target: File, text: String): File {
+        val parent = target.absoluteFile.parentFile
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs()
+        }
+        val temp = File.createTempFile("${target.name}.", ".tmp", parent)
         try {
+            FileOutputStream(temp).use { fos ->
+                fos.write(text.toByteArray(Charsets.UTF_8))
+                fos.flush()
+                fos.fd.sync()
+            }
+            if (target.exists()) target.delete()
+            check(temp.renameTo(target)) { "原子写入失败" }
+            return target
+        } catch (err: Throwable) {
+            temp.delete()
+            throw err
+        }
+    }
+
+    private fun probeVhalFullReadOnly(
+        appContext: Context,
+        adaptApiMap: Map<String, String>,
+    ): String {
+        val backend = AndroidCarPropertyBackend(appContext)
+        return try {
             val started = backend.connect()
             if (!started) {
-                appendLine("CarPropertyService 连接未启动: ${backend.availabilityReason ?: "unknown"}")
-                return@buildString
+                return buildString {
+                    appendLine("CarPropertyService 连接未启动: ${backend.availabilityReason ?: "unknown"}")
+                    appendLine()
+                    appendLine(formatSignalCrossCheck(null, PropertyCatalog(emptyList()), adaptApiMap))
+                }
             }
-            val deadline = System.currentTimeMillis() + 1200L
+            val deadline = System.currentTimeMillis() + 1_500L
             while (!backend.isConnected && System.currentTimeMillis() < deadline) {
-                runCatching { Thread.sleep(100L) }
+                runCatching { Thread.sleep(80L) }
             }
             if (!backend.isConnected) {
-                appendLine("等待 CarPropertyService 超时: ${backend.availabilityReason ?: "not connected"}")
-                return@buildString
+                return buildString {
+                    appendLine("等待 CarPropertyService 超时: ${backend.availabilityReason ?: "not connected"}")
+                    appendLine()
+                    appendLine(formatSignalCrossCheck(null, PropertyCatalog(emptyList()), adaptApiMap))
+                }
             }
             val catalog = backend.discoverProperties()
-            if (catalog.error != null) {
-                appendLine("枚举备注: ${catalog.error}")
-            }
-            appendLine("可见 VHAL 属性总数: ${catalog.properties.size}")
-            if (catalog.properties.isEmpty()) return@buildString
-
-            val interesting = catalog.properties.filter(::isInterestingVehicleProperty)
-            appendLine()
-            appendLine("--- 重点车控 / 空调 / 厂商扩展属性 (${interesting.size} 项) ---")
-            interesting.forEach { prop -> appendLine(formatPropertyLine(prop)) }
-
-            appendLine()
-            appendLine("--- 全量可见 VHAL 属性目录 (最多列出 500 项) ---")
-            catalog.properties.take(500).forEach { prop -> appendLine(formatPropertyLine(prop)) }
+            formatFullVhalAndCrossCheckReport(backend, catalog, adaptApiMap)
         } catch (err: Throwable) {
-            appendLine("VHAL 枚举异常: ${err.javaClass.simpleName}: ${err.message}")
+            "VHAL 枚举异常: ${err.javaClass.simpleName}: ${LogSanitizer.sanitize(err.message)}"
         } finally {
             runCatching { backend.close() }
         }
     }
 
-    private fun isInterestingVehicleProperty(prop: PropertyDescriptor): Boolean {
-        val isVendor = (prop.propertyId ushr 28) == 0x2
-        if (isVendor) return true
-        val joined = prop.names.joinToString(",").uppercase(Locale.US)
-        return listOf(
-            "HVAC", "TEMP", "FAN", "AC_", "AIR", "SEAT", "DEFROST",
-            "NIGHT", "BRIGHT", "GEAR", "SPEED", "STEER", "DOOR", "WINDOW", "WHEEL",
-        ).any { it in joined }
-    }
+    /** 纯 JVM 可测：无截断全量输出全部 VHAL 属性目录、实值采样、座椅/后视镜坐标与 E02 双通道对账。 */
+    internal fun formatFullVhalAndCrossCheckReport(
+        backend: VehiclePropertyBackend,
+        catalog: PropertyCatalog,
+        adaptApiMap: Map<String, String>,
+        readBudgetMillis: Long = LIVE_VALUE_READ_BUDGET_MS,
+    ): String = buildString {
+        appendLine(formatSignalCrossCheck(backend, catalog, adaptApiMap))
+        appendLine()
 
-    private fun formatPropertyLine(prop: PropertyDescriptor): String {
+        appendLine("--- 电动座椅与外后视镜坐标位置专节 (SEAT_* / MIRROR_*) ---")
+        val seatAndMirror = catalog.properties.filter { prop ->
+            val joined = prop.names.joinToString("|").uppercase(Locale.US)
+            "SEAT" in joined || "MIRROR" in joined
+        }
+        if (seatAndMirror.isEmpty()) {
+            appendLine("(VHAL 未枚举到 SEAT_* / MIRROR_* 属性)")
+        } else {
+            seatAndMirror.forEach { prop ->
+                appendLine(formatPropertyLineWithLiveValues(prop, backend, allowLiveRead = true))
+            }
+        }
+        appendLine()
+
+        appendLine("--- 全量可见 VHAL 属性与实值采样 (v0.2 无截断，共 ${catalog.properties.size} 项) ---")
+        if (catalog.error != null) {
+            appendLine("枚举备注: ${catalog.error}")
+        }
+        val readDeadline = System.currentTimeMillis() + readBudgetMillis
+        var liveReadCount = 0
+        var liveReadSuccess = 0
+        var liveReadBudgetExceeded = false
+        catalog.properties.forEach { prop ->
+            val canReadNow = prop.readable && System.currentTimeMillis() < readDeadline
+            if (prop.readable && !canReadNow) {
+                liveReadBudgetExceeded = true
+            }
+            val line = formatPropertyLineWithLiveValues(
+                prop = prop,
+                backend = backend,
+                allowLiveRead = canReadNow,
+                onReadAttempt = { ok ->
+                    liveReadCount++
+                    if (ok) liveReadSuccess++
+                },
+            )
+            appendLine(line)
+        }
+        appendLine(
+            "实值采样统计: totalProperties=${catalog.properties.size}, " +
+                "liveReadAttempts=$liveReadCount, liveReadValues=$liveReadSuccess, " +
+                "budgetExceeded=$liveReadBudgetExceeded",
+        )
+    }.trimEnd()
+
+    private fun formatSignalCrossCheck(
+        backend: VehiclePropertyBackend?,
+        catalog: PropertyCatalog,
+        adaptApiMap: Map<String, String>,
+    ): String = buildString {
+        appendLine("--- SignalRegistry VHAL × E02 AdaptAPI 双通道实值对账 (${SignalRegistry.ALL_SPECS.size} 项) ---")
+        appendLine("AdaptAPI 状态: ${adaptApiMap["_adaptapi_status"] ?: "未探测"}")
+        val byId = catalog.properties.associateBy { it.propertyId }
+        for (spec in SignalRegistry.ALL_SPECS) {
+            val vhalText = if (spec.vhalPropertyId != null && backend != null) {
+                val desc = byId[spec.vhalPropertyId]
+                val areas = desc?.areas?.ifEmpty { spec.vhalAreas } ?: spec.vhalAreas
+                val samples = areas.map { area ->
+                    val r = runCatching { backend.readRaw(PropertyKey(spec.vhalPropertyId, area)) }.getOrNull()
+                    if (r == null) {
+                        "0x${area.toUInt().toString(16)}=<null>"
+                    } else {
+                        "0x${area.toUInt().toString(16)}=${DriveModeCaptureSession.formatSampleValue(r.value)}(st=${r.status})"
+                    }
+                }
+                val hex = String.format(Locale.US, "0x%08X", spec.vhalPropertyId)
+                val present = if (desc != null) "IN_CATALOG" else "NOT_IN_CATALOG"
+                "VHAL[$hex,$present]: ${samples.joinToString(", ")}"
+            } else if (spec.vhalPropertyId != null) {
+                String.format(Locale.US, "VHAL[0x%08X]: disconnected", spec.vhalPropertyId)
+            } else {
+                "VHAL: n/a"
+            }
+
+            val adaptText = if (spec.adaptApiId != null) {
+                "AdaptAPI[${spec.adaptApiId}]: ${adaptApiMap[spec.key] ?: "no_value"}"
+            } else {
+                "AdaptAPI: n/a"
+            }
+            appendLine("- ${spec.key} (${spec.label} | ${spec.channel}) :: $vhalText | $adaptText")
+        }
+    }.trimEnd()
+
+    internal fun formatPropertyLineWithLiveValues(
+        prop: PropertyDescriptor,
+        backend: VehiclePropertyBackend?,
+        allowLiveRead: Boolean,
+        onReadAttempt: (Boolean) -> Unit = {},
+    ): String {
         val hex = String.format(Locale.US, "0x%08X", prop.propertyId)
         val names = prop.names.takeIf { it.isNotEmpty() }?.joinToString("|") ?: "VENDOR_OR_UNNAMED"
         val areas = prop.areas.joinToString(",") { String.format(Locale.US, "0x%X", it) }
@@ -222,19 +372,57 @@ object VehicleProbeExporter {
             3 -> "RW"
             else -> "A${prop.access}"
         }
-        return "- $hex [$access] ${prop.type} areas=[$areas] $names"
+        val boundsStr = if (prop.areaBounds.isNotEmpty()) {
+            " bounds={" + prop.areaBounds.entries.joinToString(",") { (a, b) ->
+                "0x${a.toUInt().toString(16)}:${b.minValue}..${b.maxValue}"
+            } + "}"
+        } else {
+            ""
+        }
+        val cfgStr = if (prop.configArray.isNotEmpty()) {
+            " cfg=${prop.configArray}"
+        } else {
+            ""
+        }
+        val liveStr = if (allowLiveRead && prop.readable && backend != null) {
+            val targetAreas = prop.areas.ifEmpty { listOf(0) }
+            val parts = targetAreas.map { area ->
+                val result = runCatching { backend.readRaw(PropertyKey(prop.propertyId, area)) }
+                val sample = result.getOrNull()
+                if (sample != null && sample.value != null) {
+                    onReadAttempt(true)
+                    "0x${area.toUInt().toString(16)}=${DriveModeCaptureSession.formatSampleValue(sample.value)}(st=${sample.status})"
+                } else if (result.isFailure) {
+                    onReadAttempt(false)
+                    "0x${area.toUInt().toString(16)}=ERR:${result.exceptionOrNull()?.javaClass?.simpleName}"
+                } else {
+                    onReadAttempt(false)
+                    "0x${area.toUInt().toString(16)}=<null>"
+                }
+            }
+            " val=[${parts.joinToString("; ")}]"
+        } else {
+            ""
+        }
+        return "- $hex [$access] cm=${prop.changeMode} ${prop.type} areas=[$areas]$boundsStr$cfgStr $names$liveStr"
     }
 
     private fun buildReport(
         activity: Activity,
-        vhalCatalogReport: String,
+        displaysSection: String,
+        camerasSection: String,
+        calibSection: String,
+        ecarxLibsSection: String,
+        dvrPathsSection: String,
+        vhalSection: String,
         extraVehicleDiagnosticsText: String?,
+        memoryRingLogSnapshot: String?,
         currentWidthPx: Int,
         currentHeightPx: Int,
     ): String = buildString {
         val now = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
         appendLine("========================================")
-        appendLine("25款吉利星瑞昆仑版 · 实车只读诊断档案")
+        appendLine("25款吉利星瑞昆仑版 · v0.2 无截断全量实值诊断档案")
         appendLine("采集时间: $now")
         appendLine("========================================")
         appendLine()
@@ -245,10 +433,10 @@ object VehicleProbeExporter {
         appendLine("Hardware/Board: ${Build.HARDWARE} / ${Build.BOARD}")
         appendLine("Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
         appendLine("Fingerprint: ${Build.FINGERPRINT}")
-        appendLine("App Package: ${activity.packageName}")
+        appendLine("App Package: ${activity.packageName} (v${AppUpdater.currentVersionName(activity)})")
         appendLine()
 
-        appendLine("[2. 屏幕与安全区尺寸]")
+        appendLine("[2. 主屏与安全区尺寸]")
         val dm = activity.resources.displayMetrics
         val realSize = Point()
         val usableSize = Point()
@@ -261,7 +449,7 @@ object VehicleProbeExporter {
         appendLine("Physical Real Size: ${realSize.x} x ${realSize.y}")
         appendLine("Window Usable Size: ${usableSize.x} x ${usableSize.y}")
         appendLine("Activity Surface Size: $currentWidthPx x $currentHeightPx")
-        appendLine("Estimated Bottom/Top System Bar Delta: width=${realSize.x - usableSize.x}, height=${realSize.y - usableSize.y}")
+        appendLine("Estimated System Bar Delta: width=${realSize.x - usableSize.x}, height=${realSize.y - usableSize.y}")
         appendLine("Density: ${dm.density} (dpi=${dm.densityDpi}, xdpi=${dm.xdpi}, ydpi=${dm.ydpi})")
         appendLine()
 
@@ -290,13 +478,50 @@ object VehicleProbeExporter {
         appendLine("检测到的可写 U 盘: ${usb?.absolutePath ?: "无"}")
         appendLine()
 
-        appendLine("[5. Android Car / VHAL 实车只读属性枚举]")
-        appendLine(vhalCatalogReport.trim())
+        appendLine("[5. 10.2\" 仪表副屏与全量 DisplayManager 探测]")
+        appendLine(displaysSection)
+        appendLine()
+
+        appendLine("[6. CameraManager 通道与本车出厂鱼眼标定路径探测]")
+        appendLine(camerasSection)
+        appendLine()
+        appendLine(calibSection)
+        appendLine()
+
+        appendLine("[7. 亿咖通系统库可达性与 DVR DCIM 权限探测]")
+        appendLine(ecarxLibsSection)
+        appendLine()
+        appendLine("--- DVR / DCIM 路径 ---")
+        appendLine(dvrPathsSection)
+        appendLine()
+
+        appendLine("[8. 驾驶模式枚举 & 座椅/后视镜坐标跳变捕获]")
+        appendLine(driveModeCaptureSession.formatReport())
+        appendLine()
+
+        appendLine("[9. 方向盘 KeyEvent 物理键码捕手记录]")
+        val keys = KeyEventProbeRecorder.snapshot()
+        if (keys.isEmpty()) {
+            appendLine("(尚未捕获到按键事件，请先在应用内按方向盘 * 键、左侧媒体键、上一曲/下一曲后导出)")
+        } else {
+            keys.forEach { appendLine("- ${it.formatLine()}") }
+        }
+        appendLine()
+
+        appendLine("[10. Android Car VHAL × E02 AdaptAPI 全量无截断实值探测]")
+        appendLine(vhalSection.trim())
 
         if (!extraVehicleDiagnosticsText.isNullOrBlank()) {
             appendLine()
-            appendLine("[6. 上游车辆信号配置快照]")
+            appendLine("[11. 上游车辆信号配置快照]")
             appendLine(extraVehicleDiagnosticsText.trim())
+        }
+
+        if (!memoryRingLogSnapshot.isNullOrBlank()) {
+            appendLine()
+            appendLine("[12. 512 KB 内存环形日志快照（最近 120 行）]")
+            val tail = memoryRingLogSnapshot.trimEnd('\n').split('\n').takeLast(120).joinToString("\n")
+            appendLine(tail)
         }
     }
 

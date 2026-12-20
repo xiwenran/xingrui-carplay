@@ -1,5 +1,6 @@
 package com.shilapi.xcertplay
 
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -47,6 +48,7 @@ import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -76,6 +78,9 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface as M3Surface
+import android.view.KeyEvent
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -186,6 +191,13 @@ import com.shilapi.xcertplay.xingrui.XingruiPreset
 import com.shilapi.xcertplay.xingrui.XingruiSettingsActions
 import com.shilapi.xcertplay.xingrui.XingruiSettingsScreen
 import com.shilapi.xcertplay.xingrui.XingruiSettingsState
+import com.shilapi.xcertplay.xingrui.core.CarReturnCoordinator
+import com.shilapi.xcertplay.xingrui.core.LogSanitizer
+import com.shilapi.xcertplay.xingrui.core.VehiclePowerManager
+import com.shilapi.xcertplay.xingrui.probe.KeyEventProbeRecorder
+import com.shilapi.xcertplay.xingrui.update.LanApkInstaller
+import com.shilapi.xcertplay.xingrui.update.LanApkPushController
+import com.shilapi.xcertplay.xingrui.update.LanApkPushServer
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
@@ -569,11 +581,18 @@ class CarPlayHostActivity : ComponentActivity() {
     private var menuOpen by mutableStateOf(false)
     private var xingruiAdvancedSettingsOpen by mutableStateOf(false)
     private var xingruiAppearanceMode by mutableStateOf(XingruiPreset.AppearanceMode.SYSTEM)
-    private var xingruiCnMirrorEnabled by mutableStateOf(true)
     private var xingruiUpdateStatus by mutableStateOf("")
     private var xingruiCheckingUpdate by mutableStateOf(false)
     private var xingruiDownloadingProgress by mutableStateOf<Int?>(null)
     private var xingruiPendingRelease by mutableStateOf<AppUpdater.ReleaseInfo?>(null)
+    private var xingruiLanPushSession by mutableStateOf<LanApkPushServer.ActiveSessionInfo?>(null)
+    private var xingruiLanPushStatus by mutableStateOf("")
+    private var xingruiPendingLanApk by mutableStateOf<LanApkPushServer.PendingLanApk?>(null)
+    private var xingruiLanInstalling by mutableStateOf(false)
+    private var xingruiDriveModeStatus by mutableStateOf("")
+    private var xingruiDriveModeCount by mutableStateOf(0)
+    private var xingruiLatestKeyText by mutableStateOf(KeyEventProbeRecorder.latestSummary())
+    private var xingruiShowHomeExitDialog by mutableStateOf(false)
     private var xingruiExportStatus by mutableStateOf("")
     private var storagePermissionAttempted = false
     private var awaitingStoragePermission = false
@@ -743,7 +762,14 @@ class CarPlayHostActivity : ComponentActivity() {
         airPlayIdentity = AirPlayPersistence.loadIdentity(this)
         XingruiPreset.applyDefaultsIfNeeded(this)
         xingruiAppearanceMode = XingruiPreset.loadAppearanceMode(this)
-        xingruiCnMirrorEnabled = XingruiPreset.loadCnMirrorEnabled(this)
+        CarPlayBackgroundSession.ensurePowerProtection(applicationContext)
+        CarPlayBackgroundSession.attachActiveHost(
+            host = this,
+            onEnterPoweredBackground = { runOnUiThread { freezePreviewForPoweredBackground() } },
+            onExitPoweredBackground = { runOnUiThread { resumePreviewAfterPoweredBackground() } },
+            onEnterStrSleep = { runOnUiThread { handleHostStrSleepCutoff() } },
+            onExitStrWake = { runOnUiThread { handleHostStrWake() } },
+        )
         loadPersistedSettings()
         locationPermissionAvailable = hasFineLocationPermission()
         setContentView(buildContentView())
@@ -987,8 +1013,15 @@ class CarPlayHostActivity : ComponentActivity() {
         )
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        KeyEventProbeRecorder.record(event)
+        xingruiLatestKeyText = KeyEventProbeRecorder.latestSummary()
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onResume() {
         super.onResume()
+        VehiclePowerManager.onHostVisibilityChanged(visible = true)
         CarPlayBackgroundSession.audioFocus(this).apply {
             retain(this@CarPlayHostActivity)
             setEnabled(audioFocusEnabled)
@@ -999,7 +1032,9 @@ class CarPlayHostActivity : ComponentActivity() {
             requestLocationPermission()
         }
         wirelessPermissionsReady = !wirelessEnabled || hasRequiredWirelessPermissions()
-        maybeStartCarPlay()
+        if (VehiclePowerManager.currentState != VehiclePowerManager.PowerState.STR_SLEEP_SHUTDOWN) {
+            maybeStartCarPlay()
+        }
         applyFullscreenMode()
     }
 
@@ -1010,7 +1045,8 @@ class CarPlayHostActivity : ComponentActivity() {
 
     override fun onStop() {
         stopMicrophoneGainTest()
-        // The controller, USB/iAP2 link, and VPN attachment intentionally outlive the UI.
+        VehiclePowerManager.onHostVisibilityChanged(visible = false)
+        // 通电期退后台仅冻结渲染，音频与局域网服务按需保留；真实熄火由进程级 STRMODE 总闸 100ms 全断。
         super.onStop()
     }
 
@@ -1038,7 +1074,9 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        CarPlayBackgroundSession.detachActiveHost(this)
         stopVehicleDiagnostics()
+        stopLanPushServerUi()
         CarPlayBackgroundSession.audioFocus(this).release(this)
         stopMicrophoneGainTest()
         mainHandler.removeCallbacks(applyDisplaySize)
@@ -1049,8 +1087,56 @@ class CarPlayHostActivity : ComponentActivity() {
         mainHandler.removeCallbacks(revealMainStream)
         currentSurface?.let { detachSurface(SCREEN_TYPE_MAIN, it) }
         currentSurface = null
-        sessionLog.append("Activity destroyed; background session and log remain active")
+        sessionLog.append("Activity destroyed; process-level power guard remains active")
         super.onDestroy()
+    }
+
+    private fun freezePreviewForPoweredBackground() {
+        currentSurface?.let { detachSurface(SCREEN_TYPE_MAIN, it) }
+        clusterPreviewSurface?.let { detachSurface(SCREEN_TYPE_ALT, it) }
+        sessionLog.append("Power state -> POWERED_BACKGROUND_AVNOFF (rendering frozen)")
+    }
+
+    private fun resumePreviewAfterPoweredBackground() {
+        currentSurface?.let { surface ->
+            if (surface.isValid) {
+                attachSurface(surface)
+                sink?.requestKeyFrame(SCREEN_TYPE_MAIN)
+            }
+        }
+        clusterPreviewSurface?.let { surface ->
+            if (surface.isValid) {
+                attachDisplaySurface(SCREEN_TYPE_ALT, surface)
+                sink?.requestKeyFrame(SCREEN_TYPE_ALT)
+            }
+        }
+        sessionLog.append("Power state -> ACTIVE_FOREGROUND (preview resumed + keyframe requested)")
+    }
+
+    private fun handleHostStrSleepCutoff() {
+        stopMicrophoneGainTest()
+        stopVehicleDiagnostics()
+        stopLanPushServerUi()
+        restartGeneration += 1
+        reconnectScheduled = false
+        handshakeResetInProgress = false
+        startAfterHandshakeReset = false
+        activeAirPlaySession = null
+        activeScreenStreamTypes.clear()
+        controller = null
+        viewAreas = null
+        sink = null
+        setConnectionStage("已进入熄火低功耗休眠（0 耗电）")
+    }
+
+    private fun handleHostStrWake() {
+        sessionLog.append("Power state -> STR_WAKE")
+        if (!menuOpen && !shuttingDown.get()) {
+            setConnectionStage("车机已唤醒，准备重连 iPhone…")
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                maybeStartCarPlay()
+            }
+        }
     }
 
     /**
@@ -1395,7 +1481,6 @@ class CarPlayHostActivity : ComponentActivity() {
         AirPlayPersistence.saveHideBottomBar(this, hideBottomBar)
         AirPlayPersistence.saveSafeAreaDrawOutside(this, safeAreaDrawOutside)
         XingruiPreset.saveAppearanceMode(this, xingruiAppearanceMode)
-        XingruiPreset.saveCnMirrorEnabled(this, xingruiCnMirrorEnabled)
     }
 
     private fun captureSettingsBaseline(): SettingsBaseline {
@@ -1419,7 +1504,6 @@ class CarPlayHostActivity : ComponentActivity() {
         val baseline = settingsBaseline ?: return
         loadPersistedSettings()
         xingruiAppearanceMode = XingruiPreset.loadAppearanceMode(this)
-        xingruiCnMirrorEnabled = XingruiPreset.loadCnMirrorEnabled(this)
         resetWebDisplayDrafts()
         updateWebDisplayPreviews()
         baseline.safeAreaSize?.let { size ->
@@ -2495,6 +2579,7 @@ class CarPlayHostActivity : ComponentActivity() {
     private fun maybeStartCarPlay() {
         if (
             shuttingDown.get() ||
+            VehiclePowerManager.currentState == VehiclePowerManager.PowerState.STR_SLEEP_SHUTDOWN ||
             menuOpen ||
             handshakeResetInProgress ||
             awaitingStoragePermission ||
@@ -2525,7 +2610,14 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     private fun reconnectAfterLoss(reason: String) {
-        if (shuttingDown.get() || menuOpen || handshakeResetInProgress) return
+        if (
+            shuttingDown.get() ||
+            VehiclePowerManager.currentState == VehiclePowerManager.PowerState.STR_SLEEP_SHUTDOWN ||
+            menuOpen ||
+            handshakeResetInProgress
+        ) {
+            return
+        }
         if (reconnectScheduled || reconnectExhausted) return
         if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
             reconnectExhausted = true
@@ -2551,6 +2643,7 @@ class CarPlayHostActivity : ComponentActivity() {
                 reconnectScheduled = false
                 if (
                     shuttingDown.get() ||
+                    VehiclePowerManager.currentState == VehiclePowerManager.PowerState.STR_SLEEP_SHUTDOWN ||
                     menuOpen ||
                     handshakeResetInProgress ||
                     generation != restartGeneration
@@ -2608,14 +2701,9 @@ class CarPlayHostActivity : ComponentActivity() {
 
     private fun captureSettingsLogSnapshot(): List<ScreenLogLine> {
         if (screenLogs.isNotEmpty()) return screenLogs
-        val baseDirectory = getExternalFilesDir(null) ?: filesDir
-        val logFile = File(File(baseDirectory, "logs"), "xcertplay.log")
-        if (!logFile.isFile) return emptyList()
         val now = System.currentTimeMillis()
-        return runCatching {
-            val lines = logFile.readLines(Charsets.UTF_8).takeLast(80)
-            lines.mapIndexed { idx, line -> ScreenLogLine(idx.toLong() + 1L, now, line) }
-        }.getOrDefault(emptyList())
+        val lines = sessionLog.recentLines(80)
+        return lines.mapIndexed { idx, line -> ScreenLogLine(idx.toLong() + 1L, now, line) }
     }
 
     /** Full-stack fallback when an AirPlay-only reconnect is unavailable. */
@@ -2743,6 +2831,7 @@ class CarPlayHostActivity : ComponentActivity() {
 
     private fun finishSettingsMenu(prefix: String) {
         if (!menuOpen) return
+        stopLanPushServerUi()
         stopMicrophoneGainTest()
         menuOpen = false
         xingruiAdvancedSettingsOpen = false
@@ -2771,16 +2860,43 @@ class CarPlayHostActivity : ComponentActivity() {
         }
     }
 
-    private fun exitApplication() {
-        if (shuttingDown.get()) return
-        restoreSettingsBaseline()
-        finishAndRemoveTask()
-        shutdown(terminateProcess = true, reason = "settings exit application")
+    private fun stopLanPushServerUi() {
+        LanApkPushController.stop()
+        xingruiLanPushSession = null
+        xingruiPendingLanApk = null
     }
 
-    private fun shutdown(terminateProcess: Boolean, reason: String) {
+    private fun exitApplication(pauseAutoStartOnBoot: Boolean = false) {
+        if (shuttingDown.get()) return
+        CarReturnCoordinator.executeOneClickRestoreExit(
+            pauseAutoStartOnBoot = pauseAutoStartOnBoot,
+            persistPauseAutoStartSync = {
+                autoStartOnBoot = false
+                AirPlayPersistence.saveAutoStartOnBoot(this, enabled = false, commitSync = true)
+            },
+            restoreSettingsBaselineFirst = { restoreSettingsBaseline() },
+            shutdownAndKillProcess = {
+                stopLanPushServerUi()
+                stopVehicleDiagnostics()
+                CarPlayBackgroundSession.audioFocus(this).forceAbandon()
+                finishAndRemoveTask()
+                shutdown(
+                    terminateProcess = true,
+                    reason = "one-click restore exit (pauseAutoStart=$pauseAutoStartOnBoot)",
+                    emergencyPowerCutoff = true,
+                )
+            },
+        )
+    }
+
+    private fun shutdown(
+        terminateProcess: Boolean,
+        reason: String,
+        emergencyPowerCutoff: Boolean = false,
+    ) {
         if (!shuttingDown.compareAndSet(false, true)) return
         stopMicrophoneGainTest()
+        stopLanPushServerUi()
         restartGeneration += 1
         mainHandler.removeCallbacks(applyDisplaySize)
         val oldController = controller
@@ -2789,10 +2905,19 @@ class CarPlayHostActivity : ComponentActivity() {
         controller = null
         viewAreas = null
         sink = null
-        Log.i(TAG, "shutdown reason=$reason terminateProcess=$terminateProcess")
+        Log.i(TAG, "shutdown reason=$reason terminateProcess=$terminateProcess emergency=$emergencyPowerCutoff")
+        if (emergencyPowerCutoff) {
+            oldController?.emergencyPowerOff()
+            if (terminateProcess) {
+                applicationContext.stopService(Intent(applicationContext, CarPlayVpnService::class.java))
+            }
+        }
         teardownExecutor.execute {
-            oldController?.close()
-            val clean = oldController?.awaitClosed(CONTROLLER_CLOSE_TIMEOUT_MILLIS) ?: true
+            if (!emergencyPowerCutoff) {
+                oldController?.close()
+            }
+            val waitMs = if (emergencyPowerCutoff) 350L else CONTROLLER_CLOSE_TIMEOUT_MILLIS
+            val clean = oldController?.awaitClosed(waitMs) ?: true
             oldSink?.close()
             airPlayCommandExecutor.shutdown()
             if (terminateProcess) {
@@ -3163,14 +3288,11 @@ class CarPlayHostActivity : ComponentActivity() {
         "${SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date(nowMillis))}  $message"
 
     private fun initializeSessionLog() {
-        val baseDirectory = getExternalFilesDir(null) ?: filesDir
-        val logFile = File(File(baseDirectory, "logs"), "xcertplay.log")
         sessionLog.start(
-            logFile,
-            "xcertplay log started " +
+            header = "xingrui-carplay 512KB memory ring log started " +
                 "${SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())} " +
-                "pid=${Process.myPid()} path=${logFile.absolutePath}",
-            onError = { Log.e(TAG, it) },
+                "pid=${Process.myPid()}",
+            onError = { Log.e(TAG, LogSanitizer.sanitize(it)) },
         )
     }
 
@@ -3258,18 +3380,57 @@ class CarPlayHostActivity : ComponentActivity() {
                 safeAreaEditorActive -> SafeAreaEditorChrome()
                 menuOpen && xingruiAdvancedSettingsOpen -> SettingsScreen()
                 menuOpen -> XingruiSettingsOverlay(effectiveDark)
-                homeVisible -> XingruiHomeScreen(
-                    darkMode = effectiveDark,
-                    statusText = connectionStatus,
-                    wireless = handshakeTimeline?.wireless ?: wirelessEnabled,
-                    mfiReady = isMfiReadyForStart(),
-                    onReconnect = { forceReconnectManually() },
-                    onOpenSettings = {
-                        xingruiAdvancedSettingsOpen = false
-                        openSettingsMenu()
-                    },
-                    modifier = Modifier.graphicsLayer { alpha = homeAlpha.value },
-                )
+                homeVisible -> {
+                    XingruiHomeScreen(
+                        darkMode = effectiveDark,
+                        statusText = connectionStatus,
+                        wireless = handshakeTimeline?.wireless ?: wirelessEnabled,
+                        mfiReady = isMfiReadyForStart(),
+                        onReconnect = { forceReconnectManually() },
+                        onOpenSettings = {
+                            xingruiAdvancedSettingsOpen = false
+                            openSettingsMenu()
+                        },
+                        onOneClickRestoreExit = { xingruiShowHomeExitDialog = true },
+                        modifier = Modifier.graphicsLayer { alpha = homeAlpha.value },
+                    )
+                    if (xingruiShowHomeExitDialog) {
+                        var pauseOnExit by remember { mutableStateOf(false) }
+                        AlertDialog(
+                            onDismissRequest = { xingruiShowHomeExitDialog = false },
+                            title = { Text("彻底退出并 100% 归还原车机？") },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("将立即关闭无线热点、释放音频与车机回调并终止进程（0 后台、0 耗电）。")
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { pauseOnExit = !pauseOnExit },
+                                    ) {
+                                        Checkbox(checked = pauseOnExit, onCheckedChange = { pauseOnExit = it })
+                                        Text("同时暂停下次开机自动启动")
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(
+                                    onClick = {
+                                        xingruiShowHomeExitDialog = false
+                                        exitApplication(pauseAutoStartOnBoot = pauseOnExit)
+                                    },
+                                ) {
+                                    Text("立即彻底退出", color = androidx.compose.ui.graphics.Color(0xFFFF453A))
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { xingruiShowHomeExitDialog = false }) {
+                                    Text("取消")
+                                }
+                            },
+                        )
+                    }
+                }
                 debugLogsEnabled -> StreamingLogOverlay(screenLogs, Modifier.align(Alignment.BottomStart))
             }
         }
@@ -3335,12 +3496,18 @@ class CarPlayHostActivity : ComponentActivity() {
             advancedAudioMappingSupported = advancedAudioChannelMappingSupported,
             advancedAudioMapping = advancedAudioChannelMapping,
             micGainPercent = microphoneGainPercent,
-            cnMirrorEnabled = xingruiCnMirrorEnabled,
             usbConnected = usbConnected,
             updateStatusText = xingruiUpdateStatus,
             checkingUpdate = xingruiCheckingUpdate,
             downloadingProgress = xingruiDownloadingProgress,
             pendingRelease = xingruiPendingRelease,
+            lanPushSession = xingruiLanPushSession,
+            lanPushStatusText = xingruiLanPushStatus,
+            pendingLanApk = xingruiPendingLanApk,
+            driveModeCaptureStatus = xingruiDriveModeStatus,
+            driveModeSnapshotCount = xingruiDriveModeCount,
+            latestCapturedKeyText = xingruiLatestKeyText,
+            memoryLogKb = (sessionLog.bufferedBytes() + 1023) / 1024,
             exportStatusText = xingruiExportStatus,
             logLines = settingsLogSnapshot,
         )
@@ -3406,15 +3573,12 @@ class CarPlayHostActivity : ComponentActivity() {
             onMicGainStep = { delta ->
                 microphoneGainPercent = MicrophoneGain.sanitize(microphoneGainPercent + delta)
             },
-            onCnMirrorChange = { enabled ->
-                xingruiCnMirrorEnabled = enabled
-            },
             onCheckUpdate = {
                 if (!xingruiCheckingUpdate) {
                     xingruiCheckingUpdate = true
-                    xingruiUpdateStatus = "检查中…"
+                    xingruiUpdateStatus = "检查 GitHub 官方发布…"
                     lifecycleScope.launch {
-                        when (val out = AppUpdater.checkLatest(this@CarPlayHostActivity, xingruiCnMirrorEnabled)) {
+                        when (val out = AppUpdater.checkLatest(this@CarPlayHostActivity)) {
                             is AppUpdater.CheckOutcome.Available -> {
                                 xingruiPendingRelease = out.release
                                 xingruiUpdateStatus = "有新版本 ${out.release.tagName}"
@@ -3438,7 +3602,6 @@ class CarPlayHostActivity : ComponentActivity() {
                     val res = AppUpdater.downloadAndInstall(
                         context = this@CarPlayHostActivity,
                         release = target,
-                        useCnMirror = xingruiCnMirrorEnabled,
                         onProgress = { pct -> runOnUiThread { xingruiDownloadingProgress = pct } },
                     )
                     xingruiDownloadingProgress = null
@@ -3446,7 +3609,7 @@ class CarPlayHostActivity : ComponentActivity() {
                         when (outcome) {
                             AppUpdater.InstallOutcome.InstallerLaunched -> {
                                 xingruiPendingRelease = null
-                                xingruiUpdateStatus = "已调起系统安装"
+                                xingruiUpdateStatus = "SHA-256 校验通过，已调起安装"
                             }
                             AppUpdater.InstallOutcome.NeedsInstallPermission -> {
                                 xingruiUpdateStatus = "请允许安装未知应用后重试"
@@ -3458,7 +3621,7 @@ class CarPlayHostActivity : ComponentActivity() {
                             }
                         }
                     }.onFailure { err ->
-                        xingruiUpdateStatus = "下载失败：${err.message ?: "请检查网络"}"
+                        xingruiUpdateStatus = "下载或校验失败：${LogSanitizer.sanitize(err.message ?: "请检查网络")}"
                         Toast.makeText(this@CarPlayHostActivity, xingruiUpdateStatus, Toast.LENGTH_LONG).show()
                     }
                 }
@@ -3468,6 +3631,90 @@ class CarPlayHostActivity : ComponentActivity() {
                     xingruiPendingRelease = null
                 }
             },
+            onStartLanPush = {
+                xingruiLanPushStatus = "正在开启 5GHz 局域网通道…"
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val started = LanApkPushController.start(
+                        context = this@CarPlayHostActivity,
+                        onApkPendingConfirmation = { pending ->
+                            runOnUiThread {
+                                xingruiPendingLanApk = pending
+                                xingruiLanPushStatus = "已接收 v${pending.versionName}，待确认"
+                            }
+                        },
+                    )
+                    withContext(Dispatchers.Main) {
+                        started.onSuccess { info ->
+                            xingruiLanPushSession = info
+                            xingruiLanPushStatus = "等待手机扫码推送"
+                        }.onFailure { err ->
+                            xingruiLanPushSession = null
+                            xingruiLanPushStatus = LogSanitizer.sanitize(err.message ?: "启动失败")
+                            Toast.makeText(this@CarPlayHostActivity, xingruiLanPushStatus, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            },
+            onStopLanPush = {
+                stopLanPushServerUi()
+                xingruiLanPushStatus = "通道已关闭，令牌已作废"
+            },
+            onConfirmLanApkInstall = {
+                if (xingruiLanInstalling) return@XingruiSettingsActions
+                xingruiLanInstalling = true
+                xingruiPendingLanApk = null
+                xingruiLanPushSession = null
+                xingruiLanPushStatus = "正在写入安装会话…"
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val outcome = LanApkPushController.confirmAndInstall(this@CarPlayHostActivity) { ok, msg ->
+                        runOnUiThread {
+                            xingruiLanPushStatus = msg
+                            Toast.makeText(this@CarPlayHostActivity, msg, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                    withContext(Dispatchers.Main) {
+                        xingruiLanInstalling = false
+                        when (outcome) {
+                            is LanApkInstaller.InstallOutcome.SessionCommitted -> {
+                                xingruiLanPushStatus = "已提交系统安装会话"
+                            }
+                            LanApkInstaller.InstallOutcome.FallbackInstallerLaunched -> {
+                                xingruiLanPushStatus = "已调起系统安装器"
+                            }
+                            LanApkInstaller.InstallOutcome.NeedsInstallPermission -> {
+                                xingruiLanPushStatus = "请授予安装未知应用权限后重新推送"
+                                Toast.makeText(this@CarPlayHostActivity, xingruiLanPushStatus, Toast.LENGTH_LONG).show()
+                            }
+                            is LanApkInstaller.InstallOutcome.Failed -> {
+                                xingruiLanPushStatus = outcome.message
+                                Toast.makeText(this@CarPlayHostActivity, outcome.message, Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                }
+            },
+            onRejectLanApkInstall = {
+                LanApkPushController.rejectPendingApk()
+                xingruiPendingLanApk = null
+                xingruiLanPushStatus = "已取消并删除暂存安装包"
+            },
+            onCaptureDriveModeStep = { label ->
+                xingruiDriveModeStatus = "正在只读采集「$label」…"
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val res = VehicleProbeExporter.captureDriveModeSnapshot(this@CarPlayHostActivity, label)
+                    withContext(Dispatchers.Main) {
+                        xingruiDriveModeCount = VehicleProbeExporter.driveModeCaptureSession.snapshotCount()
+                        xingruiDriveModeStatus = res.getOrElse { err ->
+                            "采集失败：${LogSanitizer.sanitize(err.message)}"
+                        }
+                    }
+                }
+            },
+            onClearDriveModeCapture = {
+                VehicleProbeExporter.driveModeCaptureSession.clear()
+                xingruiDriveModeCount = 0
+                xingruiDriveModeStatus = "已清空跳变快照"
+            },
             onExportProbe = {
                 if (needsStoragePermissions()) {
                     requestStoragePermissionsIfNeeded()
@@ -3475,13 +3722,15 @@ class CarPlayHostActivity : ComponentActivity() {
                 } else {
                     val actSize = currentActivitySize()
                     val extraDiag = diagnosticVehicleProvider?.diagnostics()
-                    xingruiExportStatus = "正在采集…"
+                    val memLogSnap = sessionLog.snapshotText()
+                    xingruiExportStatus = "正在采集 v0.2 全量探针…"
                     lifecycleScope.launch(Dispatchers.IO) {
                         val result = VehicleProbeExporter.export(
                             activity = this@CarPlayHostActivity,
                             extraVehicleDiagnosticsText = extraDiag,
                             currentWidthPx = actSize?.width ?: 0,
                             currentHeightPx = actSize?.height ?: 0,
+                            memoryRingLogSnapshot = memLogSnap,
                         )
                         withContext(Dispatchers.Main) {
                             xingruiExportStatus = if (result.ok) "导出成功" else "导出失败"
@@ -3489,6 +3738,9 @@ class CarPlayHostActivity : ComponentActivity() {
                         }
                     }
                 }
+            },
+            onOneClickRestoreExit = { pauseOnExit ->
+                exitApplication(pauseAutoStartOnBoot = pauseOnExit)
             },
             onOpenAdvancedUpstreamSettings = {
                 xingruiAdvancedSettingsOpen = true
@@ -5077,10 +5329,108 @@ class CarPlayViewAreas private constructor(
     }
 }
 
-/** Process-local hand-off for keeping the CarPlay session alive while no Activity is visible. */
+/**
+ * Process-local hand-off for keeping the CarPlay session alive while no Activity is visible,
+ * AND owning the process-level STRMODE 100ms power cutoff so background sessions never leak 12V current.
+ */
 private object CarPlayBackgroundSession {
     val log = SessionLog()
     private var audioFocusSession: AndroidMediaSink.AudioFocusSession? = null
+    private var powerGuardInstalled = false
+    private var appContextRef: android.content.Context? = null
+
+    private data class HostCallbacks(
+        val host: Any,
+        val onEnterPoweredBackground: () -> Unit,
+        val onExitPoweredBackground: () -> Unit,
+        val onEnterStrSleep: () -> Unit,
+        val onExitStrWake: () -> Unit,
+    )
+
+    @Volatile
+    private var activeHostCallbacks: HostCallbacks? = null
+
+    @Synchronized
+    fun ensurePowerProtection(context: android.content.Context) {
+        val appCtx = context.applicationContext
+        appContextRef = appCtx
+        VehiclePowerManager.ensureRegistered(appCtx)
+        if (powerGuardInstalled) return
+        powerGuardInstalled = true
+        VehiclePowerManager.addListener(
+            object : VehiclePowerManager.Listener {
+                override fun onEnterPoweredBackground(reason: String) {
+                    activeHostCallbacks?.onEnterPoweredBackground?.invoke()
+                }
+
+                override fun onExitPoweredBackground(reason: String) {
+                    activeHostCallbacks?.onExitPoweredBackground?.invoke()
+                }
+
+                override fun onEnterStrSleep(reason: String) {
+                    performProcessStrCutoff(reason)
+                    activeHostCallbacks?.onEnterStrSleep?.invoke()
+                }
+
+                override fun onExitStrWake(reason: String) {
+                    activeHostCallbacks?.onExitStrWake?.invoke()
+                }
+            },
+        )
+    }
+
+    fun attachActiveHost(
+        host: Any,
+        onEnterPoweredBackground: () -> Unit,
+        onExitPoweredBackground: () -> Unit,
+        onEnterStrSleep: () -> Unit,
+        onExitStrWake: () -> Unit,
+    ) {
+        activeHostCallbacks = HostCallbacks(
+            host = host,
+            onEnterPoweredBackground = onEnterPoweredBackground,
+            onExitPoweredBackground = onExitPoweredBackground,
+            onEnterStrSleep = onEnterStrSleep,
+            onExitStrWake = onExitStrWake,
+        )
+    }
+
+    fun detachActiveHost(host: Any) {
+        val current = activeHostCallbacks
+        if (current != null && current.host === host) {
+            activeHostCallbacks = null
+        }
+    }
+
+    /** 进程级 STRMODE 100ms 全断入口：即使 Activity 已销毁仍能瞬时切断热点、WifiLock、媒体与音频焦点。 */
+    private fun performProcessStrCutoff(reason: String) {
+        val oldController: CarPlayController?
+        val oldSink: AndroidMediaSink?
+        val oldAudioFocus: AndroidMediaSink.AudioFocusSession?
+        val appCtx: android.content.Context?
+        synchronized(this) {
+            oldController = controller
+            oldSink = sink
+            oldAudioFocus = audioFocusSession
+            appCtx = appContextRef
+            clear()
+        }
+        runCatching { LanApkPushController.stop() }
+        runCatching { oldAudioFocus?.forceAbandon() }
+        runCatching { oldController?.emergencyPowerOff() }
+        if (appCtx != null) {
+            runCatching {
+                appCtx.stopService(Intent(appCtx, CarPlayVpnService::class.java))
+            }
+        }
+        if (oldSink != null) {
+            Thread({ runCatching { oldSink.close() } }, "xingrui-str-sink-close").apply {
+                isDaemon = true
+                start()
+            }
+        }
+        log.append("STRMODE cutoff completed reason=$reason")
+    }
 
     @Synchronized
     fun audioFocus(context: android.content.Context): AndroidMediaSink.AudioFocusSession =

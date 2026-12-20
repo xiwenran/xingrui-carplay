@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <cache-path name="updates" path="updates/" />
+    <cache-path name="lan_updates" path="lan_updates/" />
     <files-path name="internal_mfi" path="mfi/" />
     <external-path name="external_storage" path="." />
 </paths>

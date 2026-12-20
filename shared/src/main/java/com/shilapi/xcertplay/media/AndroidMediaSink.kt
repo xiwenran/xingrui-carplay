@@ -286,6 +286,13 @@ class AndroidMediaSink(
             abandon()
         }
 
+        /** 熄火 STR 或一键彻底退出时强制清空全部持有者并立即释放音频焦点。 */
+        @Synchronized
+        fun forceAbandon() {
+            owners.clear()
+            abandon()
+        }
+
         private fun abandon() {
             manager.abandonAudioFocusRequest(request)
             requested = false

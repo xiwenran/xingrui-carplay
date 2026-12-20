@@ -3,12 +3,14 @@ package com.shilapi.xcertplay.vehicle
 /** A property number is scoped to its vehicle platform, with value type and unit explicit. */
 enum class VehiclePlatform { STANDARD_ANDROID }
 enum class VehicleGear(val letter: Char) { PARK('P'), REVERSE('R'), NEUTRAL('N'), DRIVE('D') }
+
 data class CarPropertyReading(
     val propertyId: Int,
     val value: Number,
     val elapsedRealtimeMillis: Long,
     val origin: String,
     val sourceEventMillis: Long? = null,
+    val eventDrivenOnChange: Boolean = false,
 )
 
 data class VehicleTelemetrySnapshot(
@@ -17,32 +19,46 @@ data class VehicleTelemetrySnapshot(
     val sourceUnavailableReason: String? = null,
     val unavailableProperties: Map<Int, String> = emptyMap(),
 ) {
-    fun fresh(id: Int, now: Long, maxAgeMillis: Long = 30_000): Number? =
-        readings[id]?.takeIf { now - it.elapsedRealtimeMillis in 0..maxAgeMillis }?.value
+    fun fresh(id: Int, now: Long, maxAgeMillis: Long = 30_000): Number? {
+        val reading = readings[id] ?: return null
+        if (reading.eventDrivenOnChange) return reading.value
+        return reading.takeIf { now - it.elapsedRealtimeMillis in 0..maxAgeMillis }?.value
+    }
 
     // No standard Android property has a verified SOC/range mapping for CarPlay yet.
     fun batteryPercent(now: Long): Double? = null
     fun rangeKm(now: Long): Double? = null
+
     fun speedMetersPerSecond(now: Long): Double? =
         (readings[STANDARD_SPEED]?.takeIf { reading ->
             now - reading.elapsedRealtimeMillis in 0..2_000 &&
                 reading.sourceEventMillis?.let { now - it in 0..2_000 } == true
         }?.value as? Float)?.toDouble()
             ?.takeIf { it.isFinite() && it in 0.0..150.0 }
+
     fun outsideTemperatureCelsius(now: Long): Double? {
         if (platform != VehiclePlatform.STANDARD_ANDROID) return null
         val reading = readings[STANDARD_OUTSIDE_TEMPERATURE] ?: return null
-        if (now - reading.elapsedRealtimeMillis !in 0..30_000 ||
-            reading.sourceEventMillis?.let { now - it in 0..30_000 } != true) return null
+        if (!reading.eventDrivenOnChange) {
+            if (now - reading.elapsedRealtimeMillis !in 0..30_000 ||
+                reading.sourceEventMillis?.let { now - it in 0..30_000 } != true
+            ) {
+                return null
+            }
+        }
         return (reading.value as? Float)?.toDouble()?.takeIf { it.isFinite() && it in -100.0..100.0 }
     }
+
     fun gear(now: Long): VehicleGear? {
         return when (fresh(STANDARD_GEAR, now) as? Int) {
-            1 -> VehicleGear.NEUTRAL; 2 -> VehicleGear.REVERSE
-            4 -> VehicleGear.PARK; 8 -> VehicleGear.DRIVE
+            1 -> VehicleGear.NEUTRAL
+            2 -> VehicleGear.REVERSE
+            4 -> VehicleGear.PARK
+            8 -> VehicleGear.DRIVE
             else -> null
         }
     }
+
     companion object {
         const val STANDARD_SPEED = 0x11600207
         const val STANDARD_GEAR = 0x11400400
@@ -52,11 +68,22 @@ data class VehicleTelemetrySnapshot(
 
 /** Backend remains injectable, so permissions and platform failures need no car to test. */
 data class CarPropertyValue(val value: Number, val sourceEventMillis: Long?)
+
 interface ReadOnlyCarPropertyBackend : AutoCloseable {
     val isConnected: Boolean get() = true
     val availabilityReason: String? get() = null
+    val supportsCallbacks: Boolean get() = false
     fun connect(): Boolean
     fun read(propertyId: Int): CarPropertyValue?
+    fun addConnectionListener(listener: (Boolean) -> Unit) {}
+    fun removeConnectionListener(listener: (Boolean) -> Unit) {}
+    fun registerValueCallback(
+        propertyId: Int,
+        rateHz: Float,
+        onValue: (CarPropertyValue) -> Unit,
+        onError: (Int, Int) -> Unit = { _, _ -> },
+    ): Boolean = false
+    fun unregisterValueCallback(propertyId: Int) {}
 }
 
 class CarPropertyDataStore(
@@ -68,6 +95,13 @@ class CarPropertyDataStore(
     private val failures = java.util.concurrent.ConcurrentHashMap<Int, String>()
     private val unavailable = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
     @Volatile private var connected = false
+
+    val supportsCallbacks: Boolean get() = backend.supportsCallbacks
+    val isBackendConnected: Boolean get() = backend.isConnected
+
+    fun addConnectionListener(listener: (Boolean) -> Unit) = backend.addConnectionListener(listener)
+    fun removeConnectionListener(listener: (Boolean) -> Unit) = backend.removeConnectionListener(listener)
+
     fun connect(): Boolean {
         if (connected) return true
         unavailable.clear()
@@ -76,8 +110,59 @@ class CarPropertyDataStore(
         connected = backend.connect()
         return connected
     }
+
+    fun registerCallback(
+        propertyId: Int,
+        rateHz: Float,
+        eventDrivenOnChange: Boolean,
+        shouldAccept: (CarPropertyValue) -> Boolean = { true },
+        onUpdated: () -> Unit,
+    ): Boolean {
+        if (!connected || !backend.supportsCallbacks || propertyId in unavailable) return false
+        return backend.registerValueCallback(
+            propertyId = propertyId,
+            rateHz = rateHz,
+            onValue = { sample ->
+                if (!shouldAccept(sample)) return@registerValueCallback
+                recordValue(propertyId, sample, eventDrivenOnChange)
+                onUpdated()
+            },
+            onError = { _, errorCode ->
+                synchronized(readings) {
+                    if (!connected) return@synchronized
+                    failures[propertyId] = "callback error $errorCode"
+                }
+            },
+        )
+    }
+
+    fun unregisterCallback(propertyId: Int) {
+        if (backend.supportsCallbacks) {
+            backend.unregisterValueCallback(propertyId)
+        }
+    }
+
+    fun recordValue(
+        propertyId: Int,
+        value: CarPropertyValue,
+        eventDrivenOnChange: Boolean = false,
+    ) {
+        synchronized(readings) {
+            if (!connected) return
+            failures.remove(propertyId)
+            readings[propertyId] = CarPropertyReading(
+                propertyId = propertyId,
+                value = value.value,
+                elapsedRealtimeMillis = now(),
+                origin = "android.car/${platform.name}/0x${propertyId.toString(16)}",
+                sourceEventMillis = value.sourceEventMillis,
+                eventDrivenOnChange = eventDrivenOnChange,
+            )
+        }
+    }
+
     /** A denied/unsupported property is not retried continuously; reconnect resets the policy. */
-    fun refresh(ids: Iterable<Int>) {
+    fun refresh(ids: Iterable<Int>, onChangeIds: Set<Int> = emptySet()) {
         if (!connected) return
         if (!backend.isConnected) {
             readings.clear()
@@ -86,11 +171,21 @@ class CarPropertyDataStore(
         for (id in ids) {
             if (id in unavailable) continue
             var failure: String? = null
-            val value = try { backend.read(id) } catch (error: Exception) {
-                failure = if (error is SecurityException) "permission denied" else if (error is IllegalArgumentException || error is UnsupportedOperationException) "unsupported property" else "temporary service failure"
-                if (error is SecurityException || error is IllegalArgumentException ||
-                    error is UnsupportedOperationException) unavailable += id
-                null // transient failures invalidate immediately but recover on the next poll
+            val value = try {
+                backend.read(id)
+            } catch (error: Exception) {
+                failure = when (error) {
+                    is SecurityException -> "permission denied"
+                    is IllegalArgumentException, is UnsupportedOperationException -> "unsupported property"
+                    else -> "temporary service failure"
+                }
+                if (error is SecurityException ||
+                    error is IllegalArgumentException ||
+                    error is UnsupportedOperationException
+                ) {
+                    unavailable += id
+                }
+                null
             }
             synchronized(readings) {
                 if (!connected) return
@@ -99,15 +194,30 @@ class CarPropertyDataStore(
                     failures[id] = failure ?: "no available reading"
                 } else {
                     failures.remove(id)
-                    readings[id] = CarPropertyReading(id, value.value, now(),
-                        "android.car/${platform.name}/0x${id.toString(16)}", value.sourceEventMillis)
+                    readings[id] = CarPropertyReading(
+                        propertyId = id,
+                        value = value.value,
+                        elapsedRealtimeMillis = now(),
+                        origin = "android.car/${platform.name}/0x${id.toString(16)}",
+                        sourceEventMillis = value.sourceEventMillis,
+                        eventDrivenOnChange = id in onChangeIds,
+                    )
                 }
             }
         }
     }
-    fun snapshot() = VehicleTelemetrySnapshot(if (backend.isConnected) readings.toMap() else emptyMap(), platform,
-        if (!backend.isConnected) backend.availabilityReason ?: "car property service disconnected" else null,
-        failures.toMap())
+
+    fun snapshot() = VehicleTelemetrySnapshot(
+        readings = if (backend.isConnected) readings.toMap() else emptyMap(),
+        platform = platform,
+        sourceUnavailableReason = if (!backend.isConnected) {
+            backend.availabilityReason ?: "car property service disconnected"
+        } else {
+            null
+        },
+        unavailableProperties = failures.toMap(),
+    )
+
     override fun close() {
         synchronized(readings) {
             connected = false

@@ -73,6 +73,7 @@ fun XingruiHomeScreen(
     mfiReady: Boolean,
     onReconnect: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOneClickRestoreExit: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     ProvideXingruiDensity {
@@ -226,6 +227,20 @@ fun XingruiHomeScreen(
                             )
                         }
                     }
+
+                    Spacer(Modifier.height(14.dp))
+
+                    Text(
+                        text = "一键彻底退出并归还原车机",
+                        color = subColor,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(onClick = onOneClickRestoreExit)
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                    )
                 }
             }
         }

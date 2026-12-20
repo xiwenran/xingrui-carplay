@@ -1,93 +1,104 @@
 package com.shilapi.xcertplay
 
-import java.io.BufferedOutputStream
+import com.shilapi.xcertplay.xingrui.core.LogSanitizer
+import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
-import java.io.RandomAccessFile
+import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
-/** Ordered capture retaining the session head and a rolling tail in one size-limited file. */
+/**
+ * E02 车机防闪存磨损 512 KB 纯内存环形日志缓冲区（彻底替代旧 30 MB 持续刷盘日志）：
+ * - 日常运行 0 磁盘 I/O、0 刷盘线程、0 eMMC 擦写；
+ * - 固定保留头段（首连握手上下文）与滚动尾段，所有记录经过 LogSanitizer 统一脱敏且保证 UTF-8 安全截断；
+ * - 仅在用户手动导出诊断或 P 档结账显式调用 exportToFileAtomic(target) 时，以同目录 .tmp + fsync + 原子 rename 落盘。
+ */
 internal class SessionLogFile(
-    val file: File,
+    val file: File? = null,
     private val maxBytes: Int = MAX_BYTES,
-    private val headLimitBytes: Int = maxBytes / 3,
+    private val headLimitBytes: Int = (maxBytes / 8).coerceAtLeast(512),
     private val onError: (String) -> Unit = {},
 ) : Closeable {
     init {
-        require(maxBytes >= 2048)
+        require(maxBytes >= 2048) { "maxBytes must be >= 2048" }
         require(headLimitBytes in 1..(maxBytes - RETENTION_MARKER_RESERVE - TRUNCATION_MARKER_RESERVE - 128))
     }
+
     private val lock = ReentrantLock()
-    private val writerExecutor = ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
-        ArrayBlockingQueue(MAX_PENDING_RECORDS),
-        { task -> Thread(task, "xcertplay-log-writer").apply { isDaemon = true } },
-        { task, executor ->
-            check(!executor.isShutdown) { "Log writer is closed" }
-            executor.queue.put(task)
-        })
-    private var output: BufferedOutputStream? = null
-    private var bytesWritten = 0L
-    private var headBytes = 0L
+    private val headRecords = ArrayList<ByteArray>()
+    private val tailRecords = ArrayDeque<ByteArray>()
+    private var headBytes = 0
+    private var tailBytes = 0
     private var headFrozen = false
-    private val tailRecordSizes = ArrayDeque<Int>()
     private var retentionMarker = ByteArray(0)
     private var removedBytes = 0L
     private var removedRecords = 0L
     private var rotations = 0L
     private var closed = false
-    private val formatter = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
-    private var failedRecords = 0L
-    private val videoPending = AtomicBoolean(false)
     private val droppedVideoPackets = AtomicLong(0)
-    private val droppedRecords = AtomicLong(0)
+    private val formatter = ThreadLocal.withInitial { SimpleDateFormat("HH:mm:ss.SSS", Locale.US) }
 
-    /** Clears previous records and starts a new session. */
+    val totalBufferedBytes: Int
+        get() = lock.withLock { headBytes + retentionMarker.size + tailBytes }
+
     fun reset(header: String) {
         lock.withLock {
-            check(!closed)
-            writerExecutor.submit {
-                try {
-                    openOutput(append = false)
-                    headBytes = 0
-                    headFrozen = false
-                    tailRecordSizes.clear()
-                    retentionMarker = ByteArray(0)
-                    removedBytes = 0
-                    removedRecords = 0
-                    rotations = 0
-                    failedRecords = 0
-                    writeLine(header)
-                } catch (error: Exception) {
-                    reportWriteFailure(error)
-                }
-            }.get()
+            check(!closed) { "SessionLogFile is closed" }
+            headRecords.clear()
+            tailRecords.clear()
+            headBytes = 0
+            tailBytes = 0
+            headFrozen = false
+            retentionMarker = ByteArray(0)
+            removedBytes = 0
+            removedRecords = 0
+            rotations = 0
+            droppedVideoPackets.set(0)
+            appendRecordLocked(header)
         }
     }
-    fun append(line: String) = enqueue { line }
-    fun appendTimestamped(message: String, timestampMillis: Long) = enqueue {
-        "${formatter.format(Date(timestampMillis))}  $message"
+
+    fun append(line: String) {
+        lock.withLock {
+            if (closed) {
+                onError("Log append rejected after close")
+                return
+            }
+            flushVideoLossLocked()
+            appendRecordLocked(line)
+        }
     }
-    /** Raw capture is best-effort: reserve queue space for connection records, never stall video. */
+
+    fun appendTimestamped(message: String, timestampMillis: Long) {
+        val ts = formatter.get()!!.format(Date(timestampMillis))
+        append("$ts  $message")
+    }
+
     fun appendVideoPacket(
-        type: Int, codec: String, sequence: Long,
-        header: ByteArray, wire: ByteArray, plain: ByteArray?,
+        type: Int,
+        codec: String,
+        sequence: Long,
+        header: ByteArray,
+        wire: ByteArray,
+        plain: ByteArray?,
     ) = appendVideoPacket(type, codec, sequence, header, wire, wire.size, plain, plain?.size ?: 0)
 
     fun appendVideoPacket(
-        type: Int, codec: String, sequence: Long,
-        header: ByteArray, wire: ByteArray, wireLength: Int,
-        plain: ByteArray?, plainLength: Int,
+        type: Int,
+        codec: String,
+        sequence: Long,
+        header: ByteArray,
+        wire: ByteArray,
+        wireLength: Int,
+        plain: ByteArray?,
+        plainLength: Int,
     ) {
         if (!lock.tryLock()) {
             droppedVideoPackets.incrementAndGet()
@@ -99,216 +110,181 @@ internal class SessionLogFile(
             require(plainLength in 0..(plain?.size ?: 0))
             val payload = plain?.takeUnless { it === wire }
             val payloadLength = if (payload == null) 0 else plainLength
-            val size = header.size.toLong() + wireLength + payloadLength
+            val rawSize = header.size.toLong() + wireLength + payloadLength
             val recordBudget = maxBytes - headLimitBytes - RETENTION_MARKER_RESERVE - TRUNCATION_MARKER_RESERVE - 1024
-            if (size > MAX_PENDING_VIDEO_BYTES || size * 2 > recordBudget ||
-                writerExecutor.queue.remainingCapacity() < 8 || !videoPending.compareAndSet(false, true)) {
+            // Hex 编码体积翻倍，在 512 KB 内存预算下严格防止单帧挤爆缓冲区。
+            if (rawSize * 2 > recordBudget || rawSize > MAX_VIDEO_PACKET_BYTES) {
                 droppedVideoPackets.incrementAndGet()
                 return
             }
-            val capturedHeader = header.copyOf()
-            val capturedWire = wire.copyOf(wireLength)
-            val capturedPlain = payload?.copyOf(payloadLength)
-            val at = System.currentTimeMillis()
-            writerExecutor.execute {
-                try {
-                    writeVideoLoss()
-                    writeLine(buildString {
-                        append(formatter.format(Date(at)))
-                        append("  TRACE MEDIA VIDEO type=$type codec=$codec sequence=$sequence")
-                        append(" opcode=${capturedHeader.getOrNull(4)?.toInt()?.and(0xff)}")
-                        append(" headerBytes=${capturedHeader.size} wireBytes=${capturedWire.size}")
-                        append(" plainBytes=${capturedPlain?.size ?: 0}\n  headerHex=")
-                        append(hex(capturedHeader))
-                        append("\n  wireHex="); append(hex(capturedWire))
-                        capturedPlain?.let { append("\n  plainHex="); append(hex(it)) }
-                    })
-                } finally { videoPending.set(false) }
+            flushVideoLossLocked()
+            val ts = formatter.get()!!.format(Date(System.currentTimeMillis()))
+            val text = buildString {
+                append(ts)
+                append("  TRACE MEDIA VIDEO type=").append(type)
+                append(" codec=").append(codec)
+                append(" sequence=").append(sequence)
+                append(" opcode=").append(header.getOrNull(4)?.toInt()?.and(0xff))
+                append(" headerBytes=").append(header.size)
+                append(" wireBytes=").append(wireLength)
+                append(" plainBytes=").append(payloadLength)
+                append("\n  headerHex=").append(hex(header, header.size))
+                append("\n  wireHex=").append(hex(wire, wireLength))
+                if (payload != null) {
+                    append("\n  plainHex=").append(hex(payload, payloadLength))
+                }
             }
-        } finally { lock.unlock() }
+            appendRecordLocked(text)
+        } finally {
+            lock.unlock()
+        }
     }
 
-    private fun writeVideoLoss() {
+    /** 以纯文本形式快照当前内存环形日志（供设置页查看或拼入探针报告）。 */
+    fun snapshotText(): String = String(snapshotBytes(), StandardCharsets.UTF_8)
+
+    /** 取最近 [limit] 行内存日志（供设置页弹窗零磁盘 I/O 瞬时展示）。 */
+    fun recentLines(limit: Int = 80): List<String> {
+        if (limit <= 0) return emptyList()
+        val text = snapshotText()
+        if (text.isEmpty()) return emptyList()
+        return text.trimEnd('\n').split('\n').takeLast(limit)
+    }
+
+    /** 仅在显式诊断导出时执行：同目录 .tmp + fsync + 原子 renameTo 落盘。 */
+    fun exportToFileAtomic(target: File): File {
+        val payload = snapshotBytes()
+        val parent = target.absoluteFile.parentFile
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs()
+        }
+        val temp = File.createTempFile("${target.name}.", ".tmp", parent)
+        try {
+            FileOutputStream(temp).use { fos ->
+                fos.write(payload)
+                fos.flush()
+                fos.fd.sync()
+            }
+            if (target.exists()) {
+                target.delete()
+            }
+            check(temp.renameTo(target)) { "Atomic rename failed for ${target.name}" }
+            return target
+        } catch (err: Throwable) {
+            temp.delete()
+            throw err
+        }
+    }
+
+    private fun snapshotBytes(): ByteArray = lock.withLock {
+        val total = headBytes + retentionMarker.size + tailBytes
+        val out = ByteArrayOutputStream(total.coerceAtLeast(64))
+        headRecords.forEach { out.write(it) }
+        if (retentionMarker.isNotEmpty()) {
+            out.write(retentionMarker)
+        }
+        tailRecords.forEach { out.write(it) }
+        out.toByteArray()
+    }
+
+    private fun flushVideoLossLocked() {
         val dropped = droppedVideoPackets.getAndSet(0)
-        if (dropped > 0) writeLine("LOG VIDEO LOSS droppedPackets=$dropped reason=capture-capacity")
+        if (dropped > 0) {
+            appendRecordLocked("LOG VIDEO LOSS droppedPackets=$dropped reason=ring-capacity")
+        }
     }
 
-    private fun writeRecordLoss(dropped: Long) {
-        if (dropped > 0) writeLine("LOG LOSS droppedRecords=$dropped reason=writer-backlog")
+    private fun appendRecordLocked(rawLine: String) {
+        val sanitized = LogSanitizer.sanitize(rawLine)
+        val maxRecordBytes = maxBytes - headBytes - RETENTION_MARKER_RESERVE - TRUNCATION_MARKER_RESERVE - 1
+        var bytes = sanitized.toByteArray(StandardCharsets.UTF_8)
+        var truncationMarker = ByteArray(0)
+        if (bytes.size > maxRecordBytes) {
+            val originalSize = bytes.size
+            var start = (bytes.size - maxRecordBytes).coerceAtLeast(0)
+            while (start < bytes.size && (bytes[start].toInt() and 0xc0) == 0x80) {
+                start++
+            }
+            bytes = bytes.copyOfRange(start, bytes.size)
+            truncationMarker = (
+                "LOG TRUNCATED originalRecordBytes=$originalSize keptSuffixBytes=${bytes.size}\n"
+            ).toByteArray(StandardCharsets.UTF_8)
+        }
+        val record = ByteArray(truncationMarker.size + bytes.size + 1)
+        System.arraycopy(truncationMarker, 0, record, 0, truncationMarker.size)
+        System.arraycopy(bytes, 0, record, truncationMarker.size, bytes.size)
+        record[record.lastIndex] = '\n'.code.toByte()
+
+        val currentTotal = headBytes + retentionMarker.size + tailBytes
+        if (currentTotal + record.size > maxBytes) {
+            compactTailLocked(record.size)
+        }
+        if (!headFrozen && headBytes + record.size <= headLimitBytes) {
+            headRecords.add(record)
+            headBytes += record.size
+        } else {
+            headFrozen = true
+            tailRecords.addLast(record)
+            tailBytes += record.size
+        }
     }
 
-    private fun hex(bytes: ByteArray): String {
+    private fun compactTailLocked(incomingRecordSize: Int) {
+        val currentTotal = headBytes + retentionMarker.size + tailBytes
+        val targetDrop = maxOf(
+            maxBytes / 6,
+            currentTotal + incomingRecordSize + RETENTION_MARKER_RESERVE - maxBytes,
+        )
+        var droppedNowBytes = 0L
+        var droppedNowRecords = 0L
+        while (tailRecords.isNotEmpty() && droppedNowBytes < targetDrop) {
+            val evicted = tailRecords.removeFirst()
+            tailBytes -= evicted.size
+            droppedNowBytes += evicted.size
+            droppedNowRecords++
+        }
+        removedBytes += droppedNowBytes
+        removedRecords += droppedNowRecords
+        rotations++
+        retentionMarker = (
+            "LOG RETENTION maxBytes=$maxBytes headLimitBytes=$headLimitBytes " +
+                "headBytes=$headBytes rotations=$rotations " +
+                "removedRecords=$removedRecords removedBytes=$removedBytes\n"
+        ).toByteArray(StandardCharsets.UTF_8)
+        // 若单次回收后仍略超限（如 retentionMarker 初次生成），继续弹旧尾段确保严格 <= maxBytes。
+        while (tailRecords.isNotEmpty() &&
+            headBytes + retentionMarker.size + tailBytes + incomingRecordSize > maxBytes
+        ) {
+            val evicted = tailRecords.removeFirst()
+            tailBytes -= evicted.size
+            removedBytes += evicted.size
+            removedRecords++
+        }
+    }
+
+    private fun hex(bytes: ByteArray, length: Int): String {
         val digits = "0123456789abcdef"
-        val output = CharArray(bytes.size * 2)
-        bytes.forEachIndexed { index, byte ->
-            val value = byte.toInt() and 0xff
-            output[index * 2] = digits[value ushr 4]
-            output[index * 2 + 1] = digits[value and 15]
+        val output = CharArray(length * 2)
+        for (i in 0 until length) {
+            val value = bytes[i].toInt() and 0xff
+            output[i * 2] = digits[value ushr 4]
+            output[i * 2 + 1] = digits[value and 15]
         }
         return String(output)
     }
 
-    /**
-     * Callers include the UI thread and the network/media threads, so a slow disk must never
-     * stall them: once the writer backlog is full, records are counted and reported as lost.
-     * Producers enqueue under [lock], so the capacity check cannot race another producer.
-     */
-    /** Whether the next record would be dropped as writer backlog. */
-    internal val backlogFull: Boolean get() = writerExecutor.queue.remainingCapacity() == 0
-
-    internal fun enqueue(line: () -> String) {
-        lock.withLock {
-            if (closed) { onError("Log append rejected after close path=${file.absolutePath}"); return }
-            if (writerExecutor.queue.remainingCapacity() == 0) {
-                droppedRecords.incrementAndGet()
-                return
-            }
-            // Captured here so the marker lands exactly where the records went missing.
-            val lost = droppedRecords.getAndSet(0)
-            writerExecutor.execute { writeVideoLoss(); writeRecordLoss(lost); writeLine(line()) }
-        }
-    }
-    private fun writeLine(line: String) {
-        try {
-            val lossMarker = if (failedRecords > 0) {
-                "\nLOG LOSS priorFailedRecords=$failedRecords\n".toByteArray(StandardCharsets.UTF_8)
-            } else null
-            // A single oversized record must leave room for the pinned head and markers.
-            val maxRecordBytes = maxBytes - headBytes.toInt() - RETENTION_MARKER_RESERVE -
-                TRUNCATION_MARKER_RESERVE - 1 - (lossMarker?.size ?: 0)
-            var bytes = line.toByteArray(StandardCharsets.UTF_8)
-            var truncationMarker = ByteArray(0)
-            if (bytes.size > maxRecordBytes) {
-                val originalSize = bytes.size
-                var start = bytes.size - maxRecordBytes
-                while (start < bytes.size && bytes[start].toInt() and 0xc0 == 0x80) start++
-                bytes = bytes.copyOfRange(start, bytes.size)
-                truncationMarker = ("LOG TRUNCATED originalRecordBytes=$originalSize " +
-                    "keptSuffixBytes=${bytes.size}\n").toByteArray(StandardCharsets.UTF_8)
-                check(truncationMarker.size <= TRUNCATION_MARKER_RESERVE)
-            }
-            val recordSize = (lossMarker?.size ?: 0) + truncationMarker.size + bytes.size + 1
-            if (output == null) openOutput(append = true)
-            if (bytesWritten + recordSize > maxBytes) {
-                compactTail(recordSize)
-            }
-            val active = output!!
-            if (lossMarker != null) {
-                active.write(lossMarker)
-            }
-            active.write(truncationMarker)
-            active.write(bytes)
-            active.write('\n'.code)
-            active.flush()
-            bytesWritten += recordSize
-            failedRecords = 0
-            if (!headFrozen && headBytes + recordSize <= headLimitBytes) {
-                headBytes += recordSize
-            } else {
-                headFrozen = true
-                tailRecordSizes.addLast(recordSize)
-            }
-        } catch (error: Exception) {
-            reportWriteFailure(error)
-        }
-    }
-
-    /** Evicts whole oldest tail records in batches; the pinned head is never discarded. */
-    private fun compactTail(incomingRecordSize: Int) {
-        val target = maxOf(maxBytes / 6L,
-            bytesWritten + incomingRecordSize + RETENTION_MARKER_RESERVE - maxBytes)
-        var droppedBytes = 0L
-        var droppedRecords = 0
-        for (size in tailRecordSizes) {
-            droppedBytes += size
-            droppedRecords++
-            if (droppedBytes >= target) break
-        }
-        val marker = ("LOG RETENTION maxBytes=$maxBytes headLimitBytes=$headLimitBytes " +
-            "headBytes=$headBytes rotations=${rotations + 1} " +
-            "removedRecords=${removedRecords + droppedRecords} " +
-            "removedBytes=${removedBytes + droppedBytes}\n").toByteArray(StandardCharsets.UTF_8)
-        check(marker.size <= RETENTION_MARKER_RESERVE)
-        val oldTailStart = headBytes + retentionMarker.size
-        val remainingTailBytes = bytesWritten - oldTailStart - droppedBytes
-        val nextSize = headBytes + marker.size + remainingTailBytes
-        check(remainingTailBytes >= 0 && nextSize + incomingRecordSize <= maxBytes)
-
-        // Replace the complete snapshot atomically in the same directory. Readers see either
-        // the old or new head+tail, and a failed copy leaves the original file intact.
-        output?.close()
-        output = null
-        val temporary = File.createTempFile(file.name + ".", ".rotate", file.absoluteFile.parentFile)
-        try {
-            RandomAccessFile(file, "r").use { source ->
-                temporary.outputStream().buffered().use { destination ->
-                    val buffer = ByteArray(64 * 1024)
-                    copyRange(source, destination, 0, headBytes, buffer)
-                    destination.write(marker)
-                    copyRange(source, destination, oldTailStart + droppedBytes, remainingTailBytes, buffer)
-                }
-            }
-            check(temporary.renameTo(file)) { "Could not replace rotated log ${file.absolutePath}" }
-            repeat(droppedRecords) { tailRecordSizes.removeFirst() }
-            removedBytes += droppedBytes
-            removedRecords += droppedRecords
-            rotations++
-            retentionMarker = marker
-            bytesWritten = nextSize
-            openOutput(append = true)
-        } finally {
-            temporary.delete()
-        }
-    }
-
-    private fun copyRange(source: RandomAccessFile, destination: BufferedOutputStream,
-        start: Long, length: Long, buffer: ByteArray) {
-        source.seek(start)
-        var remaining = length
-        while (remaining > 0) {
-            val count = minOf(buffer.size.toLong(), remaining).toInt()
-            source.readFully(buffer, 0, count)
-            destination.write(buffer, 0, count)
-            remaining -= count
-        }
-    }
-
-    private fun openOutput(append: Boolean) {
-        output?.close()
-        output = null
-        file.parentFile?.mkdirs()
-        output = java.io.FileOutputStream(file, append).buffered()
-        bytesWritten = if (append) file.length() else 0L
-    }
-
-    private fun reportWriteFailure(error: Exception) {
-        failedRecords++
-        runCatching { output?.close() }; output = null
-        // Roll back a partial append so record offsets remain valid after I/O recovery.
-        runCatching { RandomAccessFile(file, "rw").use { it.setLength(bytesWritten) } }
-        onError("Log write failed path=${file.absolutePath} failedRecords=$failedRecords reason=${error.message}")
-    }
     override fun close() {
         lock.withLock {
             if (closed) return
+            flushVideoLossLocked()
             closed = true
-            val lost = droppedRecords.getAndSet(0)
-            writerExecutor.execute {
-                writeVideoLoss()
-                writeRecordLoss(lost)
-                runCatching { output?.close() }.onFailure { onError("Log close failed: ${it.message}") }
-                output = null
-            }
-            writerExecutor.shutdown()
         }
-        writerExecutor.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS)
     }
 
-    private companion object {
-        const val MAX_BYTES = 30 * 1024 * 1024
-        const val MAX_PENDING_RECORDS = 4096
-        const val MAX_PENDING_VIDEO_BYTES = 8 * 1024 * 1024L
-        const val RETENTION_MARKER_RESERVE = 512
-        const val TRUNCATION_MARKER_RESERVE = 128
+    companion object {
+        const val MAX_BYTES = 512 * 1024
+        private const val MAX_VIDEO_PACKET_BYTES = 64 * 1024L
+        private const val RETENTION_MARKER_RESERVE = 512
+        private const val TRUNCATION_MARKER_RESERVE = 128
     }
 }

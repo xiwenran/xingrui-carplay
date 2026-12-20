@@ -189,7 +189,7 @@ class CarPlayController(
     @Volatile private var uiStatusReporter: ((CarPlayStatus) -> Unit)? = reportStatus
     private val permissionGrant = AtomicBoolean(false)
     private val availabilityPollGeneration = AtomicInteger(0)
-    private var permissionPollGeneration = 0
+    private val permissionPollGeneration = AtomicInteger(0)
     private var reenumerationAttempts = 0
     private var lastReportedStatus: CarPlayStatus? = null
     private var mfiResetLogged = false
@@ -485,7 +485,20 @@ class CarPlayController(
         }
     }
 
+    /**
+     * 燃油车真实熄火休眠（STRMODE）与一键彻底退出的 100ms 硬截止全断路径：
+     * 在调用线程同步释放 WifiLock、LocalOnlyHotspot、CarPlayMediaSessionService、
+     * VHAL/定位回调与广播接收器，避免被 bonjour.close() 等最多 2s 的慢收尾阻塞。
+     */
+    fun emergencyPowerOff() {
+        closeInternal(syncPowerCutoff = true)
+    }
+
     override fun close() {
+        closeInternal(syncPowerCutoff = false)
+    }
+
+    private fun closeInternal(syncPowerCutoff: Boolean) {
         synchronized(this) {
             if (closed) return
             closed = true
@@ -497,11 +510,20 @@ class CarPlayController(
         stopFileTransferReceivers()
         availabilityPollGeneration.incrementAndGet()
         wirelessGeneration.incrementAndGet()
-        permissionPollGeneration += 1
+        permissionPollGeneration.incrementAndGet()
         activeMediaRemoteSession = null
         CarPlayMediaSessionBridge.detach(appContext, this)
         touchExecutor.shutdownNow()
         tunnelExecutor.shutdownNow()
+        if (syncPowerCutoff) {
+            val activeHotspot = hotspot
+            hotspot = null
+            if (activeHotspot != null) {
+                closeBestEffort("wireless hotspot (sync STR)") { activeHotspot.close() }
+            }
+            closeBestEffort("vehicle data provider (sync STR)") { vehicleStatusProvider?.close() }
+            closeBestEffort("location provider (sync STR)") { locationProvider?.close() }
+        }
         val service = vpnService
         unbindVpn()
         Thread(
@@ -522,8 +544,10 @@ class CarPlayController(
                     mfiSession = null
                     wirelessIdentification = null
                     wirelessAirPlayEndpoint = null
-                    closeBestEffort("location provider") { locationProvider?.close() }
-                    closeBestEffort("vehicle data provider") { vehicleStatusProvider?.close() }
+                    if (!syncPowerCutoff) {
+                        closeBestEffort("location provider") { locationProvider?.close() }
+                        closeBestEffort("vehicle data provider") { vehicleStatusProvider?.close() }
+                    }
                 } finally {
                     executor.shutdownNow()
                     try {
@@ -687,7 +711,7 @@ class CarPlayController(
             is Ch341UsbHost.PermissionResult.Granted -> {
                 // The system broadcast and CarUsbHandler's direct grant can both observe success.
                 if (!permissionGrant.compareAndSet(false, true)) return
-                permissionPollGeneration++
+                permissionPollGeneration.incrementAndGet()
                 openCh341(result.device)
             }
             is Ch341UsbHost.PermissionResult.Denied -> {
@@ -699,11 +723,11 @@ class CarPlayController(
 
     /** Some car systems grant USB access through CarUsbHandler without delivering a broadcast. */
     private fun pollCh341Permission(device: UsbDevice) {
-        val generation = ++permissionPollGeneration
+        val generation = permissionPollGeneration.incrementAndGet()
         val deadlineNanos = System.nanoTime() + PERMISSION_POLL_TIMEOUT_MILLIS * 1_000_000L
         val check = object : Runnable {
             override fun run() {
-                if (closed || phase != Phase.MFI || generation != permissionPollGeneration) return
+                if (closed || phase != Phase.MFI || generation != permissionPollGeneration.get()) return
                 if (usbManager.hasPermission(device)) {
                     onCh341Permission(Ch341UsbHost.PermissionResult.Granted(device))
                     return
@@ -1306,7 +1330,7 @@ class CarPlayController(
                 // The system broadcast and the polling fallback can both observe the grant.
                 if (!permissionGrant.compareAndSet(false, true)) return
                 debugLog("wired iPhone USB permission granted")
-                permissionPollGeneration++
+                permissionPollGeneration.incrementAndGet()
                 when (phase) {
                     Phase.REENUMERATION, Phase.IPHONE -> {
                         if (IphoneCarPlayConfiguration.find(result.device) != null) {
@@ -1333,11 +1357,11 @@ class CarPlayController(
 
     /** Some Android builds grant the dialog without delivering the permission broadcast. */
     private fun pollIphonePermission(device: UsbDevice) {
-        val generation = ++permissionPollGeneration
+        val generation = permissionPollGeneration.incrementAndGet()
         val deadlineNanos = System.nanoTime() + PERMISSION_POLL_TIMEOUT_MILLIS * 1_000_000L
         val check = object : Runnable {
             override fun run() {
-                if (closed || generation != permissionPollGeneration) return
+                if (closed || generation != permissionPollGeneration.get()) return
                 if (usbManager.hasPermission(device)) {
                     onIphonePermission(IphoneUsbHost.PermissionResult.Granted(device))
                     return

@@ -21,7 +21,6 @@ object XingruiPreset {
     private const val KEY_PRESET_APPLIED = "preset_v1_applied"
     private const val KEY_HOTSPOT_V2_APPLIED = "preset_hotspot_v2_applied"
     private const val KEY_APPEARANCE_MODE = "appearance_mode"
-    private const val KEY_CN_MIRROR_ENABLED = "cn_mirror_enabled"
     private const val MIN_MFI_FILE_BYTES = 64L
 
     const val MODEL_NAME = "25 款星瑞昆仑版"
@@ -243,15 +242,5 @@ object XingruiPreset {
         AppearanceMode.SYSTEM -> systemDark
         AppearanceMode.DARK -> true
         AppearanceMode.LIGHT -> false
-    }
-
-    fun loadCnMirrorEnabled(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getBoolean(KEY_CN_MIRROR_ENABLED, true)
-
-    fun saveCnMirrorEnabled(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putBoolean(KEY_CN_MIRROR_ENABLED, enabled)
-            .apply()
     }
 }

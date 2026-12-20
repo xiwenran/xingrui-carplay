@@ -455,10 +455,18 @@ object AirPlayPersistence {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getBoolean(KEY_AUTO_START_ON_BOOT, false)
 
-    fun saveAutoStartOnBoot(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+    fun saveAutoStartOnBoot(
+        context: Context,
+        enabled: Boolean,
+        commitSync: Boolean = false,
+    ) {
+        val editor = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_AUTO_START_ON_BOOT, enabled)
-            .apply()
+        if (commitSync) {
+            editor.commit()
+        } else {
+            editor.apply()
+        }
     }
 
     fun loadLocationReportingEnabled(context: Context): Boolean =

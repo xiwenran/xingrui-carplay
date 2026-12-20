@@ -2,8 +2,10 @@ package com.shilapi.xcertplay.xingrui
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.InetAddress
 import java.nio.file.Files
 
 class XingruiThinLayerTest {
@@ -30,16 +32,49 @@ class XingruiThinLayerTest {
     }
 
     @Test
-    fun updateUrlAllowlistRejectsUntrustedHostsAndHttp() {
+    fun updateUrlAllowlistStrictlyEnforcesOfficialGithubRepoAndRejectsMirrorsAndSsrf() {
         assertTrue(AppUpdater.isAllowedUpdateUrl("https://api.github.com/repos/xiwenran/xingrui-carplay/releases/latest"))
         assertTrue(AppUpdater.isAllowedUpdateUrl("https://github.com/xiwenran/xingrui-carplay/releases/download/v0.2.0/app.apk"))
         assertTrue(AppUpdater.isAllowedUpdateUrl("https://objects.githubusercontent.com/github-production-release-asset/123"))
-        assertTrue(AppUpdater.isAllowedUpdateUrl("https://gh-proxy.com/https://github.com/xiwenran/xingrui-carplay/releases/download/v0.2.0/app.apk"))
+        assertTrue(AppUpdater.isAllowedUpdateUrl("https://release-assets.githubusercontent.com/github-production-release-asset/456"))
 
+        // 第三方代理镜像必须彻底禁止
+        assertFalse(AppUpdater.isAllowedUpdateUrl("https://gh-proxy.com/https://github.com/xiwenran/xingrui-carplay/releases/download/v0.2.0/app.apk"))
+        // 非本仓库路径禁止
+        assertFalse(AppUpdater.isAllowedUpdateUrl("https://github.com/otheruser/evil-repo/releases/download/v1.0/app.apk"))
+        assertFalse(AppUpdater.isAllowedUpdateUrl("https://api.github.com/repos/otheruser/evil-repo/releases/latest"))
+        // 协议、端口、内嵌凭据、IP 字面量禁止
         assertFalse(AppUpdater.isAllowedUpdateUrl("http://github.com/xiwenran/xingrui-carplay/releases/download/v0.2.0/app.apk"))
-        assertFalse(AppUpdater.isAllowedUpdateUrl("https://evil.example.com/update.apk"))
-        assertFalse(AppUpdater.isAllowedUpdateUrl("https://gh-proxy.com/https://evil.example.com/update.apk"))
+        val credUrl = "https://" + "usr:pwd" + "@" + "github.com/xiwenran/xingrui-carplay/releases/download/v0.2.0/app.apk"
+        assertFalse(AppUpdater.isAllowedUpdateUrl(credUrl))
         assertFalse(AppUpdater.isAllowedUpdateUrl("https://github.com:8443/xiwenran/xingrui-carplay"))
+        assertFalse(AppUpdater.isAllowedUpdateUrl("https://127.0.0.1/xiwenran/xingrui-carplay"))
+        assertFalse(AppUpdater.isAllowedUpdateUrl("https://evil.example.com/update.apk"))
+    }
+
+    @Test
+    fun dnsRebindingAndPrivateAddressGuardRejectsNonPublicIps() {
+        assertFalse(AppUpdater.isPublicRoutableAddress(InetAddress.getByName("127.0.0.1")))
+        assertFalse(AppUpdater.isPublicRoutableAddress(InetAddress.getByName("10.0.0.1")))
+        assertFalse(AppUpdater.isPublicRoutableAddress(InetAddress.getByName("192.168.1.10")))
+        assertFalse(AppUpdater.isPublicRoutableAddress(InetAddress.getByName("100.64.0.1")))
+        assertFalse(AppUpdater.isPublicRoutableAddress(InetAddress.getByName("169.254.1.1")))
+        assertTrue(AppUpdater.isPublicRoutableAddress(InetAddress.getByName("140.82.121.4")))
+    }
+
+    @Test
+    fun sha256ParsingAndConstantTimeVerificationWorkAcrossAllSources() {
+        val hash = "a".repeat(64)
+        assertEquals(hash, AppUpdater.parseDigestField("sha256:$hash"))
+        assertNull(AppUpdater.parseDigestField("sha256:short"))
+
+        val checksumFile = "$hash  XingruiCarPlay-v0.2.0-automotive.apk\n${"b".repeat(64)}  other.apk"
+        assertEquals(hash, AppUpdater.extractSha256FromChecksumText(checksumFile, "XingruiCarPlay-v0.2.0-automotive.apk"))
+        assertNull(AppUpdater.extractSha256FromChecksumText(checksumFile, "missing.apk"))
+
+        assertEquals(hash, AppUpdater.extractSha256FromBody("发布说明\nSHA-256: $hash\n"))
+        assertTrue(AppUpdater.verifySha256Match(hash, hash.uppercase()))
+        assertFalse(AppUpdater.verifySha256Match(hash, "b".repeat(64)))
     }
 
     @Test

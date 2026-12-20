@@ -2,6 +2,7 @@ package com.shilapi.xcertplay.xingrui
 
 import android.os.Build
 import androidx.annotation.DrawableRes
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -28,6 +29,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -41,6 +43,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
@@ -55,6 +59,8 @@ import com.shilapi.xcertplay.ScreenLogLine
 import com.shilapi.xcertplay.host.R
 import com.shilapi.xcertplay.orchestration.WirelessHotspotMode
 import com.shilapi.xcertplay.ui.components.LvIcon
+import com.shilapi.xcertplay.xingrui.update.LanApkPushServer
+import com.shilapi.xcertplay.xingrui.update.QrCodeMatrix
 
 enum class XingruiSettingsTab(val title: String, @param:DrawableRes val icon: Int) {
     DISPLAY("显示与连接", R.drawable.ic_ms_display_settings),
@@ -80,12 +86,18 @@ data class XingruiSettingsState(
     val advancedAudioMappingSupported: Boolean,
     val advancedAudioMapping: Boolean,
     val micGainPercent: Int,
-    val cnMirrorEnabled: Boolean,
     val usbConnected: Boolean,
     val updateStatusText: String,
     val checkingUpdate: Boolean,
     val downloadingProgress: Int?,
     val pendingRelease: AppUpdater.ReleaseInfo?,
+    val lanPushSession: LanApkPushServer.ActiveSessionInfo?,
+    val lanPushStatusText: String,
+    val pendingLanApk: LanApkPushServer.PendingLanApk?,
+    val driveModeCaptureStatus: String,
+    val driveModeSnapshotCount: Int,
+    val latestCapturedKeyText: String,
+    val memoryLogKb: Int,
     val exportStatusText: String,
     val logLines: List<ScreenLogLine>,
 )
@@ -107,11 +119,17 @@ data class XingruiSettingsActions(
     val onAudioFocusChange: (Boolean) -> Unit,
     val onAdvancedAudioMappingChange: (Boolean) -> Unit,
     val onMicGainStep: (Int) -> Unit,
-    val onCnMirrorChange: (Boolean) -> Unit,
     val onCheckUpdate: () -> Unit,
     val onInstallPendingUpdate: () -> Unit,
     val onDismissPendingUpdate: () -> Unit,
+    val onStartLanPush: () -> Unit,
+    val onStopLanPush: () -> Unit,
+    val onConfirmLanApkInstall: () -> Unit,
+    val onRejectLanApkInstall: () -> Unit,
+    val onCaptureDriveModeStep: (String) -> Unit,
+    val onClearDriveModeCapture: () -> Unit,
     val onExportProbe: () -> Unit,
+    val onOneClickRestoreExit: (pauseAutoStart: Boolean) -> Unit,
     val onOpenAdvancedUpstreamSettings: () -> Unit,
 )
 
@@ -177,6 +195,8 @@ fun XingruiSettingsScreen(
         val bgRes = if (state.darkMode) R.drawable.bg_xingrui_dark else R.drawable.bg_xingrui_light
         var selectedTab by remember { mutableStateOf(XingruiSettingsTab.DISPLAY) }
         var showLogsDialog by remember { mutableStateOf(false) }
+        var showExitConfirmDialog by remember { mutableStateOf(false) }
+        var pauseAutoStartOnExit by remember { mutableStateOf(false) }
 
         Box(modifier.fillMaxSize()) {
             Image(
@@ -272,6 +292,29 @@ fun XingruiSettingsScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        pauseAutoStartOnExit = false
+                                        showExitConfirmDialog = true
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "退出归还原车",
+                                    color = Color(0xFFFF453A),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
                                     .clickable(onClick = actions.onOpenAdvancedUpstreamSettings)
                                     .padding(horizontal = 12.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -343,6 +386,10 @@ fun XingruiSettingsScreen(
                                 actions = actions,
                                 palette = palette,
                                 onOpenLogs = { showLogsDialog = true },
+                                onRequestExit = {
+                                    pauseAutoStartOnExit = false
+                                    showExitConfirmDialog = true
+                                },
                             )
                         }
                     }
@@ -350,7 +397,7 @@ fun XingruiSettingsScreen(
             }
         }
 
-        // 在线发现新版本弹窗
+        // 在线发现新版本弹窗（附完整 SHA-256 核验提示）
         val release = state.pendingRelease
         if (release != null) {
             AlertDialog(
@@ -359,8 +406,13 @@ fun XingruiSettingsScreen(
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(release.notes)
+                        Text(
+                            text = "SHA-256: ${release.expectedSha256}",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                        )
                         state.downloadingProgress?.let { pct ->
-                            Text("正在下载安装包：$pct%", fontWeight = FontWeight.SemiBold)
+                            Text("正在下载并校验 SHA-256：$pct%", fontWeight = FontWeight.SemiBold)
                         }
                     }
                 },
@@ -369,7 +421,7 @@ fun XingruiSettingsScreen(
                         onClick = actions.onInstallPendingUpdate,
                         enabled = state.downloadingProgress == null,
                     ) {
-                        Text(if (state.downloadingProgress == null) "立即更新" else "下载中…")
+                        Text(if (state.downloadingProgress == null) "校验并更新" else "下载中…")
                     }
                 },
                 dismissButton = {
@@ -380,11 +432,140 @@ fun XingruiSettingsScreen(
             )
         }
 
-        // 折叠的技术握手日志弹窗
+        // 5GHz 局域网秒推升级二维码弹窗
+        val lanSession = state.lanPushSession
+        if (lanSession != null && state.pendingLanApk == null) {
+            val qrMatrix = remember(lanSession.url) {
+                runCatching { QrCodeMatrix.encode(lanSession.url) }.getOrNull()
+            }
+            AlertDialog(
+                onDismissRequest = actions.onStopLanPush,
+                title = { Text("手机 5GHz 局域网秒推升级") },
+                text = {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        if (lanSession.temporaryHotspotSsid != null) {
+                            Text(
+                                text = "请先用手机连车机临时热点：\n名称：${lanSession.temporaryHotspotSsid}\n密码：${lanSession.temporaryHotspotPassphrase.orEmpty()}",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        } else {
+                            Text(
+                                text = "请确认手机与车机处于同一局域网，扫码或浏览器打开下方地址上传 APK：",
+                                fontSize = 13.sp,
+                            )
+                        }
+                        if (qrMatrix != null) {
+                            QrCodeView(matrix = qrMatrix, modifier = Modifier.size(180.dp))
+                        }
+                        Text(
+                            text = lanSession.url,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                        )
+                        if (state.lanPushStatusText.isNotBlank()) {
+                            Text(state.lanPushStatusText, fontSize = 12.sp)
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = actions.onStopLanPush) {
+                        Text("关闭通道并作废令牌")
+                    }
+                },
+            )
+        }
+
+        // 车机屏幕人工确认弹窗（局域网收包后必须由车主在车机屏幕核对版本与 SHA-256 后点确认）
+        val pendingLan = state.pendingLanApk
+        if (pendingLan != null) {
+            AlertDialog(
+                onDismissRequest = actions.onRejectLanApkInstall,
+                title = { Text("确认安装手机推送的更新？") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("文件名：${pendingLan.fileName}", fontSize = 13.sp)
+                        Text("包名：${pendingLan.packageName}", fontSize = 13.sp)
+                        Text(
+                            "版本：v${state.versionName} → v${pendingLan.versionName} (${pendingLan.versionCode})",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            "体积：${"%.2f".format(pendingLan.sizeBytes / (1024.0 * 1024.0))} MB",
+                            fontSize = 13.sp,
+                        )
+                        Text(
+                            text = "完整 SHA-256：\n${pendingLan.sha256}",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = actions.onConfirmLanApkInstall) {
+                        Text("确认安装此更新")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = actions.onRejectLanApkInstall) {
+                        Text("取消并删除")
+                    }
+                },
+            )
+        }
+
+        // 一键彻底退出并 100% 归还原车机确认弹窗
+        if (showExitConfirmDialog) {
+            AlertDialog(
+                onDismissRequest = { showExitConfirmDialog = false },
+                title = { Text("彻底退出并 100% 归还原车机？") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            "将立即关闭无线热点、释放音频焦点与车机回调并彻底终止进程（0 后台、0 耗电），完全归还原车系统。",
+                            fontSize = 13.sp,
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { pauseAutoStartOnExit = !pauseAutoStartOnExit },
+                        ) {
+                            Checkbox(
+                                checked = pauseAutoStartOnExit,
+                                onCheckedChange = { pauseAutoStartOnExit = it },
+                            )
+                            Text("同时暂停下次开机自动启动", fontSize = 14.sp)
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            showExitConfirmDialog = false
+                            actions.onOneClickRestoreExit(pauseAutoStartOnExit)
+                        },
+                    ) {
+                        Text("立即彻底退出", color = Color(0xFFFF453A))
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showExitConfirmDialog = false }) {
+                        Text("取消")
+                    }
+                },
+            )
+        }
+
+        // 折叠的内存环形日志弹窗
         if (showLogsDialog) {
             AlertDialog(
                 onDismissRequest = { showLogsDialog = false },
-                title = { Text("握手调试日志") },
+                title = { Text("内存环形调试日志（${state.memoryLogKb} KB / 512 KB）") },
                 text = {
                     Column(
                         modifier = Modifier
@@ -590,8 +771,9 @@ private fun UpdateTabContent(
     actions: XingruiSettingsActions,
     palette: XingruiPalette,
     onOpenLogs: () -> Unit,
+    onRequestExit: () -> Unit,
 ) {
-    SettingsSection("软件更新", palette) {
+    SettingsSection("软件更新（官方 SHA-256 ＋ 5GHz 局域网秒推）", palette) {
         SettingsValueRow(
             label = "当前版本",
             value = "v${state.versionName}",
@@ -600,15 +782,16 @@ private fun UpdateTabContent(
             palette = palette,
         )
         SectionDivider(palette)
-        SettingsSwitchRow(
-            label = "国内加速下载",
-            checked = state.cnMirrorEnabled,
-            onCheckedChange = actions.onCnMirrorChange,
+        SettingsActionRow(
+            label = if (state.lanPushSession != null) "局域网推送服务运行中（点击查看二维码）" else "手机 5GHz 局域网秒推升级",
+            trailing = state.lanPushStatusText.ifBlank { "单次令牌 + 屏幕确认" },
+            enabled = true,
+            onClick = actions.onStartLanPush,
             palette = palette,
         )
         SectionDivider(palette)
         SettingsActionRow(
-            label = if (state.checkingUpdate) "正在检查更新…" else "检查更新",
+            label = if (state.checkingUpdate) "正在检查 GitHub 官方更新…" else "检查 GitHub 官方更新（强制 SHA-256）",
             trailing = state.updateStatusText,
             enabled = !state.checkingUpdate,
             onClick = actions.onCheckUpdate,
@@ -616,9 +799,9 @@ private fun UpdateTabContent(
         )
     }
 
-    SettingsSection("车机诊断", palette) {
+    SettingsSection("v0.2 实车无截断全量硬件探针", palette) {
         SettingsActionRow(
-            label = "一键导出车机档案到 U 盘",
+            label = "一键导出 v0.2 全量硬件档案到 U 盘",
             trailing = state.exportStatusText.ifBlank {
                 if (state.usbConnected) "U 盘已连接" else "将备份至 Download"
             },
@@ -628,15 +811,38 @@ private fun UpdateTabContent(
         )
         SectionDivider(palette)
         SettingsValueRow(
-            label = "查看握手日志",
-            value = "${state.logLines.size} 条",
+            label = "方向盘物理键码捕手",
+            value = state.latestCapturedKeyText,
+            showChevron = false,
+            onClick = null,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        DriveModeCaptureRow(
+            statusText = state.driveModeCaptureStatus.ifBlank { "已采 ${state.driveModeSnapshotCount} 组快照" },
+            onCapture = actions.onCaptureDriveModeStep,
+            onClear = actions.onClearDriveModeCapture,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsValueRow(
+            label = "查看 512 KB 内存环形日志",
+            value = "${state.logLines.size} 条 · ${state.memoryLogKb} KB",
             showChevron = true,
             onClick = onOpenLogs,
             palette = palette,
         )
     }
 
-    SettingsSection("关于", palette) {
+    SettingsSection("电源与归还原车", palette) {
+        SettingsActionRow(
+            label = "一键彻底退出并 100% 归还原车机",
+            trailing = "0 后台 · 0 耗电",
+            enabled = true,
+            onClick = onRequestExit,
+            palette = palette,
+        )
+        SectionDivider(palette)
         SettingsValueRow(
             label = "车型预设",
             value = XingruiPreset.MODEL_NAME,
@@ -644,6 +850,99 @@ private fun UpdateTabContent(
             onClick = null,
             palette = palette,
         )
+    }
+}
+
+@Composable
+private fun DriveModeCaptureRow(
+    statusText: String,
+    onCapture: (String) -> Unit,
+    onClear: () -> Unit,
+    palette: XingruiPalette,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 18.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "驾驶模式 / 座椅后视镜跳变捕获",
+                color = palette.textPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Text(
+                text = "清空",
+                color = palette.textMuted,
+                fontSize = 12.sp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onClear)
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
+            )
+        }
+        Text(
+            text = statusText,
+            color = palette.textSecondary,
+            fontSize = 12.sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            listOf("基线", "经济", "舒适", "运动", "智能", "座椅/镜").forEach { step ->
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(palette.segTrack)
+                        .clickable { onCapture(step) }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = step,
+                        color = palette.textPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QrCodeView(
+    matrix: QrCodeMatrix.Matrix,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.background(Color.White)) {
+        val quiet = 4
+        val total = matrix.size + quiet * 2
+        val cell = minOf(size.width, size.height) / total
+        val offsetX = (size.width - cell * total) / 2f
+        val offsetY = (size.height - cell * total) / 2f
+        drawRect(color = Color.White, size = size)
+        for (y in 0 until matrix.size) {
+            for (x in 0 until matrix.size) {
+                if (matrix.get(x, y)) {
+                    drawRect(
+                        color = Color.Black,
+                        topLeft = Offset(offsetX + (x + quiet) * cell, offsetY + (y + quiet) * cell),
+                        size = Size(cell + 0.5f, cell + 0.5f),
+                    )
+                }
+            }
+        }
     }
 }
 
