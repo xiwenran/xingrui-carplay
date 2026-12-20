@@ -286,7 +286,8 @@ class CarPlayHostActivity : ComponentActivity() {
         val mainWebDisplay: CarPlayWebDisplayConfig,
         val clusterWebDisplay: CarPlayWebDisplayConfig,
         val vehicleProfileJson: String,
-        val vehicleDataSourceId: String,
+        val vehicleDataConfig: VehicleDataConfig,
+        val customIconFingerprint: String,
         val preferredIphoneMac: String?,
     )
 
@@ -474,6 +475,8 @@ class CarPlayHostActivity : ComponentActivity() {
     private var mfiError by mutableStateOf<String?>(null)
     private var settingsBaseline: SettingsBaseline? = null
     private var settingsNegotiationSnapshot: ConnectionNegotiationSnapshot? = null
+    private var sessionLostWhileMenuOpen = false
+    private var displaySizeChangedWhileMenuOpen = false
     private var microphoneLevelMonitor: MicrophoneLevelMonitor? = null
     private var microphoneGainTestAfterPermission = false
     private var micTestRunning by mutableStateOf(false)
@@ -1647,7 +1650,9 @@ class CarPlayHostActivity : ComponentActivity() {
         }
         settingsBaseline = null
         locationPermissionAvailable = hasFineLocationPermission()
-        hotspotStatus = HotspotStatus(state = if (wirelessEnabled) "stopped" else "off")
+        if (controller == null || sessionLostWhileMenuOpen) {
+            hotspotStatus = HotspotStatus(state = if (wirelessEnabled) "stopped" else "off")
+        }
         syncMfiSettingsControls()
         syncMainMediaAudioBufferControls()
         syncMicrophoneGainControls()
@@ -2349,10 +2354,16 @@ class CarPlayHostActivity : ComponentActivity() {
             override fun onSessionEnded(session: AirPlaySession) {
                 runOnUiThread {
                     if (activeAirPlaySession === session) activeAirPlaySession = null
-                    if (menuOpen || controllerGeneration != restartGeneration) {
+                    if (controllerGeneration != restartGeneration) {
                         return@runOnUiThread
                     }
                     activeScreenStreamTypes.clear()
+                    updateDebugOverlays()
+                    if (menuOpen) {
+                        sessionLostWhileMenuOpen = true
+                        appendLog("AirPlay session ended while settings open; queued reconnect on exit")
+                        return@runOnUiThread
+                    }
                     failHandshake("CarPlay session ended", "iPhone closed the AirPlay session")
                     setConnectionStage("CarPlay session ended; reconnecting")
                     appendLog("AirPlay session ended; reconnecting from scratch")
@@ -2362,10 +2373,16 @@ class CarPlayHostActivity : ComponentActivity() {
 
             override fun onTransportError(message: String) {
                 runOnUiThread {
-                    if (menuOpen || controllerGeneration != restartGeneration) {
+                    if (controllerGeneration != restartGeneration) {
                         return@runOnUiThread
                     }
                     activeScreenStreamTypes.clear()
+                    updateDebugOverlays()
+                    if (menuOpen) {
+                        sessionLostWhileMenuOpen = true
+                        appendLog("CarPlay transport error while settings open ($message); queued reconnect on exit")
+                        return@runOnUiThread
+                    }
                     failHandshake("Transport error", message)
                     setConnectionStage("Transport error; reconnecting")
                     appendLog("CarPlay transport error: $message; reconnecting from scratch")
@@ -2394,14 +2411,20 @@ class CarPlayHostActivity : ComponentActivity() {
     private fun createStatusReporter(
         controllerGeneration: Int,
     ): (CarPlayStatus) -> Unit = { status ->
-        if (!menuOpen && controllerGeneration == restartGeneration) {
+        if (controllerGeneration == restartGeneration) {
             updateHotspotStatus(status)
             val description = status.describe()
             setConnectionStage(description)
             when (status) {
                 is CarPlayStatus.Failed -> {
-                    failHandshake("CarPlay failed", description)
-                    reconnectAfterLoss(description)
+                    activeScreenStreamTypes.clear()
+                    updateDebugOverlays()
+                    if (menuOpen) {
+                        sessionLostWhileMenuOpen = true
+                    } else {
+                        failHandshake("CarPlay failed", description)
+                        reconnectAfterLoss(description)
+                    }
                 }
                 else -> Unit
             }
@@ -2636,8 +2659,11 @@ class CarPlayHostActivity : ComponentActivity() {
             appendLog("Display detected: ${size.width}x${size.height}")
             maybeStartCarPlay()
         } else if (menuOpen || handshakeResetInProgress) {
+            if (menuOpen && controller != null && !mainWebDisplay.enabled && (layoutChanged || !canKeepDisplayWindow(size))) {
+                displaySizeChangedWhileMenuOpen = true
+            }
             appendLog(
-                "Display updated while handshake is reset: " +
+                "Display updated while settings/reset active: " +
                     "${previous.width}x${previous.height} -> ${size.width}x${size.height}",
             )
         } else if (controller == null) {
@@ -2768,10 +2794,13 @@ class CarPlayHostActivity : ComponentActivity() {
                 if (
                     shuttingDown.get() ||
                     VehiclePowerManager.currentState == VehiclePowerManager.PowerState.STR_SLEEP_SHUTDOWN ||
-                    menuOpen ||
                     handshakeResetInProgress ||
                     generation != restartGeneration
                 ) {
+                    return@postDelayed
+                }
+                if (menuOpen) {
+                    sessionLostWhileMenuOpen = true
                     return@postDelayed
                 }
                 restartCarPlay("Reconnecting after $reason")
@@ -2897,6 +2926,10 @@ class CarPlayHostActivity : ComponentActivity() {
 
     private fun captureNegotiationSnapshot(): ConnectionNegotiationSnapshot {
         val size = currentActivitySize()
+        val iconFp = runCatching {
+            val f = AirPlayPersistence.loadCustomAirPlayIconFile(this)
+            if (f == null || !f.exists()) "default" else "${f.length()}:${f.readBytes().contentHashCode()}"
+        }.getOrDefault("default")
         return ConnectionNegotiationSnapshot(
             displayScaleTenths = displayScaleTenths,
             widthPhysicalMm = widthPhysicalMm,
@@ -2934,7 +2967,8 @@ class CarPlayHostActivity : ComponentActivity() {
             mainWebDisplay = mainWebDisplay,
             clusterWebDisplay = clusterWebDisplay,
             vehicleProfileJson = vehicleProfileJson,
-            vehicleDataSourceId = vehicleDataConfig.sourceId,
+            vehicleDataConfig = vehicleDataConfig,
+            customIconFingerprint = iconFp,
             preferredIphoneMac = PairedIphoneRegistry.getPreferredAddress(this),
         )
     }
@@ -2945,6 +2979,8 @@ class CarPlayHostActivity : ComponentActivity() {
         lastVehicleDataDiagnostics = vehicleDataStatusText
         stopMicrophoneGainTest()
         refreshPairedIphonesList()
+        sessionLostWhileMenuOpen = false
+        displaySizeChangedWhileMenuOpen = false
         settingsBaseline = captureSettingsBaseline()
         settingsNegotiationSnapshot = captureNegotiationSnapshot()
         menuOpen = true
@@ -3013,7 +3049,13 @@ class CarPlayHostActivity : ComponentActivity() {
         updateWebDisplayPreviews()
         updateDebugOverlays()
         refreshPairedIphonesList()
-        if (controller != null && !reconnectRequired) {
+        val mustReconnect = reconnectRequired ||
+            sessionLostWhileMenuOpen ||
+            displaySizeChangedWhileMenuOpen ||
+            controller?.isClosed() == true
+        sessionLostWhileMenuOpen = false
+        displaySizeChangedWhileMenuOpen = false
+        if (controller != null && !mustReconnect) {
             appendLog("$prefix; resumed active CarPlay session without disconnect")
             return
         }

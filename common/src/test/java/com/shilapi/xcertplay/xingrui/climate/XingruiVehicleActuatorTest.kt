@@ -242,9 +242,15 @@ class XingruiVehicleActuatorTest {
         val transport = FakeTransport()
         val actuator = XingruiVehicleActuator(transport, nowMillis = { now })
 
-        // 1) 实车未点火 ACC 通电时 0x2140A595 报 st=3 (STATUS_ERROR)：不得假报成功，必须立即拉起原车设置兜底
+        // 1) 实车未点火 ACC 通电时 0x2140A595 报 st=3 (STATUS_ERROR)：
+        //    a) 后台自动点火恢复 (allowSettingsFallback=false) 绝不抢屏弹设置，且不占 1s 节流槽；
         transport.vhalIntStatusMap[0x2140A595 to 0] = 1 to 3
-        val offlineRes = actuator.setDriveMode(XingruiVehicleActuator.DriveMode.SPORT)
+        val bgOfflineRes = actuator.setDriveMode(XingruiVehicleActuator.DriveMode.SPORT, allowSettingsFallback = false)
+        assertTrue(bgOfflineRes is XingruiVehicleActuator.ActuatorResult.Failed)
+        assertEquals(0, transport.fallbackLaunchCount)
+
+        //    b) 用户手动点击切换 (allowSettingsFallback=true) 不得假报成功，立即拉起原车设置兜底
+        val offlineRes = actuator.setDriveMode(XingruiVehicleActuator.DriveMode.SPORT, allowSettingsFallback = true)
         assertTrue(offlineRes is XingruiVehicleActuator.ActuatorResult.FallbackLaunched)
         assertEquals(1, transport.fallbackLaunchCount)
         assertTrue(transport.writes.none { it.id == 0x2140A595 })

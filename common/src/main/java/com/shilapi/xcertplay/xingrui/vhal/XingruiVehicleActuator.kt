@@ -207,15 +207,22 @@ class XingruiVehicleActuator(
         driveModeCalibration = calibration
     }
 
-    /** 1) 默认驾驶模式四档白名单切换（VHAL 0x2140A595，>=1000ms 防抖，写失败自动拉起原车设置兜底） */
-    fun setDriveMode(mode: DriveMode): ActuatorResult {
+    /** 1) 默认驾驶模式四档白名单切换（VHAL 0x2140A595，>=1000ms 防抖；仅手动切换 allowSettingsFallback=true 时拉起原车设置兜底） */
+    fun setDriveMode(
+        mode: DriveMode,
+        allowSettingsFallback: Boolean = true,
+    ): ActuatorResult {
         if (closed) return ActuatorResult.Rejected("actuator closed")
         val rawValue = driveModeCalibration.rawValueFor(mode)
-        return setDriveModeRawChecked(rawValue, mode.label)
+        return setDriveModeRawChecked(rawValue, mode.label, allowSettingsFallback)
     }
 
     /** 内部严格白名单入口：任何不在当前已校准 4 枚举集合内的整数一律拒写。 */
-    internal fun setDriveModeRawChecked(rawValue: Int, label: String = "raw=$rawValue"): ActuatorResult {
+    internal fun setDriveModeRawChecked(
+        rawValue: Int,
+        label: String = "raw=$rawValue",
+        allowSettingsFallback: Boolean = true,
+    ): ActuatorResult {
         if (closed) return ActuatorResult.Rejected("actuator closed")
         val calib = driveModeCalibration
         if (rawValue !in calib.allowedValues) {
@@ -223,18 +230,16 @@ class XingruiVehicleActuator(
                 "驾驶模式白名单拦截：值 $rawValue 不在已校准 4 档集合 ${calib.allowedValues} 中",
             )
         }
-        val throttle = checkAndMarkThrottle(
-            actionKey = "drive_mode",
-            cooldownMs = DRIVE_MODE_COOLDOWN_MS,
-            urgentReset = false,
-        )
-        if (throttle != null) return throttle
 
+        // 先检查动力域是否在线（未点火 ACC 态 st=3 离线时，不消耗 1s 节流槽且后台自动恢复绝不抢屏弹设置）
         val preRead = transport.readVhalIntWithStatus(VHAL_DRIVE_MODE_PROP, 0)
         val preStatus = preRead?.second
         if (preStatus != null && preStatus != VHAL_STATUS_AVAILABLE) {
-            val launched = runCatching { transport.launchCarDriveModeSettingsFallback() }.getOrDefault(false)
             val offlineReason = "当前未点火启动发动机（动力域休眠 st=$preStatus）"
+            if (!allowSettingsFallback) {
+                return ActuatorResult.Failed("powertrain_offline_st=$preStatus")
+            }
+            val launched = runCatching { transport.launchCarDriveModeSettingsFallback() }.getOrDefault(false)
             return if (launched) {
                 ActuatorResult.FallbackLaunched(
                     reason = offlineReason,
@@ -245,27 +250,20 @@ class XingruiVehicleActuator(
             }
         }
 
+        val throttle = checkAndMarkThrottle(
+            actionKey = "drive_mode",
+            cooldownMs = DRIVE_MODE_COOLDOWN_MS,
+            urgentReset = false,
+        )
+        if (throttle != null) return throttle
+
+        // CAN 总线状态回传有 50-300ms 物理传播延迟，严禁在此处 0ms 同步回读误判网关锁死抢屏
         val attempt = transport.writeVhalInt(VHAL_DRIVE_MODE_PROP, 0, rawValue)
         if (attempt.success) {
-            val postRead = transport.readVhalIntWithStatus(VHAL_DRIVE_MODE_PROP, 0)
-            val verifiedOk = if (postRead == null) {
-                true
-            } else {
-                val (postVal, postSt) = postRead
-                (postSt == null || postSt == VHAL_STATUS_AVAILABLE) && (postVal == null || postVal == rawValue)
-            }
-            if (verifiedOk) {
-                return ActuatorResult.Applied(attempt.channelName, rawValue, "驾驶模式已切换为 $label")
-            }
-            val launched = runCatching { transport.launchCarDriveModeSettingsFallback() }.getOrDefault(false)
-            return if (launched) {
-                ActuatorResult.FallbackLaunched(
-                    reason = "网关锁定直写驾驶模式（回读=${postRead?.first}）",
-                    detail = "原车网关锁定直写，已打开原车驾驶模式设置（目标：$label）",
-                )
-            } else {
-                ActuatorResult.Failed("原车网关未响应驾驶模式直写（回读=${postRead?.first}）")
-            }
+            return ActuatorResult.Applied(attempt.channelName, rawValue, "驾驶模式已切换为 $label")
+        }
+        if (!allowSettingsFallback) {
+            return ActuatorResult.Failed("驾驶模式后台恢复未成功: ${attempt.detail}")
         }
         val launched = runCatching { transport.launchCarDriveModeSettingsFallback() }.getOrDefault(false)
         return if (launched) {
@@ -751,20 +749,33 @@ class E02DualChannelTransport(context: Context) : XingruiVehicleActuator.Vehicle
         }
     }
 
-    override fun connect(): Boolean = synchronized(lock) {
-        if (closed) return false
-        val adaptOk = connectAdaptApiLocked()
-        val vhalOk = connectVhalLocked()
-        adaptOk || vhalOk
+    override fun connect(): Boolean {
+        val vhalOk = synchronized(lock) {
+            if (closed) return false
+            connectVhalLocked()
+        }
+        val adaptOk = connectAdaptApiUnlocked()
+        return adaptOk || vhalOk
     }
 
-    private fun connectAdaptApiLocked(): Boolean {
+    /**
+     * 严禁在持有 lock 时执行 latch.await(800ms)：避免与 Binder onConnected 线程产生锁互等死锁，
+     * 并确保 STRMODE 100ms 熄火 close() 随时可零阻塞夺锁断电。
+     */
+    private fun connectAdaptApiUnlocked(): Boolean {
         if (adaptFunction != null) return true
+        synchronized(lock) {
+            if (closed) return false
+            if (adaptFunction != null) return true
+        }
         return runCatching {
             val carCls = Class.forName("com.ecarx.xui.adaptapi.car.Car")
-            val carInst = carCls.getMethod("create", Context::class.java).invoke(null, appContext)
-                ?: return false
-            adaptCar = carInst
+            val existingOrNew = synchronized(lock) {
+                if (closed) return false
+                adaptCar ?: carCls.getMethod("create", Context::class.java).invoke(null, appContext)
+                    ?.also { adaptCar = it }
+            } ?: return false
+
             val latch = CountDownLatch(1)
             runCatching {
                 val watcherIface = Class.forName("com.ecarx.xui.adaptapi.binder.IConnectable\$IConnectWatcher")
@@ -777,8 +788,8 @@ class E02DualChannelTransport(context: Context) : XingruiVehicleActuator.Vehicle
                         "hashCode" -> System.identityHashCode(instance)
                         "toString" -> "XingruiActuatorAdaptWatcher"
                         "onConnected" -> {
-                            synchronized(lock) {
-                                adaptFunction = invokeFirstNoArg(carInst, listOf("getICarFunction", "getCarFunction"))
+                            if (!closed) {
+                                adaptFunction = invokeFirstNoArg(existingOrNew, listOf("getICarFunction", "getCarFunction"))
                             }
                             latch.countDown()
                             Unit
@@ -786,13 +797,15 @@ class E02DualChannelTransport(context: Context) : XingruiVehicleActuator.Vehicle
                         else -> Unit
                     }
                 }
-                carInst.javaClass.getMethod("registerConnectWatcher", watcherIface)
-                    .invoke(carInst, proxy)
+                existingOrNew.javaClass.getMethod("registerConnectWatcher", watcherIface)
+                    .invoke(existingOrNew, proxy)
             }
-            runCatching { carInst.javaClass.getMethod("connect").invoke(carInst) }
+            runCatching { existingOrNew.javaClass.getMethod("connect").invoke(existingOrNew) }
             runCatching { latch.await(800L, TimeUnit.MILLISECONDS) }
-            adaptFunction = invokeFirstNoArg(carInst, listOf("getICarFunction", "getCarFunction"))
-            adaptFunction != null
+            if (!closed && adaptFunction == null) {
+                adaptFunction = invokeFirstNoArg(existingOrNew, listOf("getICarFunction", "getCarFunction"))
+            }
+            !closed && adaptFunction != null
         }.onFailure { err ->
             runCatching { Log.w(TAG, "AdaptAPI connect failed: ${LogSanitizer.sanitize(err.message)}") }
         }.getOrDefault(false)
@@ -829,11 +842,12 @@ class E02DualChannelTransport(context: Context) : XingruiVehicleActuator.Vehicle
     }
 
     /**
-     * 实车探针证实：亿咖通 E02 ICarFunction 对未装配/不支持的功能或区域（如 356517131 座椅加热、358614275 area=5），
-     * 调用 getFunctionValue 返回 Integer.MIN_VALUE (-2147483648)，而 setFunctionValue 仍可能不抛异常或返回 void！
-     * 写前快速校验当前 (functionId, area) 是否为有效区域，若明确返回 Integer.MIN_VALUE 则立即判为不支持以落入 VHAL 真通道。
+     * 实车探针证实：亿咖通 E02 ICarFunction 对未装配的分区整型功能（如 356517131 座椅加热），
+     * 调用 getFunctionValue(id, area) 明确返回 Integer.MIN_VALUE (-2147483648)。
+     * 仅在 area != 0 的分区整型写操作上执行该检查，严禁在浮点定制接口或 area == 0 全局接口上误调。
      */
-    private fun isAdaptAreaUnsupported(fn: Any, functionId: Int, area: Int): Boolean {
+    private fun isAdaptIntZoneUnsupported(fn: Any, functionId: Int, area: Int): Boolean {
+        if (area == 0) return false
         return runCatching {
             val getInt = fn.javaClass.getMethod(
                 "getFunctionValue",
@@ -845,10 +859,23 @@ class E02DualChannelTransport(context: Context) : XingruiVehicleActuator.Vehicle
         }.getOrDefault(false)
     }
 
+    private fun isAdaptFloatZoneUnsupported(fn: Any, functionId: Int, area: Int): Boolean {
+        if (area == 0) return false
+        return runCatching {
+            val getFloat = fn.javaClass.getMethod(
+                "getCustomizeFunctionValue",
+                Int::class.javaPrimitiveType!!,
+                Int::class.javaPrimitiveType!!,
+            )
+            val current = (getFloat.invoke(fn, functionId, area) as? Number)?.toFloat()
+            current != null && current <= -1.0e8f
+        }.getOrDefault(false)
+    }
+
     override fun writeAdaptInt(functionId: Int, area: Int, value: Int): XingruiVehicleActuator.WriteAttempt {
         val fn = ensureAdaptFunction()
             ?: return XingruiVehicleActuator.WriteAttempt(false, "AdaptAPI", "ICarFunction unavailable")
-        if (isAdaptAreaUnsupported(fn, functionId, area)) {
+        if (isAdaptIntZoneUnsupported(fn, functionId, area)) {
             return XingruiVehicleActuator.WriteAttempt(false, "AdaptAPI", "unsupported id=$functionId area=$area")
         }
         return runCatching {
@@ -881,8 +908,8 @@ class E02DualChannelTransport(context: Context) : XingruiVehicleActuator.Vehicle
     override fun writeAdaptFloat(functionId: Int, area: Int, value: Float): XingruiVehicleActuator.WriteAttempt {
         val fn = ensureAdaptFunction()
             ?: return XingruiVehicleActuator.WriteAttempt(false, "AdaptAPI", "ICarFunction unavailable")
-        if (isAdaptAreaUnsupported(fn, functionId, area)) {
-            return XingruiVehicleActuator.WriteAttempt(false, "AdaptAPI", "unsupported id=$functionId area=$area")
+        if (isAdaptFloatZoneUnsupported(fn, functionId, area)) {
+            return XingruiVehicleActuator.WriteAttempt(false, "AdaptAPI", "unsupported float id=$functionId area=$area")
         }
         return runCatching {
             val m3 = runCatching {
@@ -912,9 +939,6 @@ class E02DualChannelTransport(context: Context) : XingruiVehicleActuator.Vehicle
     override fun writeAdaptBoolean(functionId: Int, area: Int, value: Boolean): XingruiVehicleActuator.WriteAttempt {
         val fn = ensureAdaptFunction()
             ?: return XingruiVehicleActuator.WriteAttempt(false, "AdaptAPI", "ICarFunction unavailable")
-        if (isAdaptAreaUnsupported(fn, functionId, area)) {
-            return XingruiVehicleActuator.WriteAttempt(false, "AdaptAPI", "unsupported id=$functionId area=$area")
-        }
         val boolResult = runCatching {
             val mBool = fn.javaClass.getMethod(
                 "setFunctionValue",

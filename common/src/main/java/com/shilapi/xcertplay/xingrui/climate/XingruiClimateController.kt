@@ -177,7 +177,10 @@ class XingruiClimateController(
         updateStateLocked { it.copy(autoRestoreDriveModeOnIgnition = enabled) }
     }
 
-    /** 车辆点火通电事件：每个点火周期最多自动恢复一次偏爱驾驶模式，杜绝循环刷写。 */
+    /**
+     * 车辆点火通电事件：每个点火周期最多自动恢复一次偏爱驾驶模式，杜绝循环刷写；
+     * 若刚通 ACC 电源发动机尚未启动（st=3 离线或 VHAL 尚未绑定），严禁抢屏拉起原车设置，并保留待真正点火 st=0 时自动重试。
+     */
     fun onVehicleIgnitionOn(
         reportedCurrentMode: XingruiVehicleActuator.DriveMode? = null,
     ): XingruiVehicleActuator.ActuatorResult? = synchronized(lock) {
@@ -185,15 +188,19 @@ class XingruiClimateController(
             updateStateLocked { it.copy(driveMode = reportedCurrentMode) }
         }
         if (ignitionDriveModeRestoredThisCycle) return@synchronized null
-        ignitionDriveModeRestoredThisCycle = true
-        if (!prefs.autoRestoreDriveModeOnIgnition) return@synchronized null
-        val target = prefs.preferredDriveMode
-        if (reportedCurrentMode != null && reportedCurrentMode == target) {
+        if (!prefs.autoRestoreDriveModeOnIgnition) {
+            ignitionDriveModeRestoredThisCycle = true
             return@synchronized null
         }
-        val res = actuator.setDriveMode(target)
+        val target = prefs.preferredDriveMode
+        if (reportedCurrentMode != null && reportedCurrentMode == target) {
+            ignitionDriveModeRestoredThisCycle = true
+            return@synchronized null
+        }
+        val res = actuator.setDriveMode(target, allowSettingsFallback = false)
         when (res) {
             is XingruiVehicleActuator.ActuatorResult.Applied -> {
+                ignitionDriveModeRestoredThisCycle = true
                 updateStateLocked {
                     it.copy(
                         driveMode = target,
@@ -201,10 +208,16 @@ class XingruiClimateController(
                     )
                 }
             }
-            is XingruiVehicleActuator.ActuatorResult.FallbackLaunched -> {
-                updateStateLocked { it.copy(lastStatusBanner = res.detail) }
+            is XingruiVehicleActuator.ActuatorResult.Failed -> {
+                val transientOffline = res.reason.contains("powertrain_offline") ||
+                    res.reason.contains("unavailable", ignoreCase = true)
+                if (!transientOffline) {
+                    ignitionDriveModeRestoredThisCycle = true
+                }
             }
-            else -> Unit
+            else -> {
+                ignitionDriveModeRestoredThisCycle = true
+            }
         }
         res
     }
