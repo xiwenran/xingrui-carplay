@@ -259,9 +259,10 @@ class CarAudioCoordinator(
             reverseEvaluatedInCurrentR = false
             reverseSavedVolume = null
             pendingVolumeRestore = null
-            if (volToRestore != null && volumeBackend != null) {
-                val clamped = volToRestore.coerceIn(0, volumeBackend.maxMediaVolume())
-                runCatching { volumeBackend.setMediaVolume(clamped) }
+            val volBackend = volumeBackend
+            if (volToRestore != null && volBackend != null) {
+                val clamped = volToRestore.coerceIn(0, volBackend.maxMediaVolume())
+                runCatching { volBackend.setMediaVolume(clamped) }
                 lastVolumeWriteMs = nowMs
                 logInfo("shutdown restored media volume=$clamped")
             }
@@ -277,9 +278,10 @@ class CarAudioCoordinator(
             callSavedFanLevel = null
             pendingFanRestore = null
             pendingCallFanReduce = false
-            if (fanToRestore != null && hvacFanBackend != null) {
-                val clamped = fanToRestore.coerceIn(hvacFanBackend.minFanLevel, hvacFanBackend.maxFanLevel)
-                runCatching { hvacFanBackend.setFanSpeed(clamped) }
+            val fanBackend = hvacFanBackend
+            if (fanToRestore != null && fanBackend != null) {
+                val clamped = fanToRestore.coerceIn(fanBackend.minFanLevel, fanBackend.maxFanLevel)
+                runCatching { fanBackend.setFanSpeed(clamped) }
                 lastFanWriteMs = nowMs
                 logInfo("shutdown restored HVAC fan=$clamped")
             }
