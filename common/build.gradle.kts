@@ -1,3 +1,5 @@
+import java.io.File
+
 plugins {
     id("com.android.library")
     alias(libs.plugins.kotlin.compose)
@@ -24,7 +26,7 @@ android {
 
     lint {
         textReport = true
-        textOutput = java.io.File("stdout")
+        textOutput = File("stdout")
     }
 }
 
