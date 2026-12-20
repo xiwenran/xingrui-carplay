@@ -60,6 +60,8 @@ fun XingruiQuickCapsuleOverlay(
     onLaunchCar360: () -> Unit,
     onRequestRestoreExit: () -> Unit,
     modifier: Modifier = Modifier,
+    summaryText: String? = null,
+    onOpenClimateDrawer: (() -> Unit)? = null,
 ) {
     ProvideXingruiDensity {
         var panelOpen by remember { mutableStateOf(false) }
@@ -127,8 +129,13 @@ fun XingruiQuickCapsuleOverlay(
                             shape = RoundedCornerShape(999.dp),
                         )
                         .clickable {
-                            panelOpen = !panelOpen
                             lastInteractionAt = System.currentTimeMillis()
+                            if (onOpenClimateDrawer != null) {
+                                panelOpen = false
+                                onOpenClimateDrawer()
+                            } else {
+                                panelOpen = !panelOpen
+                            }
                         }
                         .padding(horizontal = 13.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -141,7 +148,11 @@ fun XingruiQuickCapsuleOverlay(
                             .background(Color(0xFF5AC8FA)),
                     )
                     Text(
-                        text = if (panelOpen) "收起" else "星瑞",
+                        text = when {
+                            panelOpen -> "收起"
+                            !summaryText.isNullOrBlank() -> "星瑞 · $summaryText"
+                            else -> "星瑞"
+                        },
                         color = Color(0xFFF5F5F7),
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,

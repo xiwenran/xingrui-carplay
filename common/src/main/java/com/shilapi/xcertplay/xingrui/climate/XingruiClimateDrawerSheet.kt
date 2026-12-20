@@ -77,6 +77,7 @@ fun XingruiClimateDrawerSheet(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     autoDismissDelayMs: Long = AUTO_DISMISS_IDLE_MS,
+    footerBar: (@Composable () -> Unit)? = null,
 ) {
     ProvideXingruiDensity {
         var selectedTab by remember { mutableStateOf(ClimateDrawerTab.HVAC_SEAT) }
@@ -194,6 +195,10 @@ fun XingruiClimateDrawerSheet(
                                 )
                             }
                             Spacer(modifier = Modifier.height(6.dp))
+                        }
+
+                        if (footerBar != null) {
+                            footerBar()
                         }
                     }
                 }

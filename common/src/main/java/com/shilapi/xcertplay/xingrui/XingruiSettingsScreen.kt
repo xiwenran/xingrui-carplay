@@ -59,14 +59,19 @@ import com.shilapi.xcertplay.ScreenLogLine
 import com.shilapi.xcertplay.host.R
 import com.shilapi.xcertplay.orchestration.WirelessHotspotMode
 import com.shilapi.xcertplay.ui.components.LvIcon
+import com.shilapi.xcertplay.xingrui.audio.BoomPreset
+import com.shilapi.xcertplay.xingrui.climate.ClimateCockpitState
+import com.shilapi.xcertplay.xingrui.cockpit.CockpitUiSnapshot
 import com.shilapi.xcertplay.xingrui.probe.LiveVehicleSignalsSnapshot
 import com.shilapi.xcertplay.xingrui.update.LanApkPushServer
 import com.shilapi.xcertplay.xingrui.update.QrCodeMatrix
+import com.shilapi.xcertplay.xingrui.update.WifiQrHelper
+import java.util.Locale
 
 enum class XingruiSettingsTab(val title: String, @param:DrawableRes val icon: Int) {
     DISPLAY("显示与连接", R.drawable.ic_ms_display_settings),
-    AUDIO("音频与按键", R.drawable.ic_ms_graphic_eq),
-    UPDATE("更新与诊断", R.drawable.ic_ms_refresh),
+    AUDIO("音效与车控", R.drawable.ic_ms_graphic_eq),
+    UPDATE("更新与行程", R.drawable.ic_ms_refresh),
 }
 
 data class XingruiSettingsState(
@@ -104,6 +109,8 @@ data class XingruiSettingsState(
     val memoryLogKb: Int,
     val exportStatusText: String,
     val logLines: List<ScreenLogLine>,
+    val cockpit: CockpitUiSnapshot = CockpitUiSnapshot(),
+    val climateState: ClimateCockpitState = ClimateCockpitState(),
 )
 
 data class XingruiSettingsActions(
@@ -138,6 +145,25 @@ data class XingruiSettingsActions(
     val onExportProbe: () -> Unit,
     val onOneClickRestoreExit: (pauseAutoStart: Boolean) -> Unit,
     val onOpenAdvancedUpstreamSettings: () -> Unit,
+    val onOpenClimateDrawer: () -> Unit = {},
+    val onToggleNightEyeShield: (Boolean) -> Unit = {},
+    val onStepNightEyeShieldDim: (Int) -> Unit = {},
+    val onToggleBoomEnabled: (Boolean) -> Unit = {},
+    val onSelectBoomPreset: (BoomPreset) -> Unit = {},
+    val onStepBoomGain: (Float) -> Unit = {},
+    val onStepBoomWidth: (Float) -> Unit = {},
+    val onStepBoomBass: (Float) -> Unit = {},
+    val onToggleReverseDuck: (Boolean) -> Unit = {},
+    val onToggleCallFanReduce: (Boolean) -> Unit = {},
+    val onToggleAutoRestoreDriveMode: (Boolean) -> Unit = {},
+    val onToggleAutoCloseWindowsOnRain: (Boolean) -> Unit = {},
+    val onToggleHometownOdorLock: (Boolean) -> Unit = {},
+    val onStartDvrLanQr: () -> Unit = {},
+    val onStopDvrLanQr: () -> Unit = {},
+    val onStartParkingGuideQr: () -> Unit = {},
+    val onStopParkingGuideQr: () -> Unit = {},
+    val onCalibrateRefuel: (Double) -> Unit = {},
+    val onRecordMaintenanceDone: () -> Unit = {},
 )
 
 private data class XingruiPalette(
@@ -439,34 +465,54 @@ fun XingruiSettingsScreen(
             )
         }
 
-        // 5GHz 局域网秒推升级二维码弹窗
+        // 5GHz 局域网秒推升级双二维码弹窗（免密连 5GHz Wi-Fi 码 + 推送升级码）
         val lanSession = state.lanPushSession
         if (lanSession != null && state.pendingLanApk == null) {
             val qrMatrix = remember(lanSession.url) {
                 runCatching { QrCodeMatrix.encode(lanSession.url) }.getOrNull()
             }
+            val effectiveSsid = lanSession.temporaryHotspotSsid ?: state.cockpit.active5GhzWifiSsid
+            val effectivePass = lanSession.temporaryHotspotPassphrase ?: state.cockpit.active5GhzWifiPassphrase
+            val wifiMatrix = remember(effectiveSsid, effectivePass) {
+                if (!effectiveSsid.isNullOrBlank()) {
+                    runCatching {
+                        val sec = if (effectivePass.isNullOrEmpty()) WifiQrHelper.SecurityType.NONE else WifiQrHelper.SecurityType.WPA
+                        WifiQrHelper.encodeWifiQrMatrix(effectiveSsid, effectivePass.orEmpty(), sec)
+                    }.getOrNull()
+                } else {
+                    null
+                }
+            }
             AlertDialog(
                 onDismissRequest = actions.onStopLanPush,
-                title = { Text("手机 5GHz 局域网秒推升级") },
+                title = { Text("手机 5GHz 局域网免 U 盘秒推升级") },
                 text = {
                     Column(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        if (lanSession.temporaryHotspotSsid != null) {
-                            Text(
-                                text = "请先用手机连车机临时热点：\n名称：${lanSession.temporaryHotspotSsid}\n密码：${lanSession.temporaryHotspotPassphrase.orEmpty()}",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                        } else {
-                            Text(
-                                text = "请确认手机与车机处于同一局域网，扫码或浏览器打开下方地址上传 APK：",
-                                fontSize = 13.sp,
-                            )
-                        }
-                        if (qrMatrix != null) {
-                            QrCodeView(matrix = qrMatrix, modifier = Modifier.size(180.dp))
+                        Text(
+                            text = "若 iPhone 正连着无线 CarPlay，直接扫右码上传 APK；若未连，先用苹果相机扫左码自动加入车机 5GHz Wi-Fi：",
+                            fontSize = 13.sp,
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(18.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (wifiMatrix != null && !effectiveSsid.isNullOrBlank()) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    QrCodeView(matrix = wifiMatrix, modifier = Modifier.size(144.dp))
+                                    Spacer(Modifier.height(4.dp))
+                                    Text("① 扫此码连 5GHz ($effectiveSsid)", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                            if (qrMatrix != null) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    QrCodeView(matrix = qrMatrix, modifier = Modifier.size(144.dp))
+                                    Spacer(Modifier.height(4.dp))
+                                    Text("② 扫此码推送 APK 更新", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
                         }
                         Text(
                             text = lanSession.url,
@@ -481,6 +527,71 @@ fun XingruiSettingsScreen(
                 confirmButton = {
                     TextButton(onClick = actions.onStopLanPush) {
                         Text("关闭通道并作废令牌")
+                    }
+                },
+            )
+        }
+
+        // 60fps 记录仪局域网秒看二维码弹窗
+        val dvrUrl = state.cockpit.dvrGalleryUrl
+        if (dvrUrl != null) {
+            val dvrMatrix = remember(dvrUrl) { runCatching { QrCodeMatrix.encode(dvrUrl) }.getOrNull() }
+            AlertDialog(
+                onDismissRequest = actions.onStopDvrLanQr,
+                title = { Text("60fps 行车记录仪手机秒看与原片下载") },
+                text = {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(
+                            text = "iPhone 相机扫码直连车机 5GHz 零拷贝流（熄火未开主驾门息屏期仍可流畅拖进度条回放）：",
+                            fontSize = 13.sp,
+                        )
+                        if (dvrMatrix != null) {
+                            QrCodeView(matrix = dvrMatrix, modifier = Modifier.size(172.dp))
+                        }
+                        Text(text = dvrUrl, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                        Text(
+                            text = "${state.cockpit.dvrRootSummary} · 已自动锁存紧急事件 ${state.cockpit.lockedIncidentCount} 组",
+                            fontSize = 12.sp,
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = actions.onStopDvrLanQr) {
+                        Text("关闭回放通道")
+                    }
+                },
+            )
+        }
+
+        // 地库四向留证离线寻车二维码弹窗
+        val parkUrl = state.cockpit.parkingGuideUrl
+        if (parkUrl != null) {
+            val parkMatrix = remember(parkUrl) { runCatching { QrCodeMatrix.encode(parkUrl) }.getOrNull() }
+            AlertDialog(
+                onDismissRequest = actions.onStopParkingGuideQr,
+                title = { Text("地库四向留证 & 离线倒放寻车卡") },
+                text = {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(
+                            text = "iPhone 相机扫码：可一键将「倒放找车路线 + 四向周边防剐蹭留证拼图」存入相册，或下载离线 .html 单文件：",
+                            fontSize = 13.sp,
+                        )
+                        if (parkMatrix != null) {
+                            QrCodeView(matrix = parkMatrix, modifier = Modifier.size(172.dp))
+                        }
+                        Text(text = parkUrl, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                        Text(text = state.cockpit.parkingGuideStatus, fontSize = 12.sp)
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = actions.onStopParkingGuideQr) {
+                        Text("关闭寻车二维码")
                     }
                 },
             )
@@ -656,6 +767,23 @@ private fun DisplayTabContent(
             compact = compactSeg,
         )
         SectionDivider(palette)
+        SettingsSwitchRow(
+            label = "深夜高速极暗柔光护眼蒙层",
+            checked = state.climateState.nightEyeShieldEnabled,
+            onCheckedChange = actions.onToggleNightEyeShield,
+            palette = palette,
+        )
+        if (state.climateState.nightEyeShieldEnabled) {
+            SectionDivider(palette)
+            SettingsStepValueRow(
+                label = "护眼压暗强度（100% 触控透传）",
+                valueText = "${state.climateState.nightEyeShieldDimPercent}%",
+                onMinus = { actions.onStepNightEyeShieldDim(-10) },
+                onPlus = { actions.onStepNightEyeShieldDim(10) },
+                palette = palette,
+            )
+        }
+        SectionDivider(palette)
         SettingsValueRow(
             label = "安全区微调",
             value = if (state.safeAreaConfigured) "已自定义" else "默认",
@@ -734,8 +862,102 @@ private fun AudioTabContent(
     state: XingruiSettingsState,
     actions: XingruiSettingsActions,
     palette: XingruiPalette,
+    compactSeg: Boolean = false,
 ) {
-    SettingsSection("车机音频", palette) {
+    val boom = state.cockpit.boomConfig
+    val engineBadge = when {
+        state.cockpit.boomNeonAccelerated -> "C++17 ARM64 NEON 原生机器码已激活"
+        state.cockpit.boomNativeLoaded -> "C++17 原生 .so 已加载"
+        else -> "零分配 DSP 滤波核已就绪"
+    }
+    SettingsSection("星瑞 Boom 3D 原生音效引擎 ($engineBadge)", palette) {
+        SettingsSwitchRow(
+            label = "开启 Boom 3D 座舱音效增强",
+            checked = boom.enabled,
+            onCheckedChange = actions.onToggleBoomEnabled,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsSegmentedRow(
+            label = "8 喇叭声学预设",
+            options = BoomPreset.entries.map { it.displayName },
+            selectedIndex = BoomPreset.entries.indexOf(boom.preset).coerceAtLeast(0),
+            onSelected = { idx -> actions.onSelectBoomPreset(BoomPreset.entries[idx]) },
+            palette = palette,
+            compact = true,
+        )
+        SectionDivider(palette)
+        SettingsStepValueRow(
+            label = "响度无损放大（软削波防破音）",
+            valueText = String.format(Locale.US, "%.2fx", boom.gainLinear),
+            onMinus = { actions.onStepBoomGain(-0.10f) },
+            onPlus = { actions.onStepBoomGain(0.10f) },
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsStepValueRow(
+            label = "3D 环绕声场宽度",
+            valueText = String.format(Locale.US, "%.2fx", boom.stereoWidth),
+            onMinus = { actions.onStepBoomWidth(-0.10f) },
+            onPlus = { actions.onStepBoomWidth(0.10f) },
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsStepValueRow(
+            label = "65Hz 动态重低音下潜",
+            valueText = String.format(Locale.US, "+%.1f dB", boom.bassBoostDb),
+            onMinus = { actions.onStepBoomBass(-1.0f) },
+            onPlus = { actions.onStepBoomBass(1.0f) },
+            palette = palette,
+        )
+    }
+
+    SettingsSection("座舱智能音频与舒适车控自动化", palette) {
+        SettingsActionRow(
+            label = "立即展开苹果液态玻璃全屏车控抽屉",
+            trailing = state.climateState.formatCapsuleSummary(),
+            enabled = true,
+            onClick = actions.onOpenClimateDrawer,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsSwitchRow(
+            label = "挂 R 倒车挡移动时自动压低媒体音量",
+            checked = state.cockpit.reverseDuckEnabled,
+            onCheckedChange = actions.onToggleReverseDuck,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsSwitchRow(
+            label = "接打电话时自动降低空调大风噪（挂断恢复）",
+            checked = state.cockpit.callFanReduceEnabled,
+            onCheckedChange = actions.onToggleCallFanReduce,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsSwitchRow(
+            label = "点火自动恢复偏爱驾驶模式（${state.climateState.preferredDriveMode.label}）",
+            checked = state.climateState.autoRestoreDriveModeOnIgnition,
+            onCheckedChange = actions.onToggleAutoRestoreDriveMode,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsSwitchRow(
+            label = "感应飘雨自动关严留缝四窗与天窗",
+            checked = state.climateState.autoCloseWindowsOnRain,
+            onCheckedChange = actions.onToggleAutoCloseWindowsOnRain,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsSwitchRow(
+            label = "老家异味驻车锁（挂 P 档/熄火锁死内循环）",
+            checked = state.climateState.hometownOdorLockRecircInPark,
+            onCheckedChange = actions.onToggleHometownOdorLock,
+            palette = palette,
+        )
+    }
+
+    SettingsSection("车机音频总线与麦克风", palette) {
         SettingsSwitchRow(
             label = "音频焦点管理",
             checked = state.audioFocusEnabled,
@@ -752,36 +974,54 @@ private fun AudioTabContent(
             )
         }
         SectionDivider(palette)
+        SettingsStepValueRow(
+            label = "麦克风增益",
+            valueText = "${state.micGainPercent}%",
+            onMinus = { actions.onMicGainStep(-25) },
+            onPlus = { actions.onMicGainStep(25) },
+            palette = palette,
+        )
+    }
+}
+
+@Composable
+private fun SettingsStepValueRow(
+    label: String,
+    valueText: String,
+    onMinus: () -> Unit,
+    onPlus: () -> Unit,
+    palette: XingruiPalette,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(52.dp)
+            .padding(horizontal = 18.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            label,
+            color = palette.textPrimary,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).padding(end = 10.dp),
+        )
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(52.dp)
-                .padding(horizontal = 18.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            StepChip("−", palette, onMinus)
             Text(
-                "麦克风增益",
+                text = valueText,
                 color = palette.textPrimary,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Medium,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
             )
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                StepChip("−", palette) { actions.onMicGainStep(-25) }
-                Text(
-                    text = "${state.micGainPercent}%",
-                    color = palette.textPrimary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                )
-                StepChip("+", palette) { actions.onMicGainStep(25) }
-            }
+            StepChip("+", palette, onPlus)
         }
     }
 }
@@ -794,7 +1034,7 @@ private fun UpdateTabContent(
     onOpenLogs: () -> Unit,
     onRequestExit: () -> Unit,
 ) {
-    SettingsSection("软件更新（官方 SHA-256 ＋ 5GHz 局域网秒推）", palette) {
+    SettingsSection("免 U 盘软件更新（国内加速 SHA-256 ＋ 5GHz 双码秒推 ＋ 3秒自动重开）", palette) {
         SettingsValueRow(
             label = "当前版本",
             value = "v${state.versionName}",
@@ -804,18 +1044,94 @@ private fun UpdateTabContent(
         )
         SectionDivider(palette)
         SettingsActionRow(
-            label = if (state.lanPushSession != null) "局域网推送服务运行中（点击查看二维码）" else "手机 5GHz 局域网秒推升级",
-            trailing = state.lanPushStatusText.ifBlank { "单次令牌 + 屏幕确认" },
+            label = if (state.lanPushSession != null) "局域网推送服务运行中（点击查看双二维码）" else "手机 5GHz 局域网免 U 盘秒推升级",
+            trailing = state.lanPushStatusText.ifBlank { "免密连 5GHz 码 + 推送码" },
             enabled = true,
             onClick = actions.onStartLanPush,
             palette = palette,
         )
         SectionDivider(palette)
         SettingsActionRow(
-            label = if (state.checkingUpdate) "正在检查 GitHub 官方更新…" else "检查 GitHub 官方更新（强制 SHA-256）",
+            label = if (state.checkingUpdate) "正在检查在线更新（官方+国内镜像）…" else "检查在线更新（国内高速镜像 + 强制 SHA-256）",
             trailing = state.updateStatusText,
             enabled = !state.checkingUpdate,
             onClick = actions.onCheckUpdate,
+            palette = palette,
+        )
+    }
+
+    SettingsSection("60fps 记录仪手机秒看 & 地库四向留证离线寻车", palette) {
+        SettingsActionRow(
+            label = "扫码秒看 60fps 行车记录仪回放与原片下载",
+            trailing = "紧急自动锁存 ${state.cockpit.lockedIncidentCount} 组",
+            enabled = true,
+            onClick = actions.onStartDvrLanQr,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsActionRow(
+            label = "生成地库四向防剐蹭留证 & 离线倒放寻车码",
+            trailing = "一键存相册 / 离线 .html",
+            enabled = true,
+            onClick = actions.onStartParkingGuideQr,
+            palette = palette,
+        )
+    }
+
+    SettingsSection("夜猫子真实油耗日报 & 10,000km 机油保养账本", palette) {
+        SettingsValueRow(
+            label = "最近单次行程小结",
+            value = state.cockpit.latestTripRingSummary,
+            showChevron = false,
+            onClick = null,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsValueRow(
+            label = "夜猫子跨 0 点日报",
+            value = state.cockpit.latestDailyReportSummary,
+            showChevron = false,
+            onClick = null,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(54.dp)
+                .padding(horizontal = 18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = state.cockpit.fuelCalibrationSummary,
+                color = palette.textPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(end = 8.dp),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(30.0 to "+30L标定", 38.0 to "+38L标定", 45.0 to "+45L标定").forEach { (liters, tag) ->
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(palette.segTrack)
+                            .clickable { actions.onCalibrateRefuel(liters) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Text(tag, color = palette.accentBlue, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+        SectionDivider(palette)
+        SettingsActionRow(
+            label = "机油保养倒数（点此登记已完成本次保养）",
+            trailing = state.cockpit.maintenanceSummary,
+            enabled = true,
+            onClick = actions.onRecordMaintenanceDone,
             palette = palette,
         )
     }
@@ -1041,7 +1357,7 @@ private fun DriveModeCaptureRow(
 }
 
 @Composable
-private fun QrCodeView(
+internal fun QrCodeView(
     matrix: QrCodeMatrix.Matrix,
     modifier: Modifier = Modifier,
 ) {

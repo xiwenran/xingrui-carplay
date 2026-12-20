@@ -88,6 +88,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -104,7 +105,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -188,6 +192,7 @@ import com.shilapi.xcertplay.transport.Iap2LocationProvider
 import com.shilapi.xcertplay.transport.UsbDeviceId
 import com.shilapi.xcertplay.xingrui.AppUpdater
 import com.shilapi.xcertplay.xingrui.CarQuickActions
+import com.shilapi.xcertplay.xingrui.QrCodeView
 import com.shilapi.xcertplay.xingrui.VehicleProbeExporter
 import com.shilapi.xcertplay.xingrui.XingruiHomeScreen
 import com.shilapi.xcertplay.xingrui.XingruiPreset
@@ -195,6 +200,10 @@ import com.shilapi.xcertplay.xingrui.XingruiQuickCapsuleOverlay
 import com.shilapi.xcertplay.xingrui.XingruiSettingsActions
 import com.shilapi.xcertplay.xingrui.XingruiSettingsScreen
 import com.shilapi.xcertplay.xingrui.XingruiSettingsState
+import com.shilapi.xcertplay.xingrui.climate.NightEyeShieldOverlay
+import com.shilapi.xcertplay.xingrui.climate.XingruiClimateDrawerSheet
+import com.shilapi.xcertplay.xingrui.cockpit.SteeringLongPressDetector
+import com.shilapi.xcertplay.xingrui.cockpit.XingruiCockpitCoordinator
 import com.shilapi.xcertplay.xingrui.core.CarReturnCoordinator
 import com.shilapi.xcertplay.xingrui.core.LogSanitizer
 import com.shilapi.xcertplay.xingrui.core.SafeBitmapDecoder
@@ -202,9 +211,12 @@ import com.shilapi.xcertplay.xingrui.core.VehiclePowerManager
 import com.shilapi.xcertplay.xingrui.probe.KeyEventProbeRecorder
 import com.shilapi.xcertplay.xingrui.probe.LiveVehicleSignalsMonitor
 import com.shilapi.xcertplay.xingrui.probe.LiveVehicleSignalsSnapshot
+import com.shilapi.xcertplay.xingrui.trip.DynamicIslandBanner
 import com.shilapi.xcertplay.xingrui.update.LanApkInstaller
 import com.shilapi.xcertplay.xingrui.update.LanApkPushController
 import com.shilapi.xcertplay.xingrui.update.LanApkPushServer
+import com.shilapi.xcertplay.xingrui.update.QrCodeMatrix
+import com.shilapi.xcertplay.xingrui.vision.CornerRadarOverlay
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
@@ -593,6 +605,14 @@ class CarPlayHostActivity : ComponentActivity() {
     private var liveSignalsMonitor: LiveVehicleSignalsMonitor? = null
     private var ecarxSteeringReceiver: BroadcastReceiver? = null
     private var xingruiShowQuickExitDialog by mutableStateOf(false)
+    private var xingruiClimateDrawerOpen by mutableStateOf(false)
+    private val steeringLongPressDetector = SteeringLongPressDetector {
+        runOnUiThread {
+            if (!safeAreaEditorActive && !menuOpen) {
+                xingruiClimateDrawerOpen = !xingruiClimateDrawerOpen
+            }
+        }
+    }
     private var xingruiUpdateStatus by mutableStateOf("")
     private var xingruiCheckingUpdate by mutableStateOf(false)
     private var xingruiDownloadingProgress by mutableStateOf<Int?>(null)
@@ -775,6 +795,7 @@ class CarPlayHostActivity : ComponentActivity() {
         XingruiPreset.applyDefaultsIfNeeded(this)
         xingruiAppearanceMode = XingruiPreset.loadAppearanceMode(this)
         xingruiQuickCapsuleEnabled = XingruiPreset.loadQuickCapsuleEnabled(this)
+        XingruiCockpitCoordinator.ensureInitialized(applicationContext)
         registerEcarxSteeringReceiver()
         CarReturnCoordinator.registerHook("ecarx-steering-receiver", order = 30) {
             unregisterEcarxSteeringReceiver()
@@ -1035,6 +1056,15 @@ class CarPlayHostActivity : ComponentActivity() {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         KeyEventProbeRecorder.record(event)
         xingruiLatestKeyText = KeyEventProbeRecorder.latestSummary()
+        val consumedBySteeringLongPress = steeringLongPressDetector.onKeyEvent(
+            action = event.action,
+            keyCode = event.keyCode,
+            repeatCount = event.repeatCount,
+            eventTimeMs = event.eventTime,
+        )
+        if (consumedBySteeringLongPress) {
+            return true
+        }
         return super.dispatchKeyEvent(event)
     }
 
@@ -1137,6 +1167,8 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     private fun handleHostStrSleepCutoff() {
+        xingruiClimateDrawerOpen = false
+        steeringLongPressDetector.reset()
         stopMicrophoneGainTest()
         stopLiveVehicleSignalsMonitor()
         stopVehicleDiagnostics()
@@ -3444,6 +3476,19 @@ class CarPlayHostActivity : ComponentActivity() {
 
     @Composable
     private fun HostOverlay() {
+        val cockpitSnap by XingruiCockpitCoordinator.uiState.collectAsState()
+        val climateSnap by XingruiCockpitCoordinator.climateState.collectAsState()
+
+        // 前台活跃期每 2 秒推进一次舒适车控倒计时（座椅 15min 降档 / 60s 暖风切换 / 10min 后视镜烘干 / 40min 换氧）
+        LaunchedEffect(Unit) {
+            while (true) {
+                kotlinx.coroutines.delay(2_000L)
+                if (VehiclePowerManager.currentState == VehiclePowerManager.PowerState.ACTIVE_FOREGROUND) {
+                    XingruiCockpitCoordinator.tickForeground()
+                }
+            }
+        }
+
         // The home screen stays composed while it fades out over the video already decoding below.
         val homeAlpha = remember { Animatable(if (mainStreamActive) 0f else 1f) }
         LaunchedEffect(mainStreamActive) {
@@ -3459,7 +3504,7 @@ class CarPlayHostActivity : ComponentActivity() {
             when {
                 safeAreaEditorActive -> SafeAreaEditorChrome()
                 menuOpen && xingruiAdvancedSettingsOpen -> SettingsScreen()
-                menuOpen -> XingruiSettingsOverlay(effectiveDark)
+                menuOpen -> XingruiSettingsOverlay(effectiveDark, cockpitSnap, climateSnap)
                 homeVisible -> {
                     XingruiHomeScreen(
                         darkMode = effectiveDark,
@@ -3513,7 +3558,37 @@ class CarPlayHostActivity : ComponentActivity() {
                 }
                 debugLogsEnabled -> StreamingLogOverlay(screenLogs, Modifier.align(Alignment.BottomStart))
             }
-            if (!safeAreaEditorActive && !menuOpen && !homeVisible && xingruiQuickCapsuleEnabled) {
+
+            // 1) 深夜高速极暗柔光护眼蒙层（100% 触摸事件透传）
+            if (!safeAreaEditorActive && !menuOpen) {
+                NightEyeShieldOverlay(
+                    enabled = climateSnap.nightEyeShieldEnabled,
+                    dimPercent = climateSnap.nightEyeShieldDimPercent,
+                )
+            }
+
+            // 2) 橙色四角三级冗余雷达光弧层（0 外层重组，lambda 内延迟读取）
+            if (!safeAreaEditorActive && !menuOpen) {
+                CornerRadarOverlay(
+                    stateProvider = { XingruiCockpitCoordinator.latestRadarSnapshot },
+                )
+            }
+
+            // 3) 顶部苹果灵动岛护车预警胶囊（胎温过热 / 冷车高转 / 12V 低压 / P 档门窗防漏锁 + 一键升齐四窗）
+            if (!safeAreaEditorActive && !menuOpen) {
+                DynamicIslandBanner(
+                    alert = cockpitSnap.activeAlert,
+                    onCloseAllWindows = { XingruiCockpitCoordinator.closeAllWindowsFromAlert() },
+                    onDismiss = { XingruiCockpitCoordinator.dismissActiveAlert() },
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(top = 10.dp),
+                )
+            }
+
+            // 4) 投屏页右上角液态玻璃微胶囊（3s 自动淡化，单击直接滑出全屏舒适车控抽屉）
+            if (!safeAreaEditorActive && !menuOpen && !homeVisible && xingruiQuickCapsuleEnabled && !xingruiClimateDrawerOpen) {
                 XingruiQuickCapsuleOverlay(
                     onOpenSettings = {
                         xingruiAdvancedSettingsOpen = false
@@ -3524,18 +3599,104 @@ class CarPlayHostActivity : ComponentActivity() {
                             Toast.makeText(this@CarPlayHostActivity, "无法回到原车桌面", Toast.LENGTH_SHORT).show()
                         }
                     },
-                    onLaunchCar360 = {
-                        if (!CarQuickActions.launchOriginalCar360(this@CarPlayHostActivity)) {
-                            Toast.makeText(
-                                this@CarPlayHostActivity,
-                                "未找到原车 360 环视应用（OneOSAvmApp / cn.carlinx.avm）",
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                        }
-                    },
+                    onLaunchCar360 = { launchCar360ZeroConflict() },
                     onRequestRestoreExit = { xingruiShowQuickExitDialog = true },
+                    summaryText = climateSnap.formatCapsuleSummary(),
+                    onOpenClimateDrawer = { xingruiClimateDrawerOpen = true },
                 )
             }
+
+            // 5) 苹果液态玻璃全屏滑出舒适车控抽屉（3s 无操作自动收起 + 底部 6 颗快捷跳板胶囊）
+            if (!safeAreaEditorActive && !menuOpen) {
+                XingruiClimateDrawerSheet(
+                    visible = xingruiClimateDrawerOpen,
+                    state = climateSnap,
+                    actions = remember { XingruiCockpitCoordinator.drawerActions() },
+                    onDismiss = { xingruiClimateDrawerOpen = false },
+                    footerBar = {
+                        DrawerQuickJumpRow(
+                            onLaunch360 = {
+                                xingruiClimateDrawerOpen = false
+                                launchCar360ZeroConflict()
+                            },
+                            onOpenDvrQr = {
+                                xingruiClimateDrawerOpen = false
+                                startDvrQrWithToast()
+                            },
+                            onOpenParkQr = {
+                                xingruiClimateDrawerOpen = false
+                                startParkingQrWithToast()
+                            },
+                            onOpenSettings = {
+                                xingruiClimateDrawerOpen = false
+                                xingruiAdvancedSettingsOpen = false
+                                openSettingsMenu()
+                            },
+                            onReturnCarHome = {
+                                xingruiClimateDrawerOpen = false
+                                if (!CarQuickActions.returnToOriginalCarHome(this@CarPlayHostActivity)) {
+                                    Toast.makeText(this@CarPlayHostActivity, "无法回到原车桌面", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onRequestExit = {
+                                xingruiClimateDrawerOpen = false
+                                xingruiShowQuickExitDialog = true
+                            },
+                        )
+                    },
+                )
+            }
+
+            // 投屏态下从抽屉呼出的 60fps 记录仪 / 地库寻车二维码弹窗
+            if (!menuOpen) {
+                val liveDvrUrl = cockpitSnap.dvrGalleryUrl
+                if (liveDvrUrl != null) {
+                    val m = remember(liveDvrUrl) { runCatching { QrCodeMatrix.encode(liveDvrUrl) }.getOrNull() }
+                    AlertDialog(
+                        onDismissRequest = { XingruiCockpitCoordinator.stopDvrLanServer() },
+                        title = { Text("60fps 记录仪手机秒看与原片下载") },
+                        text = {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text("iPhone 相机扫码直连车机 5GHz 零拷贝流：", fontSize = 13.sp)
+                                if (m != null) QrCodeView(matrix = m, modifier = Modifier.size(172.dp))
+                                Text(liveDvrUrl, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { XingruiCockpitCoordinator.stopDvrLanServer() }) {
+                                Text("关闭")
+                            }
+                        },
+                    )
+                }
+                val liveParkUrl = cockpitSnap.parkingGuideUrl
+                if (liveParkUrl != null) {
+                    val m = remember(liveParkUrl) { runCatching { QrCodeMatrix.encode(liveParkUrl) }.getOrNull() }
+                    AlertDialog(
+                        onDismissRequest = { XingruiCockpitCoordinator.stopParkingGuideServer() },
+                        title = { Text("地库四向留证 & 离线倒放寻车卡") },
+                        text = {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text("iPhone 扫码一键存四向留证拼图或离线寻车单文件：", fontSize = 13.sp)
+                                if (m != null) QrCodeView(matrix = m, modifier = Modifier.size(172.dp))
+                                Text(liveParkUrl, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { XingruiCockpitCoordinator.stopParkingGuideServer() }) {
+                                Text("关闭")
+                            }
+                        },
+                    )
+                }
+            }
+
             if (xingruiShowQuickExitDialog) {
                 var pauseOnExit by remember { mutableStateOf(false) }
                 AlertDialog(
@@ -3575,6 +3736,90 @@ class CarPlayHostActivity : ComponentActivity() {
         }
     }
 
+    private fun launchCar360ZeroConflict() {
+        val outcome = XingruiCockpitCoordinator.switchToOriginalCar360(this)
+        if (!outcome.oemLaunched && !CarQuickActions.launchOriginalCar360(this)) {
+            Toast.makeText(
+                this,
+                "未找到原车 360 环视应用（OneOSAvmApp / cn.carlinx.avm）",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+
+    private fun startDvrQrWithToast() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val res = XingruiCockpitCoordinator.startOrGetDvrLanServer(this@CarPlayHostActivity)
+            res.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(
+                        this@CarPlayHostActivity,
+                        LogSanitizer.sanitize(err.message ?: "启动记录仪服务失败"),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+        }
+    }
+
+    private fun startParkingQrWithToast() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val res = XingruiCockpitCoordinator.generateAndStartParkingGuide(this@CarPlayHostActivity)
+            res.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(
+                        this@CarPlayHostActivity,
+                        LogSanitizer.sanitize(err.message ?: "生成地库寻车卡失败"),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun DrawerQuickJumpRow(
+        onLaunch360: () -> Unit,
+        onOpenDvrQr: () -> Unit,
+        onOpenParkQr: () -> Unit,
+        onOpenSettings: () -> Unit,
+        onReturnCarHome: () -> Unit,
+        onRequestExit: () -> Unit,
+    ) {
+        val items = listOf(
+            Triple("原车 360", androidx.compose.ui.graphics.Color(0xFF5AC8FA), onLaunch360),
+            Triple("记录仪码", androidx.compose.ui.graphics.Color(0xFFF5F5F7), onOpenDvrQr),
+            Triple("寻车留证", androidx.compose.ui.graphics.Color(0xFF30D158), onOpenParkQr),
+            Triple("星瑞设置", androidx.compose.ui.graphics.Color(0xFFF5F5F7), onOpenSettings),
+            Triple("原车桌面", androidx.compose.ui.graphics.Color(0xFFF5F5F7), onReturnCarHome),
+            Triple("彻底退出", androidx.compose.ui.graphics.Color(0xFFFF453A), onRequestExit),
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            items.forEach { (label, tint, action) ->
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(38.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(androidx.compose.ui.graphics.Color(0x22FFFFFF))
+                        .clickable(onClick = action),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = label,
+                        color = tint,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+
     private fun needsStoragePermissions(): Boolean {
         if (Build.VERSION.SDK_INT > Build.VERSION_CODES.S_V2 || Process.myUid() == Process.SYSTEM_UID) {
             return false
@@ -3604,7 +3849,11 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun XingruiSettingsOverlay(effectiveDark: Boolean) {
+    private fun XingruiSettingsOverlay(
+        effectiveDark: Boolean,
+        cockpitSnap: com.shilapi.xcertplay.xingrui.cockpit.CockpitUiSnapshot,
+        climateSnap: com.shilapi.xcertplay.xingrui.climate.ClimateCockpitState,
+    ) {
         val size = currentActivitySize()
         val hasSafeArea = size != null && AirPlayPersistence.loadSafeAreaRect(this, size.width, size.height) != null
         var usbConnected by remember { mutableStateOf(false) }
@@ -3613,6 +3862,7 @@ class CarPlayHostActivity : ComponentActivity() {
                 VehicleProbeExporter.detectWritableUsbDir(this@CarPlayHostActivity) != null
             }
         }
+        val drawerActs = remember { XingruiCockpitCoordinator.drawerActions() }
         val state = XingruiSettingsState(
             darkMode = effectiveDark,
             versionName = AppUpdater.currentVersionName(this),
@@ -3652,6 +3902,8 @@ class CarPlayHostActivity : ComponentActivity() {
             memoryLogKb = (sessionLog.bufferedBytes() + 1023) / 1024,
             exportStatusText = xingruiExportStatus,
             logLines = settingsLogSnapshot,
+            cockpit = cockpitSnap,
+            climateState = climateSnap,
         )
         val actions = XingruiSettingsActions(
             onCloseAndApply = {
@@ -3901,6 +4153,72 @@ class CarPlayHostActivity : ComponentActivity() {
             },
             onOpenAdvancedUpstreamSettings = {
                 xingruiAdvancedSettingsOpen = true
+            },
+            onOpenClimateDrawer = {
+                cancelSettingsEdits()
+                xingruiClimateDrawerOpen = true
+            },
+            onToggleNightEyeShield = { enabled ->
+                drawerActs.onToggleNightEyeShield(enabled)
+            },
+            onStepNightEyeShieldDim = { delta ->
+                drawerActs.onSetNightEyeShieldDimPercent(climateSnap.nightEyeShieldDimPercent + delta)
+            },
+            onToggleBoomEnabled = { enabled ->
+                XingruiCockpitCoordinator.updateBoomConfig { it.copy(enabled = enabled) }
+            },
+            onSelectBoomPreset = { preset ->
+                XingruiCockpitCoordinator.selectBoomPreset(preset)
+            },
+            onStepBoomGain = { delta ->
+                XingruiCockpitCoordinator.updateBoomConfig { it.copy(gainLinear = it.gainLinear + delta) }
+            },
+            onStepBoomWidth = { delta ->
+                XingruiCockpitCoordinator.updateBoomConfig { it.copy(stereoWidth = it.stereoWidth + delta) }
+            },
+            onStepBoomBass = { delta ->
+                XingruiCockpitCoordinator.updateBoomConfig { it.copy(bassBoostDb = it.bassBoostDb + delta) }
+            },
+            onToggleReverseDuck = { enabled ->
+                XingruiCockpitCoordinator.setReverseDuckEnabled(enabled)
+            },
+            onToggleCallFanReduce = { enabled ->
+                XingruiCockpitCoordinator.setCallFanReduceEnabled(enabled)
+            },
+            onToggleAutoRestoreDriveMode = { enabled ->
+                drawerActs.onToggleAutoRestoreDriveMode(enabled)
+            },
+            onToggleAutoCloseWindowsOnRain = { enabled ->
+                drawerActs.onToggleAutoCloseWindowsOnRain(enabled)
+            },
+            onToggleHometownOdorLock = { enabled ->
+                drawerActs.onToggleHometownOdorLock(enabled)
+            },
+            onStartDvrLanQr = { startDvrQrWithToast() },
+            onStopDvrLanQr = { XingruiCockpitCoordinator.stopDvrLanServer() },
+            onStartParkingGuideQr = { startParkingQrWithToast() },
+            onStopParkingGuideQr = { XingruiCockpitCoordinator.stopParkingGuideServer() },
+            onCalibrateRefuel = { liters ->
+                XingruiCockpitCoordinator.calibrateRefuelLiters(liters)
+                    .onSuccess { msg -> Toast.makeText(this@CarPlayHostActivity, msg, Toast.LENGTH_SHORT).show() }
+                    .onFailure { err ->
+                        Toast.makeText(
+                            this@CarPlayHostActivity,
+                            LogSanitizer.sanitize(err.message ?: "标定失败"),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+            },
+            onRecordMaintenanceDone = {
+                XingruiCockpitCoordinator.recordMaintenanceCompleted()
+                    .onSuccess { msg -> Toast.makeText(this@CarPlayHostActivity, msg, Toast.LENGTH_SHORT).show() }
+                    .onFailure { err ->
+                        Toast.makeText(
+                            this@CarPlayHostActivity,
+                            LogSanitizer.sanitize(err.message ?: "登记失败"),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
             },
         )
         XingruiSettingsScreen(state = state, actions = actions)
@@ -5573,6 +5891,7 @@ private object CarPlayBackgroundSession {
             clear()
         }
         runCatching { LanApkPushController.stop() }
+        runCatching { XingruiCockpitCoordinator.performStrSleepShutdown() }
         runCatching { oldAudioFocus?.forceAbandon() }
         runCatching { oldController?.emergencyPowerOff() }
         if (appCtx != null) {
