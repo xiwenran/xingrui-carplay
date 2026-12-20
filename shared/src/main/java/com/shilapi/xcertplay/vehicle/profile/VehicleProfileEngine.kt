@@ -1,5 +1,6 @@
 package com.shilapi.xcertplay.vehicle.profile
 
+import com.shilapi.xcertplay.transport.Iap2VehicleStatus
 import com.shilapi.xcertplay.transport.VehicleSpeedReading
 import com.shilapi.xcertplay.transport.VehicleSpeedSource
 import com.shilapi.xcertplay.transport.VehicleStatusProvider
