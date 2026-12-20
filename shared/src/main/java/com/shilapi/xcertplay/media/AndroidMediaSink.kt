@@ -1187,6 +1187,7 @@ private class AudioRenderer(
             applyFadeIn(data, offset, length)
             fadeApplied = true
         }
+        AudioDspHook.processInPlace(data, offset, length, format.sampleRate, if (format.channels >= 2) 2 else 1, format.audioType)
         var written = 0
         while (written < length && running) {
             val writeLength = if (playbackStarted) {

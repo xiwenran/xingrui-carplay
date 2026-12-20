@@ -10,9 +10,25 @@ android {
     compileSdk {
         version = release(37)
     }
+    ndkVersion = "28.2.13676358"
 
     defaultConfig {
         minSdk = 28
+        ndk {
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
+        externalNativeBuild {
+            cmake {
+                cppFlags += listOf("-std=c++17", "-O3", "-fno-exceptions", "-fno-rtti")
+                arguments += listOf("-DANDROID_STL=c++_static")
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+        }
     }
 
     compileOptions {
