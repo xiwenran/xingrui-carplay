@@ -519,8 +519,8 @@ object VehicleProbeExporter {
 
         if (!memoryRingLogSnapshot.isNullOrBlank()) {
             appendLine()
-            appendLine("[12. 512 KB 内存环形日志快照（最近 120 行）]")
-            val tail = memoryRingLogSnapshot.trimEnd('\n').split('\n').takeLast(120).joinToString("\n")
+            appendLine("[12. 512 KB 内存环形日志快照（最近 240 行）]")
+            val tail = memoryRingLogSnapshot.trimEnd('\n').split('\n').takeLast(240).joinToString("\n")
             appendLine(tail)
         }
     }

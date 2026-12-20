@@ -45,6 +45,7 @@ import com.shilapi.xcertplay.network.CarPlayBonjour
 import com.shilapi.xcertplay.network.CarPlayVpnService
 import com.shilapi.xcertplay.network.LocalOnlyHotspotManager
 import com.shilapi.xcertplay.network.ManualHotspotManager
+import com.shilapi.xcertplay.network.System5GhzSoftApManager
 import com.shilapi.xcertplay.network.WifiP2pGroupManager
 import com.shilapi.xcertplay.network.WirelessHotspotInfo
 import com.shilapi.xcertplay.network.WirelessHotspotManager
@@ -1582,8 +1583,12 @@ class CarPlayController(
         } else {
             config.wirelessHotspotMode
         }
-        val manager: WirelessHotspotManager = when (hotspotMode) {
-            WirelessHotspotMode.WIFI_P2P ->
+        val useSystem5GhzSoftAp = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            hotspotMode == WirelessHotspotMode.LOCAL_ONLY_HOTSPOT &&
+            android.os.Process.myUid() == android.os.Process.SYSTEM_UID
+        val manager: WirelessHotspotManager = when {
+            useSystem5GhzSoftAp -> System5GhzSoftApManager(appContext) { debugLog(it) }
+            hotspotMode == WirelessHotspotMode.WIFI_P2P ->
                 mfiCertificateWifiP2pCredentials(mfi.readCertificate()).let { credentials ->
                     WifiP2pGroupManager(
                         context = appContext,
@@ -1591,8 +1596,8 @@ class CarPlayController(
                         passphrase = credentials.passphrase,
                     )
                 }
-            WirelessHotspotMode.LOCAL_ONLY_HOTSPOT -> LocalOnlyHotspotManager(appContext)
-            WirelessHotspotMode.MANUAL -> ManualHotspotManager(
+            hotspotMode == WirelessHotspotMode.LOCAL_ONLY_HOTSPOT -> LocalOnlyHotspotManager(appContext)
+            else -> ManualHotspotManager(
                 context = appContext,
                 ssid = config.manualHotspotSsid
                     ?: throw IOException("Manual hotspot SSID is not configured"),
@@ -1613,6 +1618,22 @@ class CarPlayController(
         } catch (failure: Exception) {
             if (hotspot === manager) hotspot = null
             closeBestEffort(hotspotMode.name) { manager.close() }
+            if (useSystem5GhzSoftAp && !closed && generation == wirelessGeneration.get()) {
+                debugLog("System 5GHz SoftAP unavailable (${failure.message}); falling back to LocalOnlyHotspot")
+                val fallback = LocalOnlyHotspotManager(appContext)
+                hotspot = fallback
+                return try {
+                    fallback.start(timeoutMillis)
+                } catch (fbErr: Exception) {
+                    if (hotspot === fallback) hotspot = null
+                    closeBestEffort("LocalOnlyHotspot fallback") { fallback.close() }
+                    throw IOException(
+                        "Could not establish 5GHz SoftAP or LocalOnlyHotspot: " +
+                            (fbErr.message ?: fbErr.javaClass.simpleName),
+                        fbErr,
+                    )
+                }
+            }
             if (isStaleWirelessRun(generation)) throw failure
             throw IOException(
                 "Could not establish ${hotspotMode.name} hotspot: " +

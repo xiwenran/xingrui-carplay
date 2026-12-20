@@ -7,9 +7,21 @@
          use its API 29+ automotive hardware or renderer components. -->
     <uses-sdk tools:overrideLibrary="androidx.car.app.automotive" />
 
-    <!-- Signature-level Wi-Fi AP read access when signed with AOSP platform key on IHU623G. -->
+    <!-- Signature-level Wi-Fi AP & installer permissions when signed with AOSP platform key on IHU623G. -->
     <uses-permission
         android:name="android.permission.OVERRIDE_WIFI_CONFIG"
+        tools:ignore="ProtectedPermissions" />
+    <uses-permission
+        android:name="android.permission.TETHER_PRIVILEGED"
+        tools:ignore="ProtectedPermissions" />
+    <uses-permission
+        android:name="android.permission.CONNECTIVITY_INTERNAL"
+        tools:ignore="ProtectedPermissions" />
+    <uses-permission
+        android:name="android.permission.WRITE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
+    <uses-permission
+        android:name="android.permission.INSTALL_PACKAGES"
         tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
 

@@ -53,6 +53,11 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
         }
         require(timeoutMillis > 0) { "timeoutMillis must be positive" }
 
+        val elapsedSinceCloseMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - lastClosedAtNanos)
+        if (lastClosedAtNanos > 0L && elapsedSinceCloseMs in 0 until RESTART_COOLDOWN_MILLIS) {
+            runCatching { Thread.sleep(RESTART_COOLDOWN_MILLIS - elapsedSinceCloseMs) }
+        }
+
         val attempt = StartAttempt()
         synchronized(stateLock) {
             check(!closed) { "LocalOnlyHotspotManager is closed" }
@@ -131,7 +136,10 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
         }
 
         releaseMulticastLock(activeMulticastLock)
-        activeReservation?.close()
+        if (activeReservation != null) {
+            activeReservation.close()
+            lastClosedAtNanos = System.nanoTime()
+        }
         activeCallbackThread?.quitSafely()
     }
 
@@ -462,21 +470,24 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
         Collections.list(inetAddresses).any { it is Inet6Address && it.isLinkLocalAddress }
 
     private fun NetworkInterface.hotspotAddress(): InetAddress? {
-        var ipv4: InetAddress? = null
+        var ipv6: Inet6Address? = null
         for (address in Collections.list(inetAddresses)) {
-            if (address is Inet6Address && address.isLinkLocalAddress) {
-                if (address.scopeId == index) return address
-                try {
-                    return Inet6Address.getByAddress(null, address.address, this)
-                } catch (_: UnknownHostException) {
-                    continue
+            if (address is Inet4Address && !address.isLoopbackAddress && !address.isLinkLocalAddress) {
+                return address
+            }
+            if (address is Inet6Address && address.isLinkLocalAddress && ipv6 == null) {
+                ipv6 = if (address.scopeId == index) {
+                    address
+                } else {
+                    try {
+                        Inet6Address.getByAddress(null, address.address, this)
+                    } catch (_: UnknownHostException) {
+                        null
+                    }
                 }
             }
-            if (address is Inet4Address && !address.isLoopbackAddress && ipv4 == null) {
-                ipv4 = address
-            }
         }
-        return ipv4
+        return ipv6
     }
 
     private fun ensureStartActive(attempt: StartAttempt) {
@@ -683,6 +694,10 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
     private companion object {
         const val MULTICAST_LOCK_TAG = "xcertplay-local-only-hotspot-mdns"
         const val NANOS_PER_MILLISECOND = 1_000_000L
+        const val RESTART_COOLDOWN_MILLIS = 800L
         val INTERFACE_POLL_NANOS: Long = TimeUnit.MILLISECONDS.toNanos(100)
+
+        @Volatile
+        var lastClosedAtNanos: Long = 0L
     }
 }
