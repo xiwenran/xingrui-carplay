@@ -118,23 +118,6 @@ class CarPropertyVehicleProvider(
         }
         toUnregister.forEach { store.unregisterCallback(it) }
 
-        if (toPrime.isNotEmpty() && backendConnected) {
-            // 连接就绪后仅对未拉过首帧的属性做单次拉取，随后交由 VHAL 事件回调驱动，零 200ms 轮询。
-            store.refresh(
-                ids = toPrime,
-                onChangeIds = setOf(
-                    VehicleTelemetrySnapshot.STANDARD_GEAR,
-                    VehicleTelemetrySnapshot.STANDARD_OUTSIDE_TEMPERATURE,
-                ),
-            )
-            // 将首帧结果同步喂给死区过滤器建立初始基线
-            val snap = store.snapshot()
-            toPrime.forEach { propId ->
-                val reading = snap.readings[propId] ?: return@forEach
-                val rule = ruleForProperty(propId)
-                deadband.shouldEmit(propId, 0, reading.value, 0, now(), rule)
-            }
-        }
         if (store.supportsCallbacks && backendConnected) {
             toRegister.forEach { propId ->
                 val isGear = propId == VehicleTelemetrySnapshot.STANDARD_GEAR
@@ -150,6 +133,22 @@ class CarPropertyVehicleProvider(
                 ) {
                     notifySampleReady()
                 }
+            }
+        }
+        if (toPrime.isNotEmpty() && backendConnected) {
+            // 先挂回调再拉首帧：避免首帧与回调之间的时间窗漏事件，且确保 await 返回时回调已就绪。
+            store.refresh(
+                ids = toPrime,
+                onChangeIds = setOf(
+                    VehicleTelemetrySnapshot.STANDARD_GEAR,
+                    VehicleTelemetrySnapshot.STANDARD_OUTSIDE_TEMPERATURE,
+                ),
+            )
+            val snap = store.snapshot()
+            toPrime.forEach { propId ->
+                val reading = snap.readings[propId] ?: return@forEach
+                val rule = ruleForProperty(propId)
+                deadband.shouldEmit(propId, 0, reading.value, 0, now(), rule)
             }
         }
         notifySampleReady()
