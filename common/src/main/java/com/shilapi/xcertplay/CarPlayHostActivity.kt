@@ -195,6 +195,8 @@ import com.shilapi.xcertplay.xingrui.AppUpdater
 import com.shilapi.xcertplay.xingrui.CarQuickActions
 import com.shilapi.xcertplay.xingrui.QrCodeView
 import com.shilapi.xcertplay.xingrui.VehicleProbeExporter
+import com.shilapi.xcertplay.orchestration.PairedIphoneRegistry
+import com.shilapi.xcertplay.xingrui.PairedIphoneQuickSwitchRow
 import com.shilapi.xcertplay.xingrui.XingruiHomeScreen
 import com.shilapi.xcertplay.xingrui.XingruiPreset
 import com.shilapi.xcertplay.xingrui.XingruiQuickCapsuleOverlay
@@ -203,6 +205,9 @@ import com.shilapi.xcertplay.xingrui.XingruiSettingsScreen
 import com.shilapi.xcertplay.xingrui.XingruiSettingsState
 import com.shilapi.xcertplay.xingrui.climate.NightEyeShieldOverlay
 import com.shilapi.xcertplay.xingrui.climate.XingruiClimateDrawerSheet
+import com.shilapi.xcertplay.xingrui.debug.XingruiEmulatorDetector
+import com.shilapi.xcertplay.xingrui.debug.XingruiEmulatorMockBar
+import com.shilapi.xcertplay.xingrui.debug.XingruiMockCarPlayStreamBackdrop
 import com.shilapi.xcertplay.xingrui.cockpit.SteeringLongPressDetector
 import com.shilapi.xcertplay.xingrui.cockpit.XingruiCockpitCoordinator
 import com.shilapi.xcertplay.xingrui.core.CarReturnCoordinator
@@ -241,6 +246,48 @@ class CarPlayHostActivity : ComponentActivity() {
         val safeAreaSize: DisplaySize?,
         val safeAreaRect: SafeAreaRect?,
         val customIconBytes: ByteArray?,
+    )
+
+    /** 仅当以下影响 AirPlay / iAP2 / 热点 / 画面几何的参数发生变化时，退出设置才需要重建握手。 */
+    private data class ConnectionNegotiationSnapshot(
+        val displayScaleTenths: Int,
+        val widthPhysicalMm: Int,
+        val physicalSizeBasis: String,
+        val fps: Int,
+        val hevcEnabled: Boolean,
+        val hevcSoftwareDecoderEnabled: Boolean,
+        val rightHandDrive: Boolean,
+        val hideTopBar: Boolean,
+        val hideBottomBar: Boolean,
+        val safeAreaDrawOutside: Boolean,
+        val safeAreaRect: SafeAreaRect?,
+        val wirelessEnabled: Boolean,
+        val wirelessHotspotMode: WirelessHotspotMode,
+        val wifiHighPerformanceEnabled: Boolean,
+        val manualHotspotSsid: String,
+        val manualHotspotPassphrase: String,
+        val manualHotspotBand: ManualHotspotBand,
+        val manualHotspotChannel: Int,
+        val manualHotspotSecurity: ManualHotspotSecurity,
+        val mfiTarget: MfiTarget,
+        val mfiI2cPath: String,
+        val remoteMfiServer: String,
+        val remoteMfiToken: String,
+        val localMfiCertificateUri: String,
+        val localMfiPrivateKeyUri: String,
+        val locationReportingEnabled: Boolean,
+        val audioQuality: AudioQualitySettings,
+        val advancedAudioChannelMapping: Boolean,
+        val mainMediaAudioBufferDurationMs: Int,
+        val microphoneGainPercent: Int,
+        val manufacturer: String,
+        val model: String,
+        val oemLabel: String,
+        val mainWebDisplay: CarPlayWebDisplayConfig,
+        val clusterWebDisplay: CarPlayWebDisplayConfig,
+        val vehicleProfileJson: String,
+        val vehicleDataSourceId: String,
+        val preferredIphoneMac: String?,
     )
 
     private lateinit var airPlayIdentity: AirPlayIdentity
@@ -426,6 +473,7 @@ class CarPlayHostActivity : ComponentActivity() {
     private var gestureOverlay: View? = null
     private var mfiError by mutableStateOf<String?>(null)
     private var settingsBaseline: SettingsBaseline? = null
+    private var settingsNegotiationSnapshot: ConnectionNegotiationSnapshot? = null
     private var microphoneLevelMonitor: MicrophoneLevelMonitor? = null
     private var microphoneGainTestAfterPermission = false
     private var micTestRunning by mutableStateOf(false)
@@ -628,6 +676,11 @@ class CarPlayHostActivity : ComponentActivity() {
     private var xingruiLatestKeyText by mutableStateOf(KeyEventProbeRecorder.latestSummary())
     private var xingruiShowHomeExitDialog by mutableStateOf(false)
     private var xingruiExportStatus by mutableStateOf("")
+    private var xingruiPairedPhones by mutableStateOf<List<PairedIphoneRegistry.PairedIphoneItem>>(emptyList())
+    private var xingruiEmulatorMockStreaming by mutableStateOf(false)
+    private val isRunningOnDesktopEmulator: Boolean by lazy {
+        XingruiEmulatorDetector.isRunningOnDesktopEmulator()
+    }
     private var storagePermissionAttempted = false
     private var awaitingStoragePermission = false
     private var wirelessPermissionFallbackAllowed = false
@@ -2814,30 +2867,90 @@ class CarPlayHostActivity : ComponentActivity() {
         }
     }
 
+    private fun refreshPairedIphonesList() {
+        xingruiPairedPhones = runCatching {
+            PairedIphoneRegistry.listPairedIphonesForUi(this)
+        }.getOrDefault(emptyList())
+    }
+
+    private fun switchTargetIphone(item: PairedIphoneRegistry.PairedIphoneItem) {
+        PairedIphoneRegistry.setPreferredAddress(this, item.address)
+        refreshPairedIphonesList()
+        Toast.makeText(this, "已设为首选：${item.displayName}，正在切换连接…", Toast.LENGTH_SHORT).show()
+        if (isRunningOnDesktopEmulator && controller == null) {
+            return
+        }
+        if (menuOpen) {
+            // 在设置页内点击切换手机：保存当前设置并立即以新首选手机重连
+            saveSettingsAndReconnect(forceReconnect = true)
+        } else {
+            reconnectExhausted = false
+            reconnectAttempts = 0
+            reconnectScheduled = false
+            if (controller != null) {
+                restartCarPlay("切换连接至 ${item.displayName}")
+            } else {
+                forceReconnectManually()
+            }
+        }
+    }
+
+    private fun captureNegotiationSnapshot(): ConnectionNegotiationSnapshot {
+        val size = currentActivitySize()
+        return ConnectionNegotiationSnapshot(
+            displayScaleTenths = displayScaleTenths,
+            widthPhysicalMm = widthPhysicalMm,
+            physicalSizeBasis = physicalSizeBasis.name,
+            fps = fps,
+            hevcEnabled = hevcEnabled,
+            hevcSoftwareDecoderEnabled = hevcSoftwareDecoderEnabled,
+            rightHandDrive = rightHandDrive,
+            hideTopBar = hideTopBar,
+            hideBottomBar = hideBottomBar,
+            safeAreaDrawOutside = safeAreaDrawOutside,
+            safeAreaRect = size?.let { AirPlayPersistence.loadSafeAreaRect(this, it.width, it.height) },
+            wirelessEnabled = wirelessEnabled,
+            wirelessHotspotMode = wirelessHotspotMode,
+            wifiHighPerformanceEnabled = wifiHighPerformanceEnabled,
+            manualHotspotSsid = manualHotspotSsid,
+            manualHotspotPassphrase = manualHotspotPassphrase,
+            manualHotspotBand = manualHotspotBand,
+            manualHotspotChannel = manualHotspotChannel,
+            manualHotspotSecurity = manualHotspotSecurity,
+            mfiTarget = mfiTarget,
+            mfiI2cPath = mfiI2cPath,
+            remoteMfiServer = remoteMfiServer,
+            remoteMfiToken = remoteMfiToken,
+            localMfiCertificateUri = localMfiCertificateUri,
+            localMfiPrivateKeyUri = localMfiPrivateKeyUri,
+            locationReportingEnabled = locationReportingEnabled,
+            audioQuality = audioQuality,
+            advancedAudioChannelMapping = advancedAudioChannelMapping,
+            mainMediaAudioBufferDurationMs = mainMediaAudioBufferDurationMs,
+            microphoneGainPercent = microphoneGainPercent,
+            manufacturer = manufacturer,
+            model = model,
+            oemLabel = oemLabel,
+            mainWebDisplay = mainWebDisplay,
+            clusterWebDisplay = clusterWebDisplay,
+            vehicleProfileJson = vehicleProfileJson,
+            vehicleDataSourceId = vehicleDataConfig.sourceId,
+            preferredIphoneMac = PairedIphoneRegistry.getPreferredAddress(this),
+        )
+    }
+
     private fun openSettingsMenu() {
         if (menuOpen || shuttingDown.get()) return
         updateVehicleDataStatus()
         lastVehicleDataDiagnostics = vehicleDataStatusText
         stopMicrophoneGainTest()
+        refreshPairedIphonesList()
         settingsBaseline = captureSettingsBaseline()
+        settingsNegotiationSnapshot = captureNegotiationSnapshot()
         menuOpen = true
         updateVehicleDataStatus()
-        handshakeResetInProgress = true
-        startAfterHandshakeReset = false
-        reconnectScheduled = false
-        reconnectAttempts = 0
-        reconnectExhausted = false
-        hotspotStatus = HotspotStatus(state = if (wirelessEnabled) "stopped" else "off")
-        val generation = ++restartGeneration
+        // 仅释放屏幕残留触点并隐藏底层手势透传层，保持正在运行的 CarPlay 无线视频与音乐会话 100% 存活！
         controller?.sendTouch(emptyList())
-        val oldController = controller
-        val oldSink = sink
-        CarPlayBackgroundSession.clear(oldController)
-        controller = null
-        viewAreas = null
-        sink = null
-        activeScreenStreamTypes.clear()
-        setConnectionStage("Reconnecting after settings")
         gestureOverlay?.visibility = View.GONE
         settingsCategory = null
         audioQualityOpen = false
@@ -2855,33 +2968,11 @@ class CarPlayHostActivity : ComponentActivity() {
         updateDebugOverlays()
         settingsLogSnapshot = captureSettingsLogSnapshot()
         startLiveVehicleSignalsMonitor()
-        clearScreenLogs()
-        appendLog("Settings opened; CarPlay handshake reset")
+        appendLog("Settings opened (active CarPlay session preserved)")
         updateResolutionMenu()
-        teardownExecutor.execute {
-            try {
-                oldController?.close()
-                oldController?.awaitClosed(CONTROLLER_CLOSE_TIMEOUT_MILLIS)
-            } finally {
-                try {
-                    oldSink?.close()
-                } finally {
-                    runOnUiThread {
-                        if (shuttingDown.get() || generation != restartGeneration) {
-                            return@runOnUiThread
-                        }
-                        handshakeResetInProgress = false
-                        if (!menuOpen && startAfterHandshakeReset) {
-                            startAfterHandshakeReset = false
-                            maybeStartCarPlay()
-                        }
-                    }
-                }
-            }
-        }
     }
 
-    private fun saveSettingsAndReconnect() {
+    private fun saveSettingsAndReconnect(forceReconnect: Boolean = false) {
         if (!menuOpen) return
         if (!validateMfiSettings()) return
         if (!validateManualHotspotSettings()) return
@@ -2889,8 +2980,10 @@ class CarPlayHostActivity : ComponentActivity() {
         VehicleProfileRepository(this).save(VehicleProfileRepository.Selection(vehicleProfileJson, vehicleProfileSource))
         stopVehicleDiagnostics()
         persistMenuSettings()
+        val negotiationChanged = forceReconnect || (captureNegotiationSnapshot() != settingsNegotiationSnapshot)
         settingsBaseline = null
-        finishSettingsMenu("Settings saved")
+        settingsNegotiationSnapshot = null
+        finishSettingsMenu("Settings saved", reconnectRequired = negotiationChanged)
     }
 
     private fun cancelSettingsEdits() {
@@ -2898,10 +2991,11 @@ class CarPlayHostActivity : ComponentActivity() {
         stopVehicleDiagnostics()
         loadVehicleProfile()
         restoreSettingsBaseline()
-        finishSettingsMenu("Settings changes discarded")
+        settingsNegotiationSnapshot = null
+        finishSettingsMenu("Settings changes discarded", reconnectRequired = false)
     }
 
-    private fun finishSettingsMenu(prefix: String) {
+    private fun finishSettingsMenu(prefix: String, reconnectRequired: Boolean) {
         if (!menuOpen) return
         stopLiveVehicleSignalsMonitor()
         stopLanPushServerUi()
@@ -2918,6 +3012,11 @@ class CarPlayHostActivity : ComponentActivity() {
         syncAirPlayDarkMode()
         updateWebDisplayPreviews()
         updateDebugOverlays()
+        refreshPairedIphonesList()
+        if (controller != null && !reconnectRequired) {
+            appendLog("$prefix; resumed active CarPlay session without disconnect")
+            return
+        }
         clearScreenLogs()
         appendLog(
             "$prefix; starting a fresh handshake at " +
@@ -2928,6 +3027,8 @@ class CarPlayHostActivity : ComponentActivity() {
         )
         if (handshakeResetInProgress) {
             startAfterHandshakeReset = true
+        } else if (controller != null) {
+            restartCarPlay("连接或画面设置已更新，正在重新握手")
         } else {
             maybeStartCarPlay()
         }
@@ -3217,6 +3318,8 @@ class CarPlayHostActivity : ComponentActivity() {
 
     /** Re-derives what the overlay shows; the Compose layer reads the state set here. */
     private fun updateDebugOverlays() {
+        AirPlaySession.verboseTraceEnabled = debugLogsEnabled
+        com.shilapi.xcertplay.iap2.session.Iap2Session.verboseFrameTraceEnabled = debugLogsEnabled
         if (SCREEN_TYPE_MAIN !in activeScreenStreamTypes) {
             mainHandler.removeCallbacks(revealMainStream)
             mainStreamReadyAt = 0L
@@ -3494,21 +3597,28 @@ class CarPlayHostActivity : ComponentActivity() {
         }
 
         // The home screen stays composed while it fades out over the video already decoding below.
-        val homeAlpha = remember { Animatable(if (mainStreamActive) 0f else 1f) }
-        LaunchedEffect(mainStreamActive) {
-            if (mainStreamActive) {
+        val effectiveStreamActive = mainStreamActive || (isRunningOnDesktopEmulator && xingruiEmulatorMockStreaming)
+        val homeAlpha = remember { Animatable(if (effectiveStreamActive) 0f else 1f) }
+        LaunchedEffect(effectiveStreamActive) {
+            if (effectiveStreamActive) {
                 homeAlpha.animateTo(0f, tween(STREAM_REVEAL_FADE_MILLIS, easing = LinearEasing))
             } else {
                 homeAlpha.snapTo(1f)
             }
         }
-        val homeVisible = !mainStreamActive || homeAlpha.targetValue != 0f || homeAlpha.isRunning
+        LaunchedEffect(connectionStatus, menuOpen, xingruiClimateDrawerOpen) {
+            refreshPairedIphonesList()
+        }
+        val homeVisible = !effectiveStreamActive || homeAlpha.targetValue != 0f || homeAlpha.isRunning
         Box(Modifier.fillMaxSize()) {
             val effectiveDark = effectiveDarkMode()
+            if (isRunningOnDesktopEmulator && xingruiEmulatorMockStreaming) {
+                XingruiMockCarPlayStreamBackdrop()
+            }
             when {
                 safeAreaEditorActive -> SafeAreaEditorChrome()
                 menuOpen && xingruiAdvancedSettingsOpen -> SettingsScreen()
-                menuOpen -> XingruiSettingsOverlay(effectiveDark, cockpitSnap, climateSnap)
+                menuOpen -> XingruiSettingsOverlay(effectiveDark, cockpitSnap, climateSnap, effectiveStreamActive)
                 homeVisible -> {
                     XingruiHomeScreen(
                         darkMode = effectiveDark,
@@ -3522,6 +3632,10 @@ class CarPlayHostActivity : ComponentActivity() {
                         },
                         onOneClickRestoreExit = { xingruiShowHomeExitDialog = true },
                         modifier = Modifier.graphicsLayer { alpha = homeAlpha.value },
+                        climateSummaryText = climateSnap.formatCapsuleSummary(),
+                        onOpenClimateDrawer = { xingruiClimateDrawerOpen = true },
+                        pairedPhones = xingruiPairedPhones,
+                        onSelectPairedPhone = { item -> switchTargetIphone(item) },
                     )
                     if (xingruiShowHomeExitDialog) {
                         var pauseOnExit by remember { mutableStateOf(false) }
@@ -3582,7 +3696,7 @@ class CarPlayHostActivity : ComponentActivity() {
             // 2.5) 挂 R 倒车挡且在主画面时叠加 2800mm 轴距三层物理冗余动态倒车轨迹线（信号超时 >300ms 自动熔断静态安全走廊）
             if (!safeAreaEditorActive && !menuOpen && cockpitSnap.isInReverseGear) {
                 AckermannTrajectoryOverlay(
-                    signalProvider = { XingruiCockpitCoordinator.latestSteeringSignal },
+                    signalProvider = { XingruiCockpitCoordinator.currentSteeringSignal() },
                 )
             }
 
@@ -3618,13 +3732,27 @@ class CarPlayHostActivity : ComponentActivity() {
                 )
             }
 
-            // 5) 苹果液态玻璃全屏滑出舒适车控抽屉（3s 无操作自动收起 + 底部 6 颗快捷跳板胶囊）
+            // 5) 苹果液态玻璃全屏滑出舒适车控抽屉（3s 无操作自动收起 + 顶栏手机快切 + 底部 6 颗快捷跳板胶囊）
             if (!safeAreaEditorActive && !menuOpen) {
                 XingruiClimateDrawerSheet(
                     visible = xingruiClimateDrawerOpen,
                     state = climateSnap,
                     actions = remember { XingruiCockpitCoordinator.drawerActions() },
                     onDismiss = { xingruiClimateDrawerOpen = false },
+                    pairedPhonesHeader = if (xingruiPairedPhones.isNotEmpty()) {
+                        {
+                            PairedIphoneQuickSwitchRow(
+                                phones = xingruiPairedPhones,
+                                darkMode = true,
+                                onSelectPhone = { item ->
+                                    xingruiClimateDrawerOpen = false
+                                    switchTargetIphone(item)
+                                },
+                            )
+                        }
+                    } else {
+                        null
+                    },
                     footerBar = {
                         DrawerQuickJumpRow(
                             onLaunch360 = {
@@ -3656,6 +3784,21 @@ class CarPlayHostActivity : ComponentActivity() {
                             },
                         )
                     },
+                )
+            }
+
+            // 桌面虚拟车机专用实况信号联调台（严格硬件双重门禁，真车 IHU623G 物理级 0 挂载；设置页或车控抽屉展开时自动让位）
+            if (isRunningOnDesktopEmulator && !safeAreaEditorActive && !menuOpen && !xingruiClimateDrawerOpen) {
+                XingruiEmulatorMockBar(
+                    mockStreaming = xingruiEmulatorMockStreaming,
+                    onToggleMockStreaming = { xingruiEmulatorMockStreaming = !xingruiEmulatorMockStreaming },
+                    drawerOpen = xingruiClimateDrawerOpen,
+                    onToggleDrawer = {
+                        if (menuOpen) cancelSettingsEdits()
+                        xingruiClimateDrawerOpen = !xingruiClimateDrawerOpen
+                    },
+                    onRefreshPairedPhones = { refreshPairedIphonesList() },
+                    modifier = Modifier.align(Alignment.BottomStart),
                 )
             }
 
@@ -3865,6 +4008,7 @@ class CarPlayHostActivity : ComponentActivity() {
         effectiveDark: Boolean,
         cockpitSnap: com.shilapi.xcertplay.xingrui.cockpit.CockpitUiSnapshot,
         climateSnap: com.shilapi.xcertplay.xingrui.climate.ClimateCockpitState,
+        isStreamingNow: Boolean = false,
     ) {
         val size = currentActivitySize()
         val hasSafeArea = size != null && AirPlayPersistence.loadSafeAreaRect(this, size.width, size.height) != null
@@ -3916,6 +4060,8 @@ class CarPlayHostActivity : ComponentActivity() {
             logLines = settingsLogSnapshot,
             cockpit = cockpitSnap,
             climateState = climateSnap,
+            pairedPhones = xingruiPairedPhones,
+            isStreamingNow = isStreamingNow,
         )
         val actions = XingruiSettingsActions(
             onCloseAndApply = {
@@ -4167,8 +4313,13 @@ class CarPlayHostActivity : ComponentActivity() {
                 xingruiAdvancedSettingsOpen = true
             },
             onOpenClimateDrawer = {
-                cancelSettingsEdits()
-                xingruiClimateDrawerOpen = true
+                saveSettingsAndReconnect()
+                if (!menuOpen) {
+                    xingruiClimateDrawerOpen = true
+                }
+            },
+            onSelectPairedPhone = { item ->
+                switchTargetIphone(item)
             },
             onToggleNightEyeShield = { enabled ->
                 drawerActs.onToggleNightEyeShield(enabled)

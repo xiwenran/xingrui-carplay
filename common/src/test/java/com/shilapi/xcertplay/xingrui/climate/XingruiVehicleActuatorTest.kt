@@ -17,6 +17,7 @@ class XingruiVehicleActuatorTest {
         var failAdaptIds = mutableSetOf<Int>()
         var failVhalIds = mutableSetOf<Int>()
         var vhalBounds = mutableMapOf<Pair<Int, Int>, XingruiVehicleActuator.Bounds>()
+        var vhalIntStatusMap = mutableMapOf<Pair<Int, Int>, Pair<Int?, Int?>>()
         var fallbackLaunchCount = 0
         var fallbackLaunchResult = true
 
@@ -67,6 +68,9 @@ class XingruiVehicleActuatorTest {
             writes.add(RecordedWrite("VHAL", propertyId, area, value))
             return XingruiVehicleActuator.WriteAttempt(true, "VHAL")
         }
+
+        override fun readVhalIntWithStatus(propertyId: Int, area: Int): Pair<Int?, Int?>? =
+            vhalIntStatusMap[propertyId to area]
 
         override fun queryVhalBounds(propertyId: Int, area: Int): XingruiVehicleActuator.Bounds? =
             vhalBounds[propertyId to area]
@@ -163,11 +167,18 @@ class XingruiVehicleActuatorTest {
         assertEquals(-2, (ventVhal as XingruiVehicleActuator.ActuatorResult.Applied).clampedValue)
         assertEquals(RecordedWrite("VHAL", 0x1540050B, 0x1, -2), transport.writes.last())
 
-        // 座椅加热 0..3（AdaptAPI 356517131 优先，失败自动回退 VHAL 0x1540050B 正值）
+        // 座椅加热 0..3（25款昆仑版实车探针证实 356517131 不支持，由 VHAL 0x1540050B [默认实车安全上限 2 档] 承载）
         transport.failAdaptIds.add(356517131)
         val heatVhal = actuator.setSeatHeating(XingruiVehicleActuator.SeatZone.PASSENGER, 4)
-        assertEquals(3, (heatVhal as XingruiVehicleActuator.ActuatorResult.Applied).clampedValue)
-        assertEquals(RecordedWrite("VHAL", 0x1540050B, 0x4, 3), transport.writes.last())
+        assertEquals(2, (heatVhal as XingruiVehicleActuator.ActuatorResult.Applied).clampedValue)
+        assertEquals(RecordedWrite("VHAL", 0x1540050B, 0x4, 2), transport.writes.last())
+
+        // 若车型 CarPropertyConfig 明确声明 0x1540050B 支持 -3..3，则可写满 3 档
+        now += 350L
+        transport.vhalBounds[0x1540050B to 0x1] = XingruiVehicleActuator.Bounds(-3f, 3f)
+        val heat3 = actuator.setSeatHeating(XingruiVehicleActuator.SeatZone.DRIVER, 3)
+        assertEquals(3, (heat3 as XingruiVehicleActuator.ActuatorResult.Applied).clampedValue)
+        assertEquals(RecordedWrite("VHAL", 0x1540050B, 0x1, 3), transport.writes.last())
 
         // 车窗/天窗/遮阳帘 0..100% 硬限幅
         val winRes = actuator.setWindowOrRoofPosition(XingruiVehicleActuator.WindowZone.SUNROOF, 140)
@@ -223,5 +234,25 @@ class XingruiVehicleActuatorTest {
         transport.failVhalIds.add(0x15200505)
         assertTrue(actuator.setAcEnabled(false).isApplied)
         assertEquals(RecordedWrite("AdaptAPI", 354419976, 117, false), transport.writes.last())
+    }
+
+    @Test
+    fun driveModeDetectsUnignitedSt3OfflineAndFrontSyncSplitsToDriverAndPassenger() {
+        var now = 30_000L
+        val transport = FakeTransport()
+        val actuator = XingruiVehicleActuator(transport, nowMillis = { now })
+
+        // 1) 实车未点火 ACC 通电时 0x2140A595 报 st=3 (STATUS_ERROR)：不得假报成功，必须立即拉起原车设置兜底
+        transport.vhalIntStatusMap[0x2140A595 to 0] = 1 to 3
+        val offlineRes = actuator.setDriveMode(XingruiVehicleActuator.DriveMode.SPORT)
+        assertTrue(offlineRes is XingruiVehicleActuator.ActuatorResult.FallbackLaunched)
+        assertEquals(1, transport.fallbackLaunchCount)
+        assertTrue(transport.writes.none { it.id == 0x2140A595 })
+
+        // 2) 双区空调 FRONT_SYNC 自动拆写主驾 area=1 与副驾 area=4，规避实车 area=5 不支持
+        val syncTemp = actuator.setHvacTemperature(XingruiVehicleActuator.HvacTempZone.FRONT_SYNC, 24.0f)
+        assertTrue(syncTemp.isApplied)
+        val tempAreas = transport.writes.filter { it.id == 358614275 }.map { it.area }
+        assertEquals(listOf(1, 4), tempAreas)
     }
 }

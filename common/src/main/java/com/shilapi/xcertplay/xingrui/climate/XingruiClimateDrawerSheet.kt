@@ -77,6 +77,7 @@ fun XingruiClimateDrawerSheet(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     autoDismissDelayMs: Long = AUTO_DISMISS_IDLE_MS,
+    pairedPhonesHeader: (@Composable () -> Unit)? = null,
     footerBar: (@Composable () -> Unit)? = null,
 ) {
     ProvideXingruiDensity {
@@ -155,6 +156,10 @@ fun XingruiClimateDrawerSheet(
                             onInteract = markInteraction,
                             onDismiss = onDismiss,
                         )
+
+                        if (pairedPhonesHeader != null) {
+                            pairedPhonesHeader()
+                        }
 
                         // 实时状态反馈条（如网关兜底拉起原车设置、冷车 60s 倒计时、雨天关窗等）
                         if (!state.lastStatusBanner.isNullOrBlank()) {

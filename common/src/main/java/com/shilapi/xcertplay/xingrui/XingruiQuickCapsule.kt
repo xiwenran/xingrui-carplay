@@ -9,11 +9,13 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -21,6 +23,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
@@ -39,6 +42,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -101,104 +105,201 @@ fun XingruiQuickCapsuleOverlay(
                 )
             }
 
-            Column(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .windowInsetsPadding(WindowInsets.safeDrawing)
-                    .padding(top = 14.dp, end = 16.dp),
-                horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                // 液态玻璃微胶囊触发器
+            // 1) 右侧边缘居中苹果分屏风「液态玻璃侧滑车控拉手」（支持单击或向左滑直接拉开舒适车控抽屉）
+            if (onOpenClimateDrawer != null) {
+                var dragAccumX by remember { mutableStateOf(0f) }
                 Row(
                     modifier = Modifier
+                        .align(Alignment.CenterEnd)
                         .graphicsLayer { alpha = capsuleAlpha }
-                        .height(36.dp)
-                        .clip(RoundedCornerShape(999.dp))
+                        .clip(RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp))
                         .background(
-                            Brush.verticalGradient(
+                            Brush.horizontalGradient(
                                 colors = listOf(
-                                    Color(0xCC2C313C),
-                                    Color(0xCC171A21),
+                                    Color(0xD91A2230),
+                                    Color(0xEB10151F),
                                 ),
                             ),
                         )
                         .border(
-                            width = 0.8.dp,
-                            color = Color(0x52FFFFFF),
-                            shape = RoundedCornerShape(999.dp),
+                            width = 1.dp,
+                            color = Color(0x665AC8FA),
+                            shape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp),
                         )
+                        .pointerInput(onOpenClimateDrawer) {
+                            detectHorizontalDragGestures(
+                                onDragStart = { dragAccumX = 0f },
+                                onHorizontalDrag = { _, dragAmount ->
+                                    dragAccumX += dragAmount
+                                    if (dragAccumX < -28f) {
+                                        dragAccumX = 0f
+                                        lastInteractionAt = System.currentTimeMillis()
+                                        onOpenClimateDrawer()
+                                    }
+                                },
+                            )
+                        }
                         .clickable {
                             lastInteractionAt = System.currentTimeMillis()
-                            if (onOpenClimateDrawer != null) {
-                                panelOpen = false
-                                onOpenClimateDrawer()
-                            } else {
-                                panelOpen = !panelOpen
-                            }
+                            onOpenClimateDrawer()
                         }
-                        .padding(horizontal = 13.dp),
+                        .padding(start = 10.dp, end = 7.dp, top = 14.dp, bottom = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        LvIcon(
+                            icon = R.drawable.ic_ms_directions_car,
+                            tint = Color(0xFF5AC8FA),
+                            size = 18.dp,
+                        )
+                        Text(
+                            text = "车\n控",
+                            color = Color(0xFFF5F5F7),
+                            fontSize = 12.sp,
+                            lineHeight = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    // 苹果 iPad Split-View 风发光竖向握把条
                     Box(
                         modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xFF5AC8FA)),
-                    )
-                    Text(
-                        text = when {
-                            panelOpen -> "收起"
-                            !summaryText.isNullOrBlank() -> "星瑞 · $summaryText"
-                            else -> "星瑞"
-                        },
-                        color = Color(0xFFF5F5F7),
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
+                            .width(4.dp)
+                            .height(38.dp)
+                            .clip(RoundedCornerShape(99.dp))
+                            .background(Color(0xBF5AC8FA)),
                     )
                 }
+            }
 
-                if (panelOpen) {
-                    Column(
+            // 2) 右上角高辨识度「星瑞车控 · 实时温度模式 + 快捷菜单齿轮」胶囊组
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+                    .padding(top = 12.dp, end = 14.dp),
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.graphicsLayer { alpha = capsuleAlpha },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
                         modifier = Modifier
-                            .widthIn(min = 216.dp, max = 250.dp)
-                            .clip(RoundedCornerShape(22.dp))
+                            .height(38.dp)
+                            .clip(RoundedCornerShape(999.dp))
                             .background(
                                 Brush.verticalGradient(
                                     colors = listOf(
-                                        Color(0xE8242832),
-                                        Color(0xEB151820),
+                                        Color(0xD9262C38),
+                                        Color(0xE0151922),
                                     ),
                                 ),
                             )
                             .border(
                                 width = 0.9.dp,
-                                color = Color(0x3DFFFFFF),
+                                color = Color(0x665AC8FA),
+                                shape = RoundedCornerShape(999.dp),
+                            )
+                            .clickable {
+                                lastInteractionAt = System.currentTimeMillis()
+                                if (onOpenClimateDrawer != null) {
+                                    panelOpen = false
+                                    onOpenClimateDrawer()
+                                } else {
+                                    panelOpen = !panelOpen
+                                }
+                            }
+                            .padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF5AC8FA)),
+                        )
+                        Text(
+                            text = if (!summaryText.isNullOrBlank()) {
+                                "舒适车控 · $summaryText"
+                            } else {
+                                "舒适车控"
+                            },
+                            color = Color(0xFFF5F5F7),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+
+                    // 独立快捷小菜单圆钮（不打断 CarPlay 即可一键进设置 / 360 / 回原车桌面）
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xD91D222D))
+                            .border(0.9.dp, Color(0x52FFFFFF), CircleShape)
+                            .clickable {
+                                lastInteractionAt = System.currentTimeMillis()
+                                panelOpen = !panelOpen
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        LvIcon(
+                            icon = if (panelOpen) R.drawable.ic_ms_close else R.drawable.ic_ms_settings,
+                            tint = Color(0xFFF5F5F7),
+                            size = 18.dp,
+                        )
+                    }
+                }
+
+                if (panelOpen) {
+                    Column(
+                        modifier = Modifier
+                            .widthIn(min = 222.dp, max = 256.dp)
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(
+                                        Color(0xF0242832),
+                                        Color(0xF5151820),
+                                    ),
+                                ),
+                            )
+                            .border(
+                                width = 0.9.dp,
+                                color = Color(0x47FFFFFF),
                                 shape = RoundedCornerShape(22.dp),
                             )
                             .padding(vertical = 8.dp, horizontal = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
+                        if (onOpenClimateDrawer != null) {
+                            QuickPanelItem(
+                                icon = R.drawable.ic_ms_directions_car,
+                                label = "打开全屏舒适车控",
+                                tint = Color(0xFF5AC8FA),
+                                onClick = {
+                                    panelOpen = false
+                                    lastInteractionAt = System.currentTimeMillis()
+                                    onOpenClimateDrawer()
+                                },
+                            )
+                        }
                         QuickPanelItem(
                             icon = R.drawable.ic_ms_settings,
-                            label = "进入星瑞设置",
+                            label = "星瑞设置（不断连）",
                             tint = Color(0xFFF5F5F7),
                             onClick = {
                                 panelOpen = false
                                 lastInteractionAt = System.currentTimeMillis()
                                 onOpenSettings()
-                            },
-                        )
-                        QuickPanelItem(
-                            icon = R.drawable.ic_ms_directions_car,
-                            label = "回到原车桌面",
-                            tint = Color(0xFFF5F5F7),
-                            onClick = {
-                                panelOpen = false
-                                lastInteractionAt = System.currentTimeMillis()
-                                onReturnCarHome()
                             },
                         )
                         QuickPanelItem(
@@ -209,6 +310,16 @@ fun XingruiQuickCapsuleOverlay(
                                 panelOpen = false
                                 lastInteractionAt = System.currentTimeMillis()
                                 onLaunchCar360()
+                            },
+                        )
+                        QuickPanelItem(
+                            icon = R.drawable.ic_ms_directions_car,
+                            label = "退回原车桌面（后台播歌）",
+                            tint = Color(0xFFF5F5F7),
+                            onClick = {
+                                panelOpen = false
+                                lastInteractionAt = System.currentTimeMillis()
+                                onReturnCarHome()
                             },
                         )
                         QuickPanelItem(
@@ -360,5 +471,5 @@ object CarQuickActions {
     }
 }
 
-private const val CAPSULE_DIM_DELAY_MS = 3_000L
-private const val CAPSULE_IDLE_ALPHA = 0.35f
+private const val CAPSULE_DIM_DELAY_MS = 3_500L
+private const val CAPSULE_IDLE_ALPHA = 0.72f

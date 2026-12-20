@@ -188,6 +188,8 @@ class XingruiVehicleActuator(
         fun writeVhalInt(propertyId: Int, area: Int, value: Int): WriteAttempt
         fun writeVhalFloat(propertyId: Int, area: Int, value: Float): WriteAttempt
         fun writeVhalBoolean(propertyId: Int, area: Int, value: Boolean): WriteAttempt
+        /** 读取 VHAL INT32 当前值与 CarPropertyValue.status (0=AVAILABLE, 3=ERROR/离线)；未知或单元测试默认返回 null。 */
+        fun readVhalIntWithStatus(propertyId: Int, area: Int): Pair<Int?, Int?>? = null
         fun queryVhalBounds(propertyId: Int, area: Int): Bounds? = null
         fun launchCarDriveModeSettingsFallback(): Boolean
     }
@@ -228,9 +230,42 @@ class XingruiVehicleActuator(
         )
         if (throttle != null) return throttle
 
+        val preRead = transport.readVhalIntWithStatus(VHAL_DRIVE_MODE_PROP, 0)
+        val preStatus = preRead?.second
+        if (preStatus != null && preStatus != VHAL_STATUS_AVAILABLE) {
+            val launched = runCatching { transport.launchCarDriveModeSettingsFallback() }.getOrDefault(false)
+            val offlineReason = "当前未点火启动发动机（动力域休眠 st=$preStatus）"
+            return if (launched) {
+                ActuatorResult.FallbackLaunched(
+                    reason = offlineReason,
+                    detail = "$offlineReason，已打开原车设置",
+                )
+            } else {
+                ActuatorResult.Failed("$offlineReason，请点火启动发动机后再切换驾驶模式")
+            }
+        }
+
         val attempt = transport.writeVhalInt(VHAL_DRIVE_MODE_PROP, 0, rawValue)
         if (attempt.success) {
-            return ActuatorResult.Applied(attempt.channelName, rawValue, "驾驶模式已切换为 $label")
+            val postRead = transport.readVhalIntWithStatus(VHAL_DRIVE_MODE_PROP, 0)
+            val verifiedOk = if (postRead == null) {
+                true
+            } else {
+                val (postVal, postSt) = postRead
+                (postSt == null || postSt == VHAL_STATUS_AVAILABLE) && (postVal == null || postVal == rawValue)
+            }
+            if (verifiedOk) {
+                return ActuatorResult.Applied(attempt.channelName, rawValue, "驾驶模式已切换为 $label")
+            }
+            val launched = runCatching { transport.launchCarDriveModeSettingsFallback() }.getOrDefault(false)
+            return if (launched) {
+                ActuatorResult.FallbackLaunched(
+                    reason = "网关锁定直写驾驶模式（回读=${postRead?.first}）",
+                    detail = "原车网关锁定直写，已打开原车驾驶模式设置（目标：$label）",
+                )
+            } else {
+                ActuatorResult.Failed("原车网关未响应驾驶模式直写（回读=${postRead?.first}）")
+            }
         }
         val launched = runCatching { transport.launchCarDriveModeSettingsFallback() }.getOrDefault(false)
         return if (launched) {
@@ -271,23 +306,43 @@ class XingruiVehicleActuator(
             }
         }
 
-    /** 4) 双区空调温度（AdaptAPI 358614275 float 定制值优先 + VHAL 0x15600503 备份，15.5~28.5℃ 0.5℃ 步进硬限幅） */
+    /** 4) 双区空调温度（实车探针证实 area=5 不支持联调，FRONT_SYNC 自动拆写主驾 area=1 + 副驾 area=4；15.5~28.5℃ 0.5℃ 步进硬限幅） */
     fun setHvacTemperature(zone: HvacTempZone, requestedTempC: Float): ActuatorResult =
         guardedWrite("hvac_temp_${zone.name}", COMFORT_COOLDOWN_MS, urgentReset = false) {
             val bounds = TEMP_BOUNDS.intersect(transport.queryVhalBounds(VHAL_HVAC_TEMP_SET, zone.vhalArea))
             val quantized = quantizeTemperature(requestedTempC, bounds)
-            val adapt = transport.writeAdaptFloat(ADAPT_HVAC_TEMP_SET, zone.adaptArea, quantized)
-            if (adapt.success) {
-                ActuatorResult.Applied(adapt.channelName, quantized, "${zone.label} ${formatTemp(quantized)}")
-            } else {
-                val vhal = transport.writeVhalFloat(VHAL_HVAC_TEMP_SET, zone.vhalArea, quantized)
-                if (vhal.success) {
-                    ActuatorResult.Applied(vhal.channelName, quantized, "${zone.label} ${formatTemp(quantized)}")
+            if (zone == HvacTempZone.FRONT_SYNC) {
+                val drv = writeSingleZoneHvacTemp(HvacTempZone.DRIVER, quantized)
+                val pax = writeSingleZoneHvacTemp(HvacTempZone.PASSENGER, quantized)
+                if (drv is ActuatorResult.Applied) {
+                    ActuatorResult.Applied(
+                        drv.channel,
+                        quantized,
+                        if (pax is ActuatorResult.Applied) {
+                            "双区同步 ${formatTemp(quantized)}"
+                        } else {
+                            "主驾 ${formatTemp(quantized)}"
+                        },
+                    )
                 } else {
-                    ActuatorResult.Failed("温度写入失败: adapt=${adapt.detail}; vhal=${vhal.detail}")
+                    drv
                 }
+            } else {
+                writeSingleZoneHvacTemp(zone, quantized)
             }
         }
+
+    private fun writeSingleZoneHvacTemp(zone: HvacTempZone, quantized: Float): ActuatorResult {
+        val adapt = transport.writeAdaptFloat(ADAPT_HVAC_TEMP_SET, zone.adaptArea, quantized)
+        if (adapt.success) {
+            return ActuatorResult.Applied(adapt.channelName, quantized, "${zone.label} ${formatTemp(quantized)}")
+        }
+        val vhal = transport.writeVhalFloat(VHAL_HVAC_TEMP_SET, zone.vhalArea, quantized)
+        if (vhal.success) {
+            return ActuatorResult.Applied(vhal.channelName, quantized, "${zone.label} ${formatTemp(quantized)}")
+        }
+        return ActuatorResult.Failed("温度写入失败: adapt=${adapt.detail}; vhal=${vhal.detail}")
+    }
 
     /** 5) 空调风量（AdaptAPI 356517120 优先 + VHAL 0x15400500 备份，1~9 档硬限幅） */
     fun setFanSpeed(requestedLevel: Int, urgentReset: Boolean = false): ActuatorResult =
@@ -332,45 +387,65 @@ class XingruiVehicleActuator(
             }
         }
 
-    /** 8) 主/副驾座椅通风（AdaptAPI 356517139 优先，0~3 档；VHAL 0x1540050B 负值 -3..0 备份） */
+    /** 8) 主/副驾座椅通风（AdaptAPI 356517139 优先；VHAL 0x1540050B 按实车 -2..0 边界安全限幅备份） */
     fun setSeatVentilation(
         zone: SeatZone,
         requestedLevel: Int,
         urgentReset: Boolean = false,
     ): ActuatorResult = guardedWrite("seat_vent_${zone.name}", COMFORT_COOLDOWN_MS, urgentReset) {
         val clamped = requestedLevel.coerceIn(SEAT_LEVEL_MIN, SEAT_LEVEL_MAX)
+        if (zone == SeatZone.FRONT_SYNC) {
+            val d = writeSingleZoneSeatVent(SeatZone.DRIVER, clamped)
+            writeSingleZoneSeatVent(SeatZone.PASSENGER, clamped)
+            return@guardedWrite d
+        }
+        writeSingleZoneSeatVent(zone, clamped)
+    }
+
+    private fun writeSingleZoneSeatVent(zone: SeatZone, clamped: Int): ActuatorResult {
         val adapt = transport.writeAdaptInt(ADAPT_SEAT_VENTILATION, zone.adaptArea, clamped)
         if (adapt.success) {
-            ActuatorResult.Applied(adapt.channelName, clamped, "${zone.label}通风 $clamped 档")
+            return ActuatorResult.Applied(adapt.channelName, clamped, "${zone.label}通风 $clamped 档")
+        }
+        val minBound = transport.queryVhalBounds(VHAL_SEAT_TEMPERATURE, zone.vhalArea)
+            ?.min?.roundToInt()?.coerceAtMost(0) ?: -2
+        val vhalVal = (-clamped).coerceAtLeast(minBound)
+        val vhal = transport.writeVhalInt(VHAL_SEAT_TEMPERATURE, zone.vhalArea, vhalVal)
+        return if (vhal.success) {
+            ActuatorResult.Applied(vhal.channelName, vhalVal, "${zone.label}通风 ${-vhalVal} 档(VHAL)")
         } else {
-            // VHAL HVAC_SEAT_TEMPERATURE (0x1540050B)：负值代表制冷/通风，0 代表关闭
-            val vhalVal = -clamped
-            val vhal = transport.writeVhalInt(VHAL_SEAT_TEMPERATURE, zone.vhalArea, vhalVal)
-            if (vhal.success) {
-                ActuatorResult.Applied(vhal.channelName, vhalVal, "${zone.label}通风 $clamped 档(VHAL)")
-            } else {
-                ActuatorResult.Failed("座椅通风写入失败: adapt=${adapt.detail}; vhal=${vhal.detail}")
-            }
+            ActuatorResult.Failed("座椅通风写入失败: adapt=${adapt.detail}; vhal=${vhal.detail}")
         }
     }
 
-    /** 9) 主/副驾座椅加热（AdaptAPI 356517131 优先，0~3 档；VHAL 0x1540050B 正值 0..3 备份） */
+    /** 9) 主/副驾座椅加热（实车探针证实昆仑版 356517131 不支持，由 VHAL 0x1540050B [bounds -2..2, st=0] 承载） */
     fun setSeatHeating(
         zone: SeatZone,
         requestedLevel: Int,
         urgentReset: Boolean = false,
     ): ActuatorResult = guardedWrite("seat_heat_${zone.name}", COMFORT_COOLDOWN_MS, urgentReset) {
         val clamped = requestedLevel.coerceIn(SEAT_LEVEL_MIN, SEAT_LEVEL_MAX)
+        if (zone == SeatZone.FRONT_SYNC) {
+            val d = writeSingleZoneSeatHeat(SeatZone.DRIVER, clamped)
+            writeSingleZoneSeatHeat(SeatZone.PASSENGER, clamped)
+            return@guardedWrite d
+        }
+        writeSingleZoneSeatHeat(zone, clamped)
+    }
+
+    private fun writeSingleZoneSeatHeat(zone: SeatZone, clamped: Int): ActuatorResult {
         val adapt = transport.writeAdaptInt(ADAPT_SEAT_HEATING, zone.adaptArea, clamped)
         if (adapt.success) {
-            ActuatorResult.Applied(adapt.channelName, clamped, "${zone.label}加热 $clamped 档")
+            return ActuatorResult.Applied(adapt.channelName, clamped, "${zone.label}加热 $clamped 档")
+        }
+        val maxBound = transport.queryVhalBounds(VHAL_SEAT_TEMPERATURE, zone.vhalArea)
+            ?.max?.roundToInt()?.coerceAtLeast(1) ?: 2
+        val vhalVal = if (clamped == 0) 0 else clamped.coerceAtMost(maxBound)
+        val vhal = transport.writeVhalInt(VHAL_SEAT_TEMPERATURE, zone.vhalArea, vhalVal)
+        return if (vhal.success) {
+            ActuatorResult.Applied(vhal.channelName, vhalVal, "${zone.label}加热 $vhalVal 档(VHAL)")
         } else {
-            val vhal = transport.writeVhalInt(VHAL_SEAT_TEMPERATURE, zone.vhalArea, clamped)
-            if (vhal.success) {
-                ActuatorResult.Applied(vhal.channelName, clamped, "${zone.label}加热 $clamped 档(VHAL)")
-            } else {
-                ActuatorResult.Failed("座椅加热写入失败: adapt=${adapt.detail}; vhal=${vhal.detail}")
-            }
+            ActuatorResult.Failed("座椅加热写入失败: adapt=${adapt.detail}; vhal=${vhal.detail}")
         }
     }
 
@@ -514,6 +589,9 @@ class XingruiVehicleActuator(
     }
 
     companion object {
+        // CarPropertyValue.STATUS_AVAILABLE == 0
+        const val VHAL_STATUS_AVAILABLE = 0
+
         // 防抖冷却硬门槛
         const val COMFORT_COOLDOWN_MS = 300L
         const val DRIVE_MODE_COOLDOWN_MS = 1_000L
@@ -750,9 +828,29 @@ class E02DualChannelTransport(context: Context) : XingruiVehicleActuator.Vehicle
         }
     }
 
+    /**
+     * 实车探针证实：亿咖通 E02 ICarFunction 对未装配/不支持的功能或区域（如 356517131 座椅加热、358614275 area=5），
+     * 调用 getFunctionValue 返回 Integer.MIN_VALUE (-2147483648)，而 setFunctionValue 仍可能不抛异常或返回 void！
+     * 写前快速校验当前 (functionId, area) 是否为有效区域，若明确返回 Integer.MIN_VALUE 则立即判为不支持以落入 VHAL 真通道。
+     */
+    private fun isAdaptAreaUnsupported(fn: Any, functionId: Int, area: Int): Boolean {
+        return runCatching {
+            val getInt = fn.javaClass.getMethod(
+                "getFunctionValue",
+                Int::class.javaPrimitiveType!!,
+                Int::class.javaPrimitiveType!!,
+            )
+            val current = (getInt.invoke(fn, functionId, area) as? Number)?.toInt()
+            current == Int.MIN_VALUE
+        }.getOrDefault(false)
+    }
+
     override fun writeAdaptInt(functionId: Int, area: Int, value: Int): XingruiVehicleActuator.WriteAttempt {
         val fn = ensureAdaptFunction()
             ?: return XingruiVehicleActuator.WriteAttempt(false, "AdaptAPI", "ICarFunction unavailable")
+        if (isAdaptAreaUnsupported(fn, functionId, area)) {
+            return XingruiVehicleActuator.WriteAttempt(false, "AdaptAPI", "unsupported id=$functionId area=$area")
+        }
         return runCatching {
             val m3 = runCatching {
                 fn.javaClass.getMethod(
@@ -783,6 +881,9 @@ class E02DualChannelTransport(context: Context) : XingruiVehicleActuator.Vehicle
     override fun writeAdaptFloat(functionId: Int, area: Int, value: Float): XingruiVehicleActuator.WriteAttempt {
         val fn = ensureAdaptFunction()
             ?: return XingruiVehicleActuator.WriteAttempt(false, "AdaptAPI", "ICarFunction unavailable")
+        if (isAdaptAreaUnsupported(fn, functionId, area)) {
+            return XingruiVehicleActuator.WriteAttempt(false, "AdaptAPI", "unsupported id=$functionId area=$area")
+        }
         return runCatching {
             val m3 = runCatching {
                 fn.javaClass.getMethod(
@@ -811,6 +912,9 @@ class E02DualChannelTransport(context: Context) : XingruiVehicleActuator.Vehicle
     override fun writeAdaptBoolean(functionId: Int, area: Int, value: Boolean): XingruiVehicleActuator.WriteAttempt {
         val fn = ensureAdaptFunction()
             ?: return XingruiVehicleActuator.WriteAttempt(false, "AdaptAPI", "ICarFunction unavailable")
+        if (isAdaptAreaUnsupported(fn, functionId, area)) {
+            return XingruiVehicleActuator.WriteAttempt(false, "AdaptAPI", "unsupported id=$functionId area=$area")
+        }
         val boolResult = runCatching {
             val mBool = fn.javaClass.getMethod(
                 "setFunctionValue",
@@ -933,6 +1037,21 @@ class E02DualChannelTransport(context: Context) : XingruiVehicleActuator.Vehicle
         }
     }
 
+    override fun readVhalIntWithStatus(propertyId: Int, area: Int): Pair<Int?, Int?>? {
+        val mgr = carPropertyManager ?: return null
+        return runCatching {
+            val propVal = mgr.javaClass.getMethod(
+                "getProperty",
+                Class::class.java,
+                Int::class.javaPrimitiveType!!,
+                Int::class.javaPrimitiveType!!,
+            ).invoke(mgr, Int::class.javaObjectType, propertyId, area) ?: return null
+            val v = (propVal.javaClass.getMethod("getValue").invoke(propVal) as? Number)?.toInt()
+            val st = (propVal.javaClass.getMethod("getStatus").invoke(propVal) as? Number)?.toInt()
+            v to st
+        }.getOrNull()
+    }
+
     override fun queryVhalBounds(propertyId: Int, area: Int): XingruiVehicleActuator.Bounds? =
         vhalBoundsCache[propertyId to area] ?: vhalBoundsCache[propertyId to 0]
 
@@ -1020,6 +1139,8 @@ class E02DualChannelTransport(context: Context) : XingruiVehicleActuator.Vehicle
         private const val TAG = "xingrui-e02-transport"
 
         private val CAR_SETTINGS_PACKAGES = listOf(
+            "com.geely.pma.settings",
+            "com.flyme.auto.settings",
             "com.geely.carsettings",
             "com.ecarx.carsettings",
             "com.flyme.carsettings",

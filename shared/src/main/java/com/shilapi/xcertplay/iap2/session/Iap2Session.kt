@@ -98,6 +98,7 @@ class Iap2Session private constructor(
     }
 
     private fun emitFrameTrace(direction: Iap2TraceDirection, frame: Iap2Frame) {
+        if (!verboseFrameTraceEnabled) return
         try {
             emitTrace(Iap2FrameFormatter.format(direction, traceContext, frame))
         } catch (failure: Exception) {
@@ -121,6 +122,9 @@ class Iap2Session private constructor(
     }
 
     companion object {
+        @Volatile
+        var verboseFrameTraceEnabled: Boolean = false
+
         private const val DEFAULT_SEND_TIMEOUT_MILLIS = 5_000L
 
         fun open(

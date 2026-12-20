@@ -1648,35 +1648,51 @@ class CarPlayController(
 
     private fun selectWirelessBluetoothDevices(adapter: BluetoothAdapter): List<BluetoothDevice> {
         val bonded = adapter.bondedDevices.orEmpty()
-        val smartPhones = bonded.filter { device ->
-            val bluetoothClass = device.bluetoothClass
+        if (bonded.isEmpty()) {
+            throw IOException("未发现已配对蓝牙手机，请先在车机蓝牙中配对 iPhone")
+        }
+        val directConnectedSet = bonded.filter(::isBluetoothDeviceConnected)
+            .mapTo(mutableSetOf()) { it.address.uppercase(Locale.US) }
+        val profileConnectedSet = if (directConnectedSet.isNotEmpty()) {
+            directConnectedSet
+        } else {
+            connectedBluetoothDevices(adapter).mapTo(mutableSetOf()) { it.address.uppercase(Locale.US) }
+        }
+        val byAddress = LinkedHashMap<String, BluetoothDevice>()
+        val rawInfos = bonded.mapNotNull { device ->
+            val addr = device.address?.uppercase(Locale.US) ?: return@mapNotNull null
+            byAddress[addr] = device
+            val bluetoothClass = runCatching { device.bluetoothClass }.getOrNull()
+            val uuids = runCatching {
+                device.uuids?.mapNotNull { it?.uuid?.toString()?.lowercase(Locale.US) }?.toSet()
+            }.getOrNull().orEmpty()
             debugLog(
                 "wireless Bluetooth bonded name=${device.name ?: "unknown"} " +
-                    "address=${device.address} class=${bluetoothClass ?: "unknown"} " +
+                    "address=$addr class=${bluetoothClass ?: "unknown"} " +
+                    "major=${bluetoothClass?.majorDeviceClass?.toString(16) ?: "unknown"} " +
                     "deviceClass=${bluetoothClass?.deviceClass?.toString(16) ?: "unknown"}",
             )
-            bluetoothClass?.deviceClass == BluetoothClass.Device.PHONE_SMART
+            PairedIphoneRegistry.RawBondedDeviceInfo(
+                address = addr,
+                name = runCatching { device.name }.getOrNull(),
+                majorDeviceClass = bluetoothClass?.majorDeviceClass,
+                deviceClass = bluetoothClass?.deviceClass,
+                serviceUuidsLower = uuids,
+                isConnectedNow = addr in profileConnectedSet,
+            )
         }
-        if (smartPhones.isEmpty()) {
-            throw IOException("No bonded PHONE_SMART devices found; pair an iPhone and retry")
+        val preferred = PairedIphoneRegistry.getPreferredAddress(appContext)
+        val mru = PairedIphoneRegistry.getMruAddresses(appContext)
+        val sortedCandidates = PairedIphoneRegistry.sortCandidates(rawInfos, preferred, mru)
+        if (sortedCandidates.isEmpty()) {
+            throw IOException("未找到可用的已配对 iPhone 设备，请确认车机蓝牙已完成配对")
         }
-        val directlyConnectedSmartPhones = smartPhones.filter(::isBluetoothDeviceConnected)
         Log.i(
             IphoneCarPlayConfiguration.TAG,
-            "wireless Bluetooth bondedSmartPhones=${smartPhones.size} " +
-                "directlyConnected=${directlyConnectedSmartPhones.size}",
+            "wireless Bluetooth candidatePhones=${sortedCandidates.size} " +
+                "connected=${profileConnectedSet.size} preferred=${preferred ?: "none"}",
         )
-        val connectedAddresses = if (directlyConnectedSmartPhones.isNotEmpty()) {
-            directlyConnectedSmartPhones.mapTo(mutableSetOf()) { it.address }
-        } else {
-            connectedBluetoothDevices(adapter).mapTo(mutableSetOf()) {
-                it.address
-            }
-        }
-        return smartPhones.sortedWith(
-            compareByDescending<BluetoothDevice> { it.address in connectedAddresses }
-                .thenBy { it.address },
-        )
+        return sortedCandidates.mapNotNull { byAddress[it.address.uppercase(Locale.US)] }
     }
 
     private fun connectWirelessBluetoothDevices(
@@ -1684,24 +1700,37 @@ class CarPlayController(
         generation: Int,
     ): Iap2Session {
         var lastFailure: Exception? = null
+        val preferred = PairedIphoneRegistry.getPreferredAddress(appContext)
         for ((index, device) in devices.withIndex()) {
             if (isStaleWirelessRun(generation)) {
                 throw IOException("Wireless Bluetooth connection was cancelled")
             }
             onStatus(CarPlayStatus.ConnectingBluetooth)
+            val isConnectedNow = isBluetoothDeviceConnected(device)
+            val timeoutMs = PairedIphoneRegistry.rfcommTimeoutForCandidate(
+                index = index,
+                address = device.address,
+                isConnectedNow = isConnectedNow,
+                preferredAddress = preferred,
+            )
             debugLog(
                 "wireless RFCOMM attempt=${index + 1}/${devices.size} " +
                     "name=${device.name ?: "unknown"} address=${device.address} " +
-                    "uuid=$IAP2_IPHONE_UUID",
+                    "timeoutMs=$timeoutMs uuid=$IAP2_IPHONE_UUID",
             )
             try {
                 val socket = device
                     .createRfcommSocketToServiceRecord(UUID.fromString(IAP2_IPHONE_UUID))
                     .also { bluetoothSocket = it }
-                connectBluetoothSocket(socket, device.address)
+                connectBluetoothSocket(socket, device.address, timeoutMs)
                 if (isStaleWirelessRun(generation)) {
                     throw IOException("Wireless Bluetooth connection was cancelled")
                 }
+                PairedIphoneRegistry.recordConnected(
+                    appContext,
+                    device.address,
+                    runCatching { device.name }.getOrNull(),
+                )
                 debugLog("wireless RFCOMM connected address=${device.address}")
                 val stream = BluetoothRfcommDuplexStream(socket).also { bluetoothStream = it }
                 val channel = Iap2Session.openWireless(
@@ -1719,12 +1748,16 @@ class CarPlayController(
             }
         }
         throw IOException(
-            "Could not open iAP2 over Bluetooth with any of ${devices.size} bonded PHONE_SMART devices",
+            "Could not open iAP2 over Bluetooth with any of ${devices.size} paired candidate iPhones",
             lastFailure,
         )
     }
 
-    private fun connectBluetoothSocket(socket: BluetoothSocket, address: String) {
+    private fun connectBluetoothSocket(
+        socket: BluetoothSocket,
+        address: String,
+        timeoutMillis: Long = RFCOMM_CONNECT_TIMEOUT_MILLIS,
+    ) {
         val result = AtomicReference<Throwable?>()
         val connected = CountDownLatch(1)
         Thread(
@@ -1743,7 +1776,7 @@ class CarPlayController(
             start()
         }
         val completed = try {
-            connected.await(RFCOMM_CONNECT_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
+            connected.await(timeoutMillis, TimeUnit.MILLISECONDS)
         } catch (error: InterruptedException) {
             Thread.currentThread().interrupt()
             runCatching { socket.close() }
@@ -1752,11 +1785,11 @@ class CarPlayController(
         if (!completed) {
             debugLog(
                 "wireless RFCOMM connect timed out after " +
-                    "${RFCOMM_CONNECT_TIMEOUT_MILLIS}ms address=$address",
+                    "${timeoutMillis}ms address=$address",
             )
             runCatching { socket.close() }
             throw IOException(
-                "Timed out after ${RFCOMM_CONNECT_TIMEOUT_MILLIS}ms connecting RFCOMM to $address",
+                "Timed out after ${timeoutMillis}ms connecting RFCOMM to $address",
             )
         }
         when (val failure = result.get()) {
@@ -1767,6 +1800,7 @@ class CarPlayController(
     }
 
     private fun closeWirelessStack(service: CarPlayVpnService? = vpnService) {
+        PairedIphoneRegistry.setActiveCarPlayAddress(null)
         media.setIapTunnelHandler(null)
         val activeTunnel = wirelessTunnelChannel
         wirelessTunnelChannel = null

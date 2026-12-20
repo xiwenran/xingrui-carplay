@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.shilapi.xcertplay.ScreenLogLine
 import com.shilapi.xcertplay.host.R
+import com.shilapi.xcertplay.orchestration.PairedIphoneRegistry
 import com.shilapi.xcertplay.orchestration.WirelessHotspotMode
 import com.shilapi.xcertplay.ui.components.LvIcon
 import com.shilapi.xcertplay.xingrui.audio.BoomPreset
@@ -111,6 +112,8 @@ data class XingruiSettingsState(
     val logLines: List<ScreenLogLine>,
     val cockpit: CockpitUiSnapshot = CockpitUiSnapshot(),
     val climateState: ClimateCockpitState = ClimateCockpitState(),
+    val pairedPhones: List<PairedIphoneRegistry.PairedIphoneItem> = emptyList(),
+    val isStreamingNow: Boolean = false,
 )
 
 data class XingruiSettingsActions(
@@ -164,6 +167,7 @@ data class XingruiSettingsActions(
     val onStopParkingGuideQr: () -> Unit = {},
     val onCalibrateRefuel: (Double) -> Unit = {},
     val onRecordMaintenanceDone: () -> Unit = {},
+    val onSelectPairedPhone: (PairedIphoneRegistry.PairedIphoneItem) -> Unit = {},
 )
 
 private data class XingruiPalette(
@@ -278,7 +282,7 @@ fun XingruiSettingsScreen(
                             ) {
                                 LvIcon(R.drawable.ic_ms_arrow_back, tint = palette.textPrimary, size = 18.dp)
                                 Text(
-                                    text = "保存并返回",
+                                    text = if (state.isStreamingNow) "完成返回" else "保存并返回",
                                     color = palette.textPrimary,
                                     fontSize = 16.sp,
                                     fontWeight = FontWeight.SemiBold,
@@ -721,6 +725,14 @@ private fun DisplayTabContent(
     compactSeg: Boolean,
 ) {
     SettingsSection("星瑞画面", palette) {
+        SettingsValueRow(
+            label = "打开全屏舒适车控抽屉",
+            value = "空调 · 座椅 · 车窗 · 模式",
+            showChevron = true,
+            onClick = actions.onOpenClimateDrawer,
+            palette = palette,
+        )
+        SectionDivider(palette)
         SettingsSwitchRow(
             label = "隐藏原车顶部状态栏（防双栏重叠）",
             checked = state.hideTopBar,
@@ -745,7 +757,7 @@ private fun DisplayTabContent(
         )
         SectionDivider(palette)
         SettingsSwitchRow(
-            label = "投屏快捷微胶囊（3秒自动淡化）",
+            label = "投屏右侧液态玻璃车控拉手（支持点击或左滑）",
             checked = state.quickCapsuleEnabled,
             onCheckedChange = actions.onQuickCapsuleChange,
             palette = palette,
@@ -794,6 +806,27 @@ private fun DisplayTabContent(
     }
 
     SettingsSection("连接", palette) {
+        if (state.pairedPhones.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "已配对 iPhone 设备（点选立即直拨切换）",
+                    color = palette.textSecondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                PairedIphoneQuickSwitchRow(
+                    phones = state.pairedPhones,
+                    darkMode = state.darkMode,
+                    onSelectPhone = actions.onSelectPairedPhone,
+                )
+            }
+            SectionDivider(palette)
+        }
         SettingsSwitchRow(
             label = "无线 CarPlay",
             checked = state.wirelessEnabled,

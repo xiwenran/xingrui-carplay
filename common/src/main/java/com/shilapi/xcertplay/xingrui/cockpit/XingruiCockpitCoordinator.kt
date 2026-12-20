@@ -243,6 +243,10 @@ object XingruiCockpitCoordinator {
     var latestSteeringSignal: SteeringSignal = SteeringSignal(angleDeg = 0f, timestampMs = 0L)
         private set
 
+    private val steeringComposeState = androidx.compose.runtime.mutableStateOf(
+        SteeringSignal(angleDeg = 0f, timestampMs = 0L),
+    )
+
     private val _uiState = MutableStateFlow(CockpitUiSnapshot())
     val uiState: StateFlow<CockpitUiSnapshot> = _uiState.asStateFlow()
 
@@ -771,25 +775,55 @@ object XingruiCockpitCoordinator {
             {
                 runCatching {
                     val appCtx = context.applicationContext
+                    val carCls = runCatching { Class.forName("com.ecarx.xui.adaptapi.car.Car") }.getOrNull()
+                    val car = carCls?.getMethod("create", Context::class.java)?.invoke(null, appCtx)
+                    if (car != null) {
+                        val connectedLatch = java.util.concurrent.CountDownLatch(1)
+                        runCatching {
+                            val watcherIface = Class.forName("com.ecarx.xui.adaptapi.binder.IConnectable\$IConnectWatcher")
+                            val watcherProxy = Proxy.newProxyInstance(
+                                watcherIface.classLoader,
+                                arrayOf(watcherIface),
+                            ) { inst, method, args ->
+                                when (method.name) {
+                                    "equals" -> inst === args?.firstOrNull()
+                                    "hashCode" -> System.identityHashCode(inst)
+                                    "toString" -> "XingruiCockpitAdaptConnectWatcher"
+                                    "onConnected" -> {
+                                        connectedLatch.countDown()
+                                        Unit
+                                    }
+                                    else -> Unit
+                                }
+                            }
+                            car.javaClass.getMethod("registerConnectWatcher", watcherIface)
+                                .invoke(car, watcherProxy)
+                        }
+                        runCatching { car.javaClass.getMethod("connect").invoke(car) }
+                        runCatching { connectedLatch.await(1_500L, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                    }
+
                     val sensorObj = runCatching {
+                        car?.javaClass?.methods?.firstOrNull {
+                            it.name == "getSensorManager" && it.parameterCount == 0
+                        }?.invoke(car)
+                    }.getOrNull() ?: runCatching {
                         val csCls = Class.forName("com.ecarx.xui.adaptapi.car.sensor.CarSensor")
                         csCls.getMethod("create", Context::class.java).invoke(null, appCtx)
-                    }.getOrNull() ?: runCatching {
-                        val carCls = Class.forName("com.ecarx.xui.adaptapi.car.Car")
-                        val car = carCls.getMethod("create", Context::class.java).invoke(null, appCtx)
-                        car?.javaClass?.methods?.firstOrNull { it.name == "getSensorManager" && it.parameterCount == 0 }?.invoke(car)
                     }.getOrNull()
 
                     val carFuncObj = runCatching {
-                        val carCls = Class.forName("com.ecarx.xui.adaptapi.car.Car")
-                        val car = carCls.getMethod("create", Context::class.java).invoke(null, appCtx)
-                        runCatching { car?.javaClass?.getMethod("connect")?.invoke(car) }
                         car?.javaClass?.methods?.firstOrNull {
                             (it.name == "getICarFunction" || it.name == "getCarFunction") && it.parameterCount == 0
                         }?.invoke(car)
                     }.getOrNull()
 
                     val cleanups = mutableListOf<() -> Unit>()
+                    if (car != null) {
+                        cleanups += {
+                            runCatching { car.javaClass.getMethod("disconnect").invoke(car) }
+                        }
+                    }
 
                     // 1) ISensor 初始读取 + 回调注册（舱温 1051648 & 雨量 1052160）
                     if (sensorObj != null) {
@@ -937,7 +971,9 @@ object XingruiCockpitCoordinator {
             it.name == "getFunctionValue" && it.parameterCount == 2
         } ?: return
         fun readZone(fid: Int, zone: Int): Int? =
-            runCatching { (getInt.invoke(carFuncObj, fid, zone) as? Number)?.toInt() }.getOrNull()
+            runCatching { (getInt.invoke(carFuncObj, fid, zone) as? Number)?.toInt() }
+                .getOrNull()
+                ?.takeIf { it != Int.MIN_VALUE && it != 255 && it >= 0 }
 
         readZone(XingruiClimateController.ADAPT_SEAT_OCCUPANCY_PASSENGER, 4)?.let {
             climateController?.onPassengerOccupancyRawSignal(XingruiClimateController.ADAPT_SEAT_OCCUPANCY_PASSENGER, it)
@@ -956,6 +992,7 @@ object XingruiCockpitCoordinator {
     }
 
     private fun handleAdaptFunctionChanged(funcId: Int, zone: Int, value: Int) {
+        if (value == Int.MIN_VALUE) return
         when (funcId) {
             XingruiClimateController.ADAPT_SEAT_OCCUPANCY_PASSENGER -> {
                 climateController?.onPassengerOccupancyRawSignal(funcId, value)
@@ -991,6 +1028,8 @@ object XingruiCockpitCoordinator {
     }
 
     private fun onVhalSampleReceived(sample: RawPropertySample) {
+        // 实车探针证实：未点火 ACC 通电时动力/燃油/胎温 VHAL 上报 status=3 (STATUS_ERROR 离线旧缓存)，必须拦截防误报
+        if (sample.status != XingruiVehicleActuator.VHAL_STATUS_AVAILABLE) return
         val raw = sample.value ?: return
         val nowMs = System.currentTimeMillis()
         when (sample.key.propertyId) {
@@ -1123,7 +1162,9 @@ object XingruiCockpitCoordinator {
                 prevSteeringDeg = deg
                 prevSteeringMs = nowMs
                 latestSteeringDeg = deg
-                latestSteeringSignal = SteeringSignal(angleDeg = deg, timestampMs = nowMs)
+                val sig = SteeringSignal(angleDeg = deg, timestampMs = nowMs)
+                latestSteeringSignal = sig
+                steeringComposeState.value = sig
                 updateRadarDistances(latestRadarSnapshot.copy(steeringAngleDeg = deg))
                 if (kotlin.math.abs(rate) >= 240f) {
                     triggerIncidentDynamicsWithSegmentRefresh(
@@ -1473,5 +1514,64 @@ object XingruiCockpitCoordinator {
             .putFloat(KEY_BOOM_WIDTH, cfg.stereoWidth)
             .putFloat(KEY_BOOM_BASS, cfg.bassBoostDb)
             .apply()
+    }
+
+    // ==================== 桌面模拟器虚拟车机联调注入入口（真车绝不调用） ====================
+
+    @Volatile
+    private var emulatorMockReverseActive: Boolean = false
+
+    fun currentSteeringSignal(): SteeringSignal {
+        val observed = steeringComposeState.value
+        return if (emulatorMockReverseActive) {
+            SteeringSignal(
+                angleDeg = observed.angleDeg,
+                timestampMs = System.currentTimeMillis(),
+            )
+        } else {
+            observed
+        }
+    }
+
+    fun injectEmulatorReverseState(inReverse: Boolean, steeringAngleDeg: Float = 0f) {
+        emulatorMockReverseActive = inReverse
+        val now = System.currentTimeMillis()
+        latestSteeringDeg = steeringAngleDeg
+        val sig = SteeringSignal(
+            angleDeg = steeringAngleDeg,
+            timestampMs = now,
+        )
+        latestSteeringSignal = sig
+        steeringComposeState.value = sig
+        val gear = if (inReverse) VehicleGear.REVERSE else VehicleGear.DRIVE
+        latestGearCode = gear.rawCode
+        synchronized(lock) {
+            _uiState.value = _uiState.value.copy(isInReverseGear = inReverse)
+        }
+    }
+
+    fun injectEmulatorRadarDemo(stage: Int) {
+        // stage: 0=清除, 1=黄橙预警(62cm), 2=红色高频危急(26cm)
+        val snap = when (stage) {
+            1 -> RadarDistanceSnapshot(
+                frontLeftCm = 62,
+                rearRightCm = 74,
+                speedKmh = 12f,
+            )
+            2 -> RadarDistanceSnapshot(
+                frontLeftCm = 26,
+                frontRightCm = 42,
+                rearRightCm = 31,
+                speedKmh = 8f,
+            )
+            else -> RadarDistanceSnapshot(speedKmh = 0f)
+        }
+        updateRadarDistances(snap)
+    }
+
+    fun injectEmulatorAlertDemo(alert: ActiveVehicleGuard.GuardAlert?) {
+        synchronized(lock) {
+            _uiState.value = _uiState.value.copy(activeAlert = alert)
+        }
     }
 }

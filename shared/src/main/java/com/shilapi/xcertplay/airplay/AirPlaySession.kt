@@ -97,7 +97,9 @@ class AirPlaySession(
 
     internal fun logDebug(message: String) = debugLog(message)
 
-    internal fun logTrace(message: String) = trace(message)
+    internal fun logTrace(message: String) {
+        if (verboseTraceEnabled) trace(message)
+    }
 
     fun start() {
         Thread(::runControl, "airplay-control").apply {
@@ -131,7 +133,7 @@ class AirPlaySession(
             "Content-Type: $PLIST_CONTENT_TYPE\r\n" +
             "Content-Length: ${body.size}\r\n" +
             "CSeq: $eventCseq\r\n\r\n"
-        trace("airplay event tx headers=$head bodyHex=${body.toHex()}")
+        traceLazy { "airplay event tx headers=$head bodyHex=${body.toHex()}" }
         return try {
             val bytes = cipher.encrypt(head.toByteArray(Charsets.US_ASCII) + body)
             val output = socket.getOutputStream()
@@ -291,10 +293,10 @@ class AirPlaySession(
                         "airplay rx ${request.method} ${request.path} cseq=$cseq body=${request.body.size}",
                         showInDebugOverlay,
                     )
-                    trace(
+                    traceLazy {
                         "airplay control rx headers=${request.headers} " +
-                            "bodyHex=${request.body.toHex()}",
-                    )
+                            "bodyHex=${request.body.toHex()}"
+                    }
                     val response = try {
                         handle(request)
                     } catch (error: Exception) {
@@ -310,7 +312,7 @@ class AirPlaySession(
                         showInDebugOverlay,
                     )
                     val wire = RtspMessage.buildResponse(request, response)
-                    trace("airplay control tx wireHex=${wire.toHex()}")
+                    traceLazy { "airplay control tx wireHex=${wire.toHex()}" }
                     output.write(cipher?.encrypt(wire) ?: wire)
                     if (cipher == null && pairVerify.controlKeys != null) {
                         val keys = pairVerify.controlKeys!!
@@ -414,7 +416,14 @@ class AirPlaySession(
         }
     }
 
+    private inline fun traceLazy(message: () -> String) {
+        if (verboseTraceEnabled) {
+            trace(message())
+        }
+    }
+
     private fun trace(message: String) {
+        if (!verboseTraceEnabled) return
         try {
             listener.onDebugLog("TRACE $message")
         } catch (error: Exception) {
@@ -435,7 +444,7 @@ class AirPlaySession(
             val responseStreams = handleStreams(streams)
             debugLog("airplay SETUP response streams=$responseStreams")
             val body = BplistCodec.encode(linkedMapOf("streams" to responseStreams))
-            trace("airplay SETUP response bplistHex=${body.toHex()}")
+            traceLazy { "airplay SETUP response bplistHex=${body.toHex()}" }
             return RtspMessage.Response(headers = mapOf("Content-Type" to PLIST_CONTENT_TYPE), body = body)
         }
 
@@ -560,7 +569,7 @@ class AirPlaySession(
             "airplay TEARDOWN types=$types activeBefore=$activeStreams " +
                 "body=${request.body.size} bytes payload=$decodedBody",
         )
-        trace("airplay TEARDOWN raw${request.body.size}Hex=${request.body.toHex()}")
+        traceLazy { "airplay TEARDOWN raw${request.body.size}Hex=${request.body.toHex()}" }
 
         if (types.isEmpty()) {
             activeStreams.toList().forEach { displayControl.screenClosed(it); media.onTeardown(this, it) }
@@ -698,11 +707,11 @@ class AirPlaySession(
                         handleCommand(message)
                     } else RtspMessage.Response(status = 200)
                     val response = RtspMessage.buildResponse(message, result)
-                    trace(
+                    traceLazy {
                         "airplay event rx headers=${message.headers} " +
-                            "bodyHex=${message.body.toHex()}",
-                    )
-                    trace("airplay event tx wireHex=${response.toHex()}")
+                            "bodyHex=${message.body.toHex()}"
+                    }
+                    traceLazy { "airplay event tx wireHex=${response.toHex()}" }
                     synchronized(eventWriteLock) {
                         output.write(cipher.encrypt(response))
                         output.flush()
@@ -727,22 +736,25 @@ class AirPlaySession(
         thread.start()
     }
 
-    private companion object {
-        const val TAG = "xcertplay-usb"
-        const val PLIST_CONTENT_TYPE = "application/x-apple-binary-plist"
-        const val PAIRING_CONTENT_TYPE = "application/pairing+tlv8"
-        const val OCTET_CONTENT_TYPE = "application/octet-stream"
+    companion object {
+        @Volatile
+        var verboseTraceEnabled: Boolean = false
 
-        const val STREAM_TYPE_MAIN_SCREEN = 110
-        const val STREAM_TYPE_ALT_SCREEN = 111
-        const val STREAM_TYPE_MAIN_AUDIO = 100
-        const val STREAM_TYPE_ALT_AUDIO = 101
-        const val STREAM_TYPE_MAIN_HIGH_AUDIO = 102
-        const val STREAM_TYPE_DATA = 130
+        private const val TAG = "xcertplay-usb"
+        private const val PLIST_CONTENT_TYPE = "application/x-apple-binary-plist"
+        private const val PAIRING_CONTENT_TYPE = "application/pairing+tlv8"
+        private const val OCTET_CONTENT_TYPE = "application/octet-stream"
 
-        const val READ_CHUNK_BYTES = 16 * 1024
-        const val EVENT_READY_POLL_MILLIS = 25L
-        const val NANOS_PER_MILLISECOND = 1_000_000L
+        private const val STREAM_TYPE_MAIN_SCREEN = 110
+        private const val STREAM_TYPE_ALT_SCREEN = 111
+        private const val STREAM_TYPE_MAIN_AUDIO = 100
+        private const val STREAM_TYPE_ALT_AUDIO = 101
+        private const val STREAM_TYPE_MAIN_HIGH_AUDIO = 102
+        private const val STREAM_TYPE_DATA = 130
+
+        private const val READ_CHUNK_BYTES = 16 * 1024
+        private const val EVENT_READY_POLL_MILLIS = 25L
+        private const val NANOS_PER_MILLISECOND = 1_000_000L
     }
 }
 
