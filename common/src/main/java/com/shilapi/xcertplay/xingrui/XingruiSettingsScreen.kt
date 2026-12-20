@@ -59,6 +59,7 @@ import com.shilapi.xcertplay.ScreenLogLine
 import com.shilapi.xcertplay.host.R
 import com.shilapi.xcertplay.orchestration.WirelessHotspotMode
 import com.shilapi.xcertplay.ui.components.LvIcon
+import com.shilapi.xcertplay.xingrui.probe.LiveVehicleSignalsSnapshot
 import com.shilapi.xcertplay.xingrui.update.LanApkPushServer
 import com.shilapi.xcertplay.xingrui.update.QrCodeMatrix
 
@@ -71,8 +72,10 @@ enum class XingruiSettingsTab(val title: String, @param:DrawableRes val icon: In
 data class XingruiSettingsState(
     val darkMode: Boolean,
     val versionName: String,
+    val hideTopBar: Boolean,
     val keepBottomBar: Boolean,
     val clarity: XingruiPreset.ClarityPreset,
+    val quickCapsuleEnabled: Boolean,
     val highRefreshRate: Boolean,
     val appearanceMode: XingruiPreset.AppearanceMode,
     val safeAreaConfigured: Boolean,
@@ -94,6 +97,7 @@ data class XingruiSettingsState(
     val lanPushSession: LanApkPushServer.ActiveSessionInfo?,
     val lanPushStatusText: String,
     val pendingLanApk: LanApkPushServer.PendingLanApk?,
+    val liveSignals: LiveVehicleSignalsSnapshot,
     val driveModeCaptureStatus: String,
     val driveModeSnapshotCount: Int,
     val latestCapturedKeyText: String,
@@ -105,8 +109,10 @@ data class XingruiSettingsState(
 data class XingruiSettingsActions(
     val onCloseAndApply: () -> Unit,
     val onDiscard: () -> Unit,
+    val onHideTopBarChange: (Boolean) -> Unit,
     val onKeepBottomBarChange: (Boolean) -> Unit,
     val onClarityChange: (XingruiPreset.ClarityPreset) -> Unit,
+    val onQuickCapsuleChange: (Boolean) -> Unit,
     val onHighRefreshChange: (Boolean) -> Unit,
     val onAppearanceChange: (XingruiPreset.AppearanceMode) -> Unit,
     val onOpenSafeAreaEditor: () -> Unit,
@@ -126,6 +132,7 @@ data class XingruiSettingsActions(
     val onStopLanPush: () -> Unit,
     val onConfirmLanApkInstall: () -> Unit,
     val onRejectLanApkInstall: () -> Unit,
+    val onRefreshLiveSignals: () -> Unit,
     val onCaptureDriveModeStep: (String) -> Unit,
     val onClearDriveModeCapture: () -> Unit,
     val onExportProbe: () -> Unit,
@@ -604,6 +611,13 @@ private fun DisplayTabContent(
 ) {
     SettingsSection("星瑞画面", palette) {
         SettingsSwitchRow(
+            label = "隐藏原车顶部状态栏（防双栏重叠）",
+            checked = state.hideTopBar,
+            onCheckedChange = actions.onHideTopBarChange,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsSwitchRow(
             label = "保留原车底部空调栏",
             checked = state.keepBottomBar,
             onCheckedChange = actions.onKeepBottomBarChange,
@@ -617,6 +631,13 @@ private fun DisplayTabContent(
             onSelected = { idx -> actions.onClarityChange(XingruiPreset.ClarityPreset.entries[idx]) },
             palette = palette,
             compact = compactSeg,
+        )
+        SectionDivider(palette)
+        SettingsSwitchRow(
+            label = "投屏快捷微胶囊（3秒自动淡化）",
+            checked = state.quickCapsuleEnabled,
+            onCheckedChange = actions.onQuickCapsuleChange,
+            palette = palette,
         )
         SectionDivider(palette)
         SettingsSwitchRow(
@@ -799,6 +820,43 @@ private fun UpdateTabContent(
         )
     }
 
+    val sig = state.liveSignals
+    SettingsSection("实时车况对账卡（已破案 VHAL 信号 · 纯只读）", palette) {
+        SettingsActionRow(
+            label = "刷新实车 VHAL 实时读数",
+            trailing = sig.statusNote,
+            enabled = true,
+            onClick = actions.onRefreshLiveSignals,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsValueRow(
+            label = "驾驶模式候选 (0x2140A595)",
+            value = sig.formatDriveMode(),
+            showChevron = false,
+            onClick = null,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsValueRow(
+            label = "12V 蓄电池电压 (0x21408006)",
+            value = sig.formatBatteryVoltage(),
+            showChevron = false,
+            onClick = null,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        SettingsValueRow(
+            label = "机油温度 (0x11600304)",
+            value = sig.formatOilTemp(),
+            showChevron = false,
+            onClick = null,
+            palette = palette,
+        )
+        SectionDivider(palette)
+        LiveTireTelemetryRows(sig, palette)
+    }
+
     SettingsSection("v0.2 实车无截断全量硬件探针", palette) {
         SettingsActionRow(
             label = "一键导出 v0.2 全量硬件档案到 U 盘",
@@ -850,6 +908,68 @@ private fun UpdateTabContent(
             onClick = null,
             palette = palette,
         )
+    }
+}
+
+@Composable
+private fun LiveTireTelemetryRows(
+    sig: LiveVehicleSignalsSnapshot,
+    palette: XingruiPalette,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 18.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = "四轮胎压 (0x17600309) & 胎温 (0x2140A460..463)",
+            color = palette.textPrimary,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Medium,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = sig.formatTireWheel("左前", sig.tirePressureFlKpa, sig.tireTempFlC),
+                color = palette.textSecondary,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = sig.formatTireWheel("右前", sig.tirePressureFrKpa, sig.tireTempFrC),
+                color = palette.textSecondary,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = sig.formatTireWheel("左后", sig.tirePressureRlKpa, sig.tireTempRlC),
+                color = palette.textSecondary,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = sig.formatTireWheel("右后", sig.tirePressureRrKpa, sig.tireTempRrC),
+                color = palette.textSecondary,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        }
     }
 }
 

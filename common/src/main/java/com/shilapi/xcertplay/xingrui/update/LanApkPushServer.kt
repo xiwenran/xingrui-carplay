@@ -3,7 +3,9 @@ package com.shilapi.xcertplay.xingrui.update
 import android.content.Context
 import android.os.Build
 import com.shilapi.xcertplay.network.LocalOnlyHotspotManager
+import com.shilapi.xcertplay.network.System5GhzSoftApManager
 import com.shilapi.xcertplay.network.WirelessHotspotInfo
+import com.shilapi.xcertplay.network.WirelessHotspotManager
 import com.shilapi.xcertplay.xingrui.AppUpdater
 import com.shilapi.xcertplay.xingrui.core.LogSanitizer
 import fi.iki.elonen.NanoHTTPD
@@ -403,7 +405,7 @@ object LanApkPushController {
     private val lock = Any()
     private val sessionGeneration = AtomicLong(0L)
     private var server: LanApkPushServer? = null
-    private var tempHotspot: LocalOnlyHotspotManager? = null
+    private var tempHotspot: WirelessHotspotManager? = null
 
     fun start(
         context: Context,
@@ -419,26 +421,53 @@ object LanApkPushController {
         }
 
         var lanIp = LanApkPushServer.findPreferredLanIpv4()
-        var startedHotspot: LocalOnlyHotspotManager? = null
+        var startedHotspot: WirelessHotspotManager? = null
         var hotspotInfo: WirelessHotspotInfo? = null
         if (lanIp == null) {
-            val manager = LocalOnlyHotspotManager(appContext)
-            try {
-                val info = manager.start(10_000L)
-                if (sessionGeneration.get() != myGen) {
-                    runCatching { manager.close() }
-                    throw IllegalStateException("推送通道启动已被取消或进入熄火休眠")
+            // 无现成局域网时优先走 System5GhzSoftApManager（5GHz 频段 + 完整 DHCP），失败再回退 LocalOnlyHotspotManager
+            var sysError: Throwable? = null
+            val sys5g = runCatching { System5GhzSoftApManager(appContext) }.getOrNull()
+            if (sys5g != null) {
+                try {
+                    val info = sys5g.start(10_000L)
+                    if (sessionGeneration.get() != myGen) {
+                        runCatching { sys5g.close() }
+                        throw IllegalStateException("推送通道启动已被取消或进入熄火休眠")
+                    }
+                    startedHotspot = sys5g
+                    hotspotInfo = info
+                    lanIp = (info.hostAddress as? Inet4Address)?.hostAddress
+                        ?: LanApkPushServer.findPreferredLanIpv4()
+                } catch (err: Throwable) {
+                    runCatching { sys5g.close() }
+                    if (err is IllegalStateException && err.message?.contains("取消") == true) throw err
+                    sysError = err
                 }
-                startedHotspot = manager
-                hotspotInfo = info
-                lanIp = (info.hostAddress as? Inet4Address)?.hostAddress
-                    ?: LanApkPushServer.findPreferredLanIpv4()
-            } catch (err: Throwable) {
-                runCatching { manager.close() }
-                if (err is IllegalStateException && err.message?.contains("取消") == true) throw err
-                throw IllegalStateException(
-                    "当前未连接 Wi-Fi 且无法拉起临时 5GHz 热点，请先开启车机 Wi-Fi 或热点（${LogSanitizer.sanitize(err.message)}）",
-                )
+            }
+
+            if (lanIp == null && startedHotspot == null) {
+                val fallbackManager = LocalOnlyHotspotManager(appContext)
+                try {
+                    val info = fallbackManager.start(10_000L)
+                    if (sessionGeneration.get() != myGen) {
+                        runCatching { fallbackManager.close() }
+                        throw IllegalStateException("推送通道启动已被取消或进入熄火休眠")
+                    }
+                    startedHotspot = fallbackManager
+                    hotspotInfo = info
+                    lanIp = (info.hostAddress as? Inet4Address)?.hostAddress
+                        ?: LanApkPushServer.findPreferredLanIpv4()
+                } catch (err: Throwable) {
+                    runCatching { fallbackManager.close() }
+                    if (err is IllegalStateException && err.message?.contains("取消") == true) throw err
+                    val detail = listOfNotNull(
+                        sysError?.message?.let { "5GHzSoftAP=${LogSanitizer.sanitize(it)}" },
+                        "LocalOnly=${LogSanitizer.sanitize(err.message)}",
+                    ).joinToString("; ")
+                    throw IllegalStateException(
+                        "当前未连接 Wi-Fi 且无法拉起临时 5GHz 热点，请先开启车机 Wi-Fi 或热点（$detail）",
+                    )
+                }
             }
         }
         val boundIp = lanIp ?: run {
@@ -504,7 +533,7 @@ object LanApkPushController {
     fun stop() {
         sessionGeneration.incrementAndGet()
         val oldServer: LanApkPushServer?
-        val oldHotspot: LocalOnlyHotspotManager?
+        val oldHotspot: WirelessHotspotManager?
         synchronized(lock) {
             oldServer = server
             oldHotspot = tempHotspot

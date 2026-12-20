@@ -14,6 +14,7 @@ import org.bouncycastle.crypto.params.X25519PublicKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer
 import java.security.GeneralSecurityException
 import java.security.SecureRandom
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -117,11 +118,32 @@ object AirPlayCrypto {
         return if (outputLength == output.size) output else output.copyOf(outputLength)
     }
 
-    /** Reusable high-rate decryptor; [ChaCha20Poly1305] construction is otherwise costly per frame. */
+    /**
+     * Reusable high-rate decryptor for video/audio hot paths.
+     * Caches [SecretKeySpec] and a per-thread platform [Cipher] (`ChaCha20/Poly1305/NoPadding`)
+     * at construction/first-thread use, updating only [IvParameterSpec] and writing directly into
+     * the caller's reused output buffer via 5-arg `doFinal`. Falls back seamlessly to a reused
+     * BouncyCastle [ChaCha20Poly1305] instance if the platform cipher is unavailable or fails.
+     */
     class ChaChaOpener(key: ByteArray) {
-        private val cipher = ChaCha20Poly1305()
-        private val keyParameter = KeyParameter(key.copyOf())
+        private val keyCopy = key.copyOf()
+        private val secretKeySpec = SecretKeySpec(keyCopy, "ChaCha20")
+        private val jcaCipher = ThreadLocal<Cipher?>()
+        private val bcCipher = ChaCha20Poly1305()
+        private val keyParameter = KeyParameter(keyCopy)
         private val nonce = ByteArray(NONCE_SIZE)
+        @Volatile private var usePlatform = platformChaChaAvailable
+
+        init {
+            if (usePlatform) {
+                try {
+                    jcaCipher.set(Cipher.getInstance(PLATFORM_CHACHA_TRANSFORMATION))
+                } catch (_: GeneralSecurityException) {
+                    usePlatform = false
+                    platformChaChaAvailable = false
+                }
+            }
+        }
 
         fun open(
             counter: Long,
@@ -130,19 +152,96 @@ object AirPlayCrypto {
             aad: ByteArray,
             output: ByteArray,
         ): Int {
+            nonce[0] = 0
+            nonce[1] = 0
+            nonce[2] = 0
+            nonce[3] = 0
             var value = counter
             for (index in 4 until NONCE_SIZE) {
                 nonce[index] = value.toByte()
                 value = value ushr 8
             }
-            require(ciphertextLength in 0..ciphertextAndTag.size)
-            // Conscrypt buffers complete AEAD input and allocates a result even for its
-            // caller-output overload. BC writes directly into the recycled output buffer.
-            cipher.init(false, AEADParameters(keyParameter, MAC_BITS, nonce, aad))
-            val processed = cipher.processBytes(ciphertextAndTag, 0, ciphertextLength, output, 0)
-            return processed + cipher.doFinal(output, processed)
+            return openWithNonce(
+                nonceBytes = nonce,
+                ciphertextAndTag = ciphertextAndTag,
+                ciphertextOffset = 0,
+                ciphertextLength = ciphertextLength,
+                aad = aad,
+                aadOffset = 0,
+                aadLength = aad.size,
+                output = output,
+                outputOffset = 0,
+            )
+        }
+
+        fun openWithNonce(
+            nonceBytes: ByteArray,
+            ciphertextAndTag: ByteArray,
+            ciphertextOffset: Int,
+            ciphertextLength: Int,
+            aad: ByteArray,
+            aadOffset: Int,
+            aadLength: Int,
+            output: ByteArray,
+            outputOffset: Int = 0,
+        ): Int {
+            require(nonceBytes.size == NONCE_SIZE) { "Nonce must be $NONCE_SIZE bytes" }
+            require(ciphertextOffset >= 0 && ciphertextLength >= 0 && ciphertextOffset + ciphertextLength <= ciphertextAndTag.size)
+            require(aadOffset >= 0 && aadLength >= 0 && aadOffset + aadLength <= aad.size)
+            require(outputOffset >= 0 && outputOffset <= output.size)
+
+            if (usePlatform && platformChaChaAvailable) {
+                val cipher = obtainPlatformCipher()
+                if (cipher != null) {
+                    try {
+                        cipher.init(Cipher.DECRYPT_MODE, secretKeySpec, IvParameterSpec(nonceBytes))
+                        if (aadLength > 0) {
+                            cipher.updateAAD(aad, aadOffset, aadLength)
+                        }
+                        return cipher.doFinal(
+                            ciphertextAndTag,
+                            ciphertextOffset,
+                            ciphertextLength,
+                            output,
+                            outputOffset,
+                        )
+                    } catch (badTag: AEADBadTagException) {
+                        throw badTag
+                    } catch (_: Exception) {
+                        // Platform provider rejected the 5-arg direct-output path or parameters;
+                        // seamlessly fall back to the reused BouncyCastle instance.
+                        usePlatform = false
+                    }
+                }
+            }
+
+            bcCipher.init(false, AEADParameters(keyParameter, MAC_BITS, nonceBytes))
+            if (aadLength > 0) {
+                bcCipher.processAADBytes(aad, aadOffset, aadLength)
+            }
+            val processed = bcCipher.processBytes(
+                ciphertextAndTag,
+                ciphertextOffset,
+                ciphertextLength,
+                output,
+                outputOffset,
+            )
+            return processed + bcCipher.doFinal(output, outputOffset + processed)
+        }
+
+        private fun obtainPlatformCipher(): Cipher? {
+            jcaCipher.get()?.let { return it }
+            return try {
+                Cipher.getInstance(PLATFORM_CHACHA_TRANSFORMATION).also(jcaCipher::set)
+            } catch (_: GeneralSecurityException) {
+                usePlatform = false
+                platformChaChaAvailable = false
+                null
+            }
         }
     }
+
+    private const val PLATFORM_CHACHA_TRANSFORMATION = "ChaCha20/Poly1305/NoPadding"
 
     /** A platform decrypt cipher initialized for [key]/[nonce], or null to use BouncyCastle. */
     private fun platformCipher(key: ByteArray, nonce: ByteArray): Cipher? {

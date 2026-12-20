@@ -10,6 +10,7 @@ import kotlinx.coroutines.withContext
 
 import android.Manifest
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -186,16 +187,21 @@ import com.shilapi.xcertplay.transport.Iap2IdentificationConfig
 import com.shilapi.xcertplay.transport.Iap2LocationProvider
 import com.shilapi.xcertplay.transport.UsbDeviceId
 import com.shilapi.xcertplay.xingrui.AppUpdater
+import com.shilapi.xcertplay.xingrui.CarQuickActions
 import com.shilapi.xcertplay.xingrui.VehicleProbeExporter
 import com.shilapi.xcertplay.xingrui.XingruiHomeScreen
 import com.shilapi.xcertplay.xingrui.XingruiPreset
+import com.shilapi.xcertplay.xingrui.XingruiQuickCapsuleOverlay
 import com.shilapi.xcertplay.xingrui.XingruiSettingsActions
 import com.shilapi.xcertplay.xingrui.XingruiSettingsScreen
 import com.shilapi.xcertplay.xingrui.XingruiSettingsState
 import com.shilapi.xcertplay.xingrui.core.CarReturnCoordinator
 import com.shilapi.xcertplay.xingrui.core.LogSanitizer
+import com.shilapi.xcertplay.xingrui.core.SafeBitmapDecoder
 import com.shilapi.xcertplay.xingrui.core.VehiclePowerManager
 import com.shilapi.xcertplay.xingrui.probe.KeyEventProbeRecorder
+import com.shilapi.xcertplay.xingrui.probe.LiveVehicleSignalsMonitor
+import com.shilapi.xcertplay.xingrui.probe.LiveVehicleSignalsSnapshot
 import com.shilapi.xcertplay.xingrui.update.LanApkInstaller
 import com.shilapi.xcertplay.xingrui.update.LanApkPushController
 import com.shilapi.xcertplay.xingrui.update.LanApkPushServer
@@ -444,7 +450,7 @@ class CarPlayHostActivity : ComponentActivity() {
     /** View areas declared by the current controller; null for a web display or no controller. */
     private var viewAreas: CarPlayViewAreas? = null
     private var displayScaleTenths by mutableIntStateOf(CarPlayDisplayScale.DEFAULT_TENTHS)
-    private var hevcEnabled by mutableStateOf(true)
+    private var hevcEnabled by mutableStateOf(false)
     private var hevcSoftwareDecoderEnabled by mutableStateOf(false)
     private var advancedAudioChannelMappingSupported = false
     private var advancedAudioChannelMapping by mutableStateOf(false)
@@ -461,7 +467,7 @@ class CarPlayHostActivity : ComponentActivity() {
     private var videoFrameLogsEnabled by mutableStateOf(false)
     private var mediaMetricsEnabled by mutableStateOf(false)
     private var audioPacketCaptureEnabled by mutableStateOf(false)
-    private var moreGesturesToSettings by mutableStateOf(false)
+    private var moreGesturesToSettings by mutableStateOf(true)
     private var autoStartOnBoot by mutableStateOf(false)
     private var manufacturer by mutableStateOf(AirPlayPersistence.DEFAULT_MANUFACTURER)
     private var model by mutableStateOf(AirPlayPersistence.DEFAULT_MODEL)
@@ -582,6 +588,11 @@ class CarPlayHostActivity : ComponentActivity() {
     private var menuOpen by mutableStateOf(false)
     private var xingruiAdvancedSettingsOpen by mutableStateOf(false)
     private var xingruiAppearanceMode by mutableStateOf(XingruiPreset.AppearanceMode.SYSTEM)
+    private var xingruiQuickCapsuleEnabled by mutableStateOf(true)
+    private var xingruiLiveSignals by mutableStateOf(LiveVehicleSignalsSnapshot())
+    private var liveSignalsMonitor: LiveVehicleSignalsMonitor? = null
+    private var ecarxSteeringReceiver: BroadcastReceiver? = null
+    private var xingruiShowQuickExitDialog by mutableStateOf(false)
     private var xingruiUpdateStatus by mutableStateOf("")
     private var xingruiCheckingUpdate by mutableStateOf(false)
     private var xingruiDownloadingProgress by mutableStateOf<Int?>(null)
@@ -763,6 +774,12 @@ class CarPlayHostActivity : ComponentActivity() {
         airPlayIdentity = AirPlayPersistence.loadIdentity(this)
         XingruiPreset.applyDefaultsIfNeeded(this)
         xingruiAppearanceMode = XingruiPreset.loadAppearanceMode(this)
+        xingruiQuickCapsuleEnabled = XingruiPreset.loadQuickCapsuleEnabled(this)
+        registerEcarxSteeringReceiver()
+        CarReturnCoordinator.registerHook("ecarx-steering-receiver", order = 30) {
+            unregisterEcarxSteeringReceiver()
+            stopLiveVehicleSignalsMonitor()
+        }
         CarPlayBackgroundSession.ensurePowerProtection(applicationContext)
         CarPlayBackgroundSession.attachActiveHost(
             host = this,
@@ -1047,6 +1064,7 @@ class CarPlayHostActivity : ComponentActivity() {
 
     override fun onStop() {
         stopMicrophoneGainTest()
+        stopLiveVehicleSignalsMonitor()
         VehiclePowerManager.onHostVisibilityChanged(visible = false)
         // 通电期退后台仅冻结渲染，音频与局域网服务按需保留；真实熄火由进程级 STRMODE 总闸 100ms 全断。
         super.onStop()
@@ -1077,6 +1095,9 @@ class CarPlayHostActivity : ComponentActivity() {
 
     override fun onDestroy() {
         CarPlayBackgroundSession.detachActiveHost(this)
+        CarReturnCoordinator.unregisterHook("ecarx-steering-receiver")
+        unregisterEcarxSteeringReceiver()
+        stopLiveVehicleSignalsMonitor()
         stopVehicleDiagnostics()
         stopLanPushServerUi()
         CarPlayBackgroundSession.audioFocus(this).release(this)
@@ -1117,6 +1138,7 @@ class CarPlayHostActivity : ComponentActivity() {
 
     private fun handleHostStrSleepCutoff() {
         stopMicrophoneGainTest()
+        stopLiveVehicleSignalsMonitor()
         stopVehicleDiagnostics()
         stopLanPushServerUi()
         restartGeneration += 1
@@ -1414,7 +1436,10 @@ class CarPlayHostActivity : ComponentActivity() {
             val bars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
             )
-            target.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            // hideTopBar=true 时顶部强制 0 留白彻底消除双状态栏重叠；hideBottomBar=false 时仅保留底栏（1920x968），true 时满屏 1920x1080
+            val topPad = if (hideTopBar) 0 else bars.top
+            val bottomPad = if (hideBottomBar) 0 else bars.bottom
+            target.setPadding(bars.left, topPad, bars.right, bottomPad)
             insets
         }
     }
@@ -1483,6 +1508,7 @@ class CarPlayHostActivity : ComponentActivity() {
         AirPlayPersistence.saveHideBottomBar(this, hideBottomBar)
         AirPlayPersistence.saveSafeAreaDrawOutside(this, safeAreaDrawOutside)
         XingruiPreset.saveAppearanceMode(this, xingruiAppearanceMode)
+        XingruiPreset.saveQuickCapsuleEnabled(this, xingruiQuickCapsuleEnabled)
     }
 
     private fun captureSettingsBaseline(): SettingsBaseline {
@@ -1506,6 +1532,7 @@ class CarPlayHostActivity : ComponentActivity() {
         val baseline = settingsBaseline ?: return
         loadPersistedSettings()
         xingruiAppearanceMode = XingruiPreset.loadAppearanceMode(this)
+        xingruiQuickCapsuleEnabled = XingruiPreset.loadQuickCapsuleEnabled(this)
         resetWebDisplayDrafts()
         updateWebDisplayPreviews()
         baseline.safeAreaSize?.let { size ->
@@ -2041,20 +2068,28 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     private fun defaultAirPlayIconBytes(): ByteArray =
-        resources.openRawResource(R.raw.placeholder_icon).use { it.readBytes() }
+        SafeBitmapDecoder.defaultOemIconPngBytes()
 
     private fun updateAirPlayIconPreview() {
         val custom = AirPlayPersistence.loadCustomAirPlayIconFile(this)
-        var customBitmap: Bitmap? = null
-        if (custom != null) {
-            customBitmap = BitmapFactory.decodeFile(custom.absolutePath)
-            if (customBitmap == null) {
-                AirPlayPersistence.clearCustomAirPlayIcon(this)
+        lifecycleScope.launch(Dispatchers.IO) {
+            var customBitmap: Bitmap? = null
+            if (custom != null) {
+                customBitmap = SafeBitmapDecoder.decodeCustomOemIconPreview(custom)
+                if (customBitmap == null) {
+                    AirPlayPersistence.clearCustomAirPlayIcon(this@CarPlayHostActivity)
+                }
+            }
+            val bitmap = customBitmap ?: SafeBitmapDecoder.createDefaultOemIconBitmap()
+            val imageBitmap = bitmap.asImageBitmap()
+            val isCustom = customBitmap != null
+            withContext(Dispatchers.Main) {
+                if (!isFinishing && !isDestroyed) {
+                    airPlayIcon = imageBitmap
+                    airPlayIconCustom = isCustom
+                }
             }
         }
-        val bitmap = customBitmap ?: BitmapFactory.decodeResource(resources, R.raw.placeholder_icon)
-        airPlayIcon = bitmap?.asImageBitmap()
-        airPlayIconCustom = customBitmap != null
     }
 
     private fun currentActivitySize(): DisplaySize? {
@@ -2785,6 +2820,7 @@ class CarPlayHostActivity : ComponentActivity() {
         updateSafeAreaSummary()
         updateDebugOverlays()
         settingsLogSnapshot = captureSettingsLogSnapshot()
+        startLiveVehicleSignalsMonitor()
         clearScreenLogs()
         appendLog("Settings opened; CarPlay handshake reset")
         updateResolutionMenu()
@@ -2833,6 +2869,7 @@ class CarPlayHostActivity : ComponentActivity() {
 
     private fun finishSettingsMenu(prefix: String) {
         if (!menuOpen) return
+        stopLiveVehicleSignalsMonitor()
         stopLanPushServerUi()
         stopMicrophoneGainTest()
         menuOpen = false
@@ -3108,18 +3145,7 @@ class CarPlayHostActivity : ComponentActivity() {
             CarPlayTouchMapper.contacts(event, rect)
                 .map { it.copy(x = it.x * share[0], y = it.y * share[1]) }
         }
-        val queued = controller?.sendTouch(contacts) ?: false
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN,
-            MotionEvent.ACTION_POINTER_DOWN,
-            MotionEvent.ACTION_UP,
-            MotionEvent.ACTION_POINTER_UP,
-            MotionEvent.ACTION_CANCEL -> Log.i(
-                TAG,
-                "touch action=${MotionEvent.actionToString(event.actionMasked)} " +
-                    "pointers=${event.pointerCount} queued=$queued",
-            )
-        }
+        controller?.sendTouch(contacts)
         return true
     }
 
@@ -3328,8 +3354,12 @@ class CarPlayHostActivity : ComponentActivity() {
         val controller = WindowInsetsControllerCompat(window, window.decorView)
         if (hideTopBar) {
             controller.hide(WindowInsetsCompat.Type.statusBars())
+            @Suppress("DEPRECATION")
+            window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
         } else {
             controller.show(WindowInsetsCompat.Type.statusBars())
+            @Suppress("DEPRECATION")
+            window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
         }
         if (hideBottomBar) {
             controller.hide(WindowInsetsCompat.Type.navigationBars())
@@ -3338,7 +3368,55 @@ class CarPlayHostActivity : ComponentActivity() {
         }
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            @Suppress("DEPRECATION")
+            var flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+            if (hideTopBar) {
+                @Suppress("DEPRECATION")
+                flags = flags or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            }
+            if (hideBottomBar) {
+                @Suppress("DEPRECATION")
+                flags = flags or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            }
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = flags
+        }
+        ViewCompat.requestApplyInsets(window.decorView)
         applySystemBarAppearance()
+    }
+
+    private fun registerEcarxSteeringReceiver() {
+        if (ecarxSteeringReceiver != null) return
+        ecarxSteeringReceiver = KeyEventProbeRecorder.registerEcarxSteeringReceiver(applicationContext) { summary ->
+            runOnUiThread { xingruiLatestKeyText = summary }
+        }
+    }
+
+    private fun unregisterEcarxSteeringReceiver() {
+        val receiver = ecarxSteeringReceiver ?: return
+        ecarxSteeringReceiver = null
+        runCatching { applicationContext.unregisterReceiver(receiver) }
+    }
+
+    private fun startLiveVehicleSignalsMonitor() {
+        stopLiveVehicleSignalsMonitor()
+        val monitor = LiveVehicleSignalsMonitor(applicationContext) { snap ->
+            runOnUiThread { xingruiLiveSignals = snap }
+        }
+        liveSignalsMonitor = monitor
+        lifecycleScope.launch(Dispatchers.IO) {
+            monitor.startAndReadInitial()
+        }
+    }
+
+    private fun stopLiveVehicleSignalsMonitor() {
+        val old = liveSignalsMonitor ?: return
+        liveSignalsMonitor = null
+        runCatching { old.close() }
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -3435,6 +3513,65 @@ class CarPlayHostActivity : ComponentActivity() {
                 }
                 debugLogsEnabled -> StreamingLogOverlay(screenLogs, Modifier.align(Alignment.BottomStart))
             }
+            if (!safeAreaEditorActive && !menuOpen && !homeVisible && xingruiQuickCapsuleEnabled) {
+                XingruiQuickCapsuleOverlay(
+                    onOpenSettings = {
+                        xingruiAdvancedSettingsOpen = false
+                        openSettingsMenu()
+                    },
+                    onReturnCarHome = {
+                        if (!CarQuickActions.returnToOriginalCarHome(this@CarPlayHostActivity)) {
+                            Toast.makeText(this@CarPlayHostActivity, "无法回到原车桌面", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onLaunchCar360 = {
+                        if (!CarQuickActions.launchOriginalCar360(this@CarPlayHostActivity)) {
+                            Toast.makeText(
+                                this@CarPlayHostActivity,
+                                "未找到原车 360 环视应用（OneOSAvmApp / cn.carlinx.avm）",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    },
+                    onRequestRestoreExit = { xingruiShowQuickExitDialog = true },
+                )
+            }
+            if (xingruiShowQuickExitDialog) {
+                var pauseOnExit by remember { mutableStateOf(false) }
+                AlertDialog(
+                    onDismissRequest = { xingruiShowQuickExitDialog = false },
+                    title = { Text("彻底退出并 100% 归还原车机？") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("将立即关闭无线热点、释放音频与车机回调并终止进程（0 后台、0 耗电）。")
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { pauseOnExit = !pauseOnExit },
+                            ) {
+                                Checkbox(checked = pauseOnExit, onCheckedChange = { pauseOnExit = it })
+                                Text("同时暂停下次开机自动启动")
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                xingruiShowQuickExitDialog = false
+                                exitApplication(pauseAutoStartOnBoot = pauseOnExit)
+                            },
+                        ) {
+                            Text("立即彻底退出", color = androidx.compose.ui.graphics.Color(0xFFFF453A))
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { xingruiShowQuickExitDialog = false }) {
+                            Text("取消")
+                        }
+                    },
+                )
+            }
         }
     }
 
@@ -3479,8 +3616,10 @@ class CarPlayHostActivity : ComponentActivity() {
         val state = XingruiSettingsState(
             darkMode = effectiveDark,
             versionName = AppUpdater.currentVersionName(this),
+            hideTopBar = hideTopBar,
             keepBottomBar = !hideBottomBar,
             clarity = XingruiPreset.ClarityPreset.fromWidthMm(widthPhysicalMm),
+            quickCapsuleEnabled = xingruiQuickCapsuleEnabled,
             highRefreshRate = fps >= AirPlayDisplaySettings.MAX_FPS,
             appearanceMode = xingruiAppearanceMode,
             safeAreaConfigured = hasSafeArea,
@@ -3506,6 +3645,7 @@ class CarPlayHostActivity : ComponentActivity() {
             lanPushSession = xingruiLanPushSession,
             lanPushStatusText = xingruiLanPushStatus,
             pendingLanApk = xingruiPendingLanApk,
+            liveSignals = xingruiLiveSignals,
             driveModeCaptureStatus = xingruiDriveModeStatus,
             driveModeSnapshotCount = xingruiDriveModeCount,
             latestCapturedKeyText = xingruiLatestKeyText,
@@ -3528,12 +3668,19 @@ class CarPlayHostActivity : ComponentActivity() {
             onDiscard = {
                 cancelSettingsEdits()
             },
+            onHideTopBarChange = { hide ->
+                hideTopBar = hide
+                applyFullscreenMode()
+            },
             onKeepBottomBarChange = { keep ->
                 hideBottomBar = !keep
                 applyFullscreenMode()
             },
             onClarityChange = { preset ->
                 widthPhysicalMm = preset.widthPhysicalMm
+            },
+            onQuickCapsuleChange = { enabled ->
+                xingruiQuickCapsuleEnabled = enabled
             },
             onHighRefreshChange = { high ->
                 fps = if (high) AirPlayDisplaySettings.MAX_FPS else AirPlayDisplaySettings.MIN_FPS
@@ -3699,6 +3846,14 @@ class CarPlayHostActivity : ComponentActivity() {
                 LanApkPushController.rejectPendingApk()
                 xingruiPendingLanApk = null
                 xingruiLanPushStatus = "已取消并删除暂存安装包"
+            },
+            onRefreshLiveSignals = {
+                val monitor = liveSignalsMonitor
+                if (monitor != null) {
+                    lifecycleScope.launch(Dispatchers.IO) { monitor.refreshOnce() }
+                } else {
+                    startLiveVehicleSignalsMonitor()
+                }
             },
             onCaptureDriveModeStep = { label ->
                 xingruiDriveModeStatus = "正在只读采集「$label」…"

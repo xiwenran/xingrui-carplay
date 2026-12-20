@@ -140,20 +140,28 @@ internal class SessionLogFile(
         }
     }
 
-    /** 以纯文本形式快照当前内存环形日志（供设置页查看或拼入探针报告）。 */
-    fun snapshotText(): String = String(snapshotBytes(), StandardCharsets.UTF_8)
+    /** 以脱敏纯文本形式快照当前内存环形日志（供设置页查看或拼入探针报告）。 */
+    fun snapshotText(): String = LogSanitizer.sanitize(String(snapshotRawBytes(), StandardCharsets.UTF_8))
+
+    /** 读取最近 [limit] 行并统一脱敏（供 UI 或诊断读取，避免热路径 append 执行正则）。 */
+    fun readRecentText(limit: Int = 80): String {
+        if (limit <= 0) return ""
+        val raw = String(snapshotRawBytes(), StandardCharsets.UTF_8)
+        if (raw.isEmpty()) return ""
+        val tail = raw.trimEnd('\n').split('\n').takeLast(limit).joinToString("\n")
+        return LogSanitizer.sanitize(tail)
+    }
 
     /** 取最近 [limit] 行内存日志（供设置页弹窗零磁盘 I/O 瞬时展示）。 */
     fun recentLines(limit: Int = 80): List<String> {
-        if (limit <= 0) return emptyList()
-        val text = snapshotText()
+        val text = readRecentText(limit)
         if (text.isEmpty()) return emptyList()
-        return text.trimEnd('\n').split('\n').takeLast(limit)
+        return text.split('\n')
     }
 
-    /** 仅在显式诊断导出时执行：同目录 .tmp + fsync + 原子 renameTo 落盘。 */
+    /** 仅在显式诊断导出时执行：统一脱敏后以同目录 .tmp + fsync + 原子 renameTo 落盘。 */
     fun exportToFileAtomic(target: File): File {
-        val payload = snapshotBytes()
+        val payload = snapshotText().toByteArray(StandardCharsets.UTF_8)
         val parent = target.absoluteFile.parentFile
         if (parent != null && !parent.exists()) {
             parent.mkdirs()
@@ -176,7 +184,7 @@ internal class SessionLogFile(
         }
     }
 
-    private fun snapshotBytes(): ByteArray = lock.withLock {
+    private fun snapshotRawBytes(): ByteArray = lock.withLock {
         val total = headBytes + retentionMarker.size + tailBytes
         val out = ByteArrayOutputStream(total.coerceAtLeast(64))
         headRecords.forEach { out.write(it) }
@@ -195,9 +203,9 @@ internal class SessionLogFile(
     }
 
     private fun appendRecordLocked(rawLine: String) {
-        val sanitized = LogSanitizer.sanitize(rawLine)
+        // 热路径写内存不执行 LogSanitizer 5 道正则，统一延后至 readRecentText / snapshotText / 导出落盘阶段脱敏。
         val maxRecordBytes = maxBytes - headBytes - RETENTION_MARKER_RESERVE - TRUNCATION_MARKER_RESERVE - 1
-        var bytes = sanitized.toByteArray(StandardCharsets.UTF_8)
+        var bytes = rawLine.toByteArray(StandardCharsets.UTF_8)
         var truncationMarker = ByteArray(0)
         if (bytes.size > maxRecordBytes) {
             val originalSize = bytes.size

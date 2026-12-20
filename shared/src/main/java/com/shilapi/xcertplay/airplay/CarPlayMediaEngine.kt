@@ -157,6 +157,8 @@ class CarPlayMediaEngine(
         val audio = AudioStream(key, type)
         val (dataPort, controlPort) = audio.listen(
             object : AudioStream.Listener {
+                override fun wantsPacketCapture(): Boolean = capture != null
+
                 override fun onStarted(firstSample: Int) {
                     meta.firstSample = firstSample
                     meta.originNs = System.nanoTime()

@@ -11,9 +11,13 @@ import java.nio.file.Files
 class XingruiThinLayerTest {
     @Test
     fun clarityPresetMapsPhysicalWidthCorrectly() {
-        assertEquals(XingruiPreset.ClarityPreset.FINE, XingruiPreset.ClarityPreset.fromWidthMm(350))
-        assertEquals(XingruiPreset.ClarityPreset.STANDARD, XingruiPreset.ClarityPreset.fromWidthMm(250))
-        assertEquals(XingruiPreset.ClarityPreset.LARGE, XingruiPreset.ClarityPreset.fromWidthMm(150))
+        assertEquals(160, XingruiPreset.ClarityPreset.RETINA_COMPACT.widthPhysicalMm)
+        assertEquals(215, XingruiPreset.ClarityPreset.FINE.widthPhysicalMm)
+        assertEquals(280, XingruiPreset.ClarityPreset.RELAXED.widthPhysicalMm)
+        assertEquals(XingruiPreset.ClarityPreset.RETINA_COMPACT, XingruiPreset.ClarityPreset.fromWidthMm(160))
+        assertEquals(XingruiPreset.ClarityPreset.FINE, XingruiPreset.ClarityPreset.fromWidthMm(215))
+        assertEquals(XingruiPreset.ClarityPreset.RELAXED, XingruiPreset.ClarityPreset.fromWidthMm(280))
+        assertEquals(XingruiPreset.ClarityPreset.RELAXED, XingruiPreset.ClarityPreset.fromWidthMm(350))
     }
 
     @Test

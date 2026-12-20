@@ -66,6 +66,9 @@ internal class SessionLog : Closeable {
         )
     }
 
+    fun readRecentText(limit: Int = 80): String =
+        synchronized(lock) { activeLog?.readRecentText(limit).orEmpty() }
+
     fun recentLines(limit: Int = 80): List<String> =
         synchronized(lock) { activeLog?.recentLines(limit).orEmpty() }
 

@@ -2,6 +2,7 @@ package com.shilapi.xcertplay.airplay
 
 import android.util.Log
 import com.shilapi.xcertplay.media.MediaCodecSupport
+import java.io.BufferedInputStream
 import java.io.Closeable
 import java.io.InputStream
 import java.net.InetAddress
@@ -78,9 +79,11 @@ class ScreenStream(private val key: ByteArray) : Closeable {
     private fun run(sock: Socket) {
         // Receive and decrypt feed the decoder directly; a late frame is a visible stutter.
         runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) }
+        runCatching { sock.tcpNoDelay = true }
+        runCatching { sock.receiveBufferSize = SOCKET_RCVBUF_BYTES }
         var failure: Throwable? = null
         try {
-            val input = sock.getInputStream()
+            val input = BufferedInputStream(sock.getInputStream(), INPUT_BUFFER_BYTES)
             val header = ByteArray(HEADER_LEN)
             while (!closed.get()) {
                 if (!readFully(input, header, HEADER_LEN)) break
@@ -175,6 +178,8 @@ class ScreenStream(private val key: ByteArray) : Closeable {
         const val OP_VIDEO_FRAME = 0
         const val OP_VIDEO_CONFIG = 1
         const val MAX_BODY = 8 * 1024 * 1024
+        const val SOCKET_RCVBUF_BYTES = 512 * 1024
+        const val INPUT_BUFFER_BYTES = 64 * 1024
     }
 }
 

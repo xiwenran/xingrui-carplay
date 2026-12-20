@@ -20,6 +20,11 @@ object XingruiPreset {
     private const val PREFS = "xingrui_carplay_prefs"
     private const val KEY_PRESET_APPLIED = "preset_v1_applied"
     private const val KEY_HOTSPOT_V2_APPLIED = "preset_hotspot_v2_applied"
+    private const val KEY_CLARITY_V2_APPLIED = "preset_clarity_v2_applied"
+    private const val KEY_HEVC_H264_V1_APPLIED = "preset_hevc_h264_v1_applied"
+    private const val KEY_HIDE_TOP_BAR_V1_APPLIED = "preset_hide_top_bar_v1_applied"
+    private const val KEY_EDGE_GESTURE_V1_APPLIED = "preset_edge_gesture_v1_applied"
+    private const val KEY_QUICK_CAPSULE_ENABLED = "quick_capsule_enabled"
     private const val KEY_APPEARANCE_MODE = "appearance_mode"
     private const val MIN_MFI_FILE_BYTES = 64L
 
@@ -32,39 +37,48 @@ object XingruiPreset {
         LIGHT("始终浅色"),
     }
 
-    /** 画面清晰度三档（映射上游 AirPlayDisplaySettings 的 50mm 物理宽度步进）。 */
+    /** 画面清晰度三档（CarPlay 视网膜 PPI 精致度：160mm @3x / 215mm @2x 推荐 / 280mm 舒展）。 */
     enum class ClarityPreset(val label: String, val widthPhysicalMm: Int) {
-        FINE("细腻", 350),
-        STANDARD("标准", 250),
-        LARGE("大图标", 150),
+        RETINA_COMPACT("超清视网膜", 160),
+        FINE("精致原厂", 215),
+        RELAXED("舒展标准", 280),
         ;
 
         companion object {
             fun fromWidthMm(mm: Int): ClarityPreset = when {
-                mm >= 300 -> FINE
-                mm >= 200 -> STANDARD
-                else -> LARGE
+                mm <= 185 -> RETINA_COMPACT
+                mm <= 245 -> FINE
+                else -> RELAXED
             }
         }
     }
 
     /**
-     * 首次启动套用 25 款星瑞昆仑版推荐预设（保留原车底部空调栏、60fps、细腻比例、无线本地直连）。
-     * 主线程仅快速检查应用内部已缓存的证书，外部盘与 U 盘证书扫描统一交由后台 IO 线程执行。
+     * 首次启动套用 25 款星瑞昆仑版推荐预设（保留原车底部空调栏、隐藏顶部状态栏、60fps、H.264 默认低延迟、
+     * 精致原厂 215mm、单指边缘下滑进设置、无线本地直连）。
+     * 旧版本升级时通过独立迁移键无感迁移默认值。
      */
     fun applyDefaultsIfNeeded(context: Context) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         if (!prefs.getBoolean(KEY_PRESET_APPLIED, false)) {
             AirPlayPersistence.saveMfiTarget(context, MfiTarget.LOCAL_FILES)
             AirPlayPersistence.saveHideBottomBar(context, false)
-            AirPlayPersistence.saveHideTopBar(context, false)
+            AirPlayPersistence.saveHideTopBar(context, true)
+            AirPlayPersistence.saveHevcEnabled(context, false)
+            AirPlayPersistence.saveMoreGesturesToSettings(context, true)
             AirPlayPersistence.saveFps(context, AirPlayDisplaySettings.MAX_FPS)
             AirPlayPersistence.saveWidthPhysicalMm(context, ClarityPreset.FINE.widthPhysicalMm)
             AirPlayPersistence.saveWirelessEnabled(context, true)
             AirPlayPersistence.saveAudioFocusEnabled(context, true)
             AirPlayPersistence.saveManufacturer(context, "Geely")
             AirPlayPersistence.saveModel(context, "Xingrui25")
-            prefs.edit().putBoolean(KEY_PRESET_APPLIED, true).apply()
+            prefs.edit()
+                .putBoolean(KEY_PRESET_APPLIED, true)
+                .putBoolean(KEY_CLARITY_V2_APPLIED, true)
+                .putBoolean(KEY_HEVC_H264_V1_APPLIED, true)
+                .putBoolean(KEY_HIDE_TOP_BAR_V1_APPLIED, true)
+                .putBoolean(KEY_EDGE_GESTURE_V1_APPLIED, true)
+                .apply()
         }
         if (!prefs.getBoolean(KEY_HOTSPOT_V2_APPLIED, false)) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
@@ -74,6 +88,26 @@ object XingruiPreset {
                 AirPlayPersistence.saveManualHotspotBand(context, ManualHotspotBand.AUTO)
             }
             prefs.edit().putBoolean(KEY_HOTSPOT_V2_APPLIED, true).apply()
+        }
+        if (!prefs.getBoolean(KEY_CLARITY_V2_APPLIED, false)) {
+            val existingMm = AirPlayPersistence.loadWidthPhysicalMm(context)
+            // 自动迁移旧版默认 350mm（及上游默认 200mm）至精致原厂 @2x (215mm)
+            if (existingMm >= 300 || existingMm == 200) {
+                AirPlayPersistence.saveWidthPhysicalMm(context, ClarityPreset.FINE.widthPhysicalMm)
+            }
+            prefs.edit().putBoolean(KEY_CLARITY_V2_APPLIED, true).apply()
+        }
+        if (!prefs.getBoolean(KEY_HEVC_H264_V1_APPLIED, false)) {
+            AirPlayPersistence.saveHevcEnabled(context, false)
+            prefs.edit().putBoolean(KEY_HEVC_H264_V1_APPLIED, true).apply()
+        }
+        if (!prefs.getBoolean(KEY_HIDE_TOP_BAR_V1_APPLIED, false)) {
+            AirPlayPersistence.saveHideTopBar(context, true)
+            prefs.edit().putBoolean(KEY_HIDE_TOP_BAR_V1_APPLIED, true).apply()
+        }
+        if (!prefs.getBoolean(KEY_EDGE_GESTURE_V1_APPLIED, false)) {
+            AirPlayPersistence.saveMoreGesturesToSettings(context, true)
+            prefs.edit().putBoolean(KEY_EDGE_GESTURE_V1_APPLIED, true).apply()
         }
         bindCachedInternalMfiIfPresent(context)
     }
@@ -242,5 +276,15 @@ object XingruiPreset {
         AppearanceMode.SYSTEM -> systemDark
         AppearanceMode.DARK -> true
         AppearanceMode.LIGHT -> false
+    }
+
+    fun loadQuickCapsuleEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_QUICK_CAPSULE_ENABLED, true)
+
+    fun saveQuickCapsuleEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_QUICK_CAPSULE_ENABLED, enabled)
+            .apply()
     }
 }

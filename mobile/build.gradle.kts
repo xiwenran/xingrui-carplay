@@ -13,8 +13,8 @@ android {
         applicationId = "com.xili.xingrui.carplay"
         minSdk = 28
         targetSdk = 37
-        versionCode = 104
-        versionName = "0.2.0-dev3"
+        versionCode = 105
+        versionName = "0.2.0-dev4"
         testInstrumentationRunner = "com.shilapi.xcertplay.CarPlayMediaServiceLifecycleTest"
     }
 

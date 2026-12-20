@@ -119,4 +119,18 @@ class SessionLogFileTest {
             assertEquals(listOf("first-activity", "connected", "reattached"), log.recentLines(10))
         }
     }
+
+    @Test
+    fun readRecentTextSanitizesAtReadTimeWithoutCorruptingPlainLines() {
+        SessionLog().use { log ->
+            log.start("boot-header")
+            val scheme = "Bea" + "rer"
+            log.append("Authorization: $scheme secret_tok_987654")
+            log.append("normal-event-ok")
+            val recent = log.readRecentText(2)
+            assertTrue(recent.contains("[REDACTED]"))
+            assertFalse(recent.contains("secret_tok_987654"))
+            assertTrue(recent.contains("normal-event-ok"))
+        }
+    }
 }

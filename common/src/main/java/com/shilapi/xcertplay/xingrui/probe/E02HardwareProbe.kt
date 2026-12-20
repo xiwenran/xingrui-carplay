@@ -46,12 +46,16 @@ object E02HardwareProbe {
     private val ECARX_CLASSES = listOf(
         "com.ecarx.xui.adaptapi.car.Car",
         "com.ecarx.xui.adaptapi.car.ICar",
+        "com.ecarx.xui.adaptapi.car.sensor.CarSensor",
         "com.ecarx.xui.adaptapi.car.sensor.ISensor",
         "com.ecarx.xui.adaptapi.car.vehicle.IVehicle",
         "com.ecarx.xui.adaptapi.car.base.ICarFunction",
+        "com.ecarx.xui.adaptapi.car.key.ICarKey",
         "com.ecarx.xui.adaptapi.diminteraction.DimInteraction",
+        "com.ecarx.xui.adaptapi.device.Device",
         "com.ecarx.xui.adaptapi.device.ext.IDrPosClient",
         "com.ecarx.xui.adaptapi.navigation.dr.IDrPosClient",
+        "com.ecarx.xui.adaptapi.device.daynigntmode.IDayNightMode",
         "com.ecarx.xui.adaptapi.device.daynightmode.IDayNightMode",
         "com.ecarx.xui.adaptapi.ui.IDayNightMode",
         "com.ecarx.sdk.mediacenter.MediaCenterAPI",
@@ -64,8 +68,15 @@ object E02HardwareProbe {
         "ecarx_dim",
         "ecarx_mediacenter",
         "ecarx_vr",
+        "bdstar.render.engine",
         "avm",
         "evs",
+    )
+
+    const val AVM_SYSTEM_ETC_DIR = "/system/etc/automotive/evsapp/avm_ss11_a2"
+
+    private val AVM_HASH_EXTENSIONS = setOf(
+        "json", "xml", "cfg", "conf", "ini", "txt", "bin", "dat", "lut", "mesh", "yaml", "yml", "cal", "calib",
     )
 
     data class CalibHit(
@@ -221,6 +232,48 @@ object E02HardwareProbe {
         }
     }.trimEnd()
 
+    /** 3b) 全量无截断列出 /system/etc/automotive/evsapp/avm_ss11_a2 目录全部文件 */
+    fun listAvmDirectoryAllFiles(
+        rootDir: File = File(AVM_SYSTEM_ETC_DIR),
+    ): String = buildString {
+        appendLine("--- AVM 资源全目录清单 (${rootDir.absolutePath}) ---")
+        if (!rootDir.exists()) {
+            appendLine("(目录不存在)")
+            return@buildString
+        }
+        if (!rootDir.isDirectory || !rootDir.canRead()) {
+            appendLine("(目录不可读: isDirectory=${rootDir.isDirectory}, canRead=${rootDir.canRead()})")
+            return@buildString
+        }
+        val files = mutableListOf<File>()
+        val queue = ArrayDeque<File>()
+        queue.add(rootDir)
+        while (queue.isNotEmpty()) {
+            val dir = queue.removeFirst()
+            val children = runCatching { dir.listFiles() }.getOrNull()?.sortedBy { it.name } ?: continue
+            for (child in children) {
+                if (child.isDirectory) {
+                    queue.addLast(child)
+                } else {
+                    files.add(child)
+                }
+            }
+        }
+        appendLine("文件总数: ${files.size}")
+        files.sortedBy { it.absolutePath }.forEach { file ->
+            val rel = file.absolutePath.removePrefix(rootDir.absolutePath).trimStart('/')
+            val readable = file.canRead()
+            val size = runCatching { file.length() }.getOrDefault(0L)
+            val ext = file.extension.lowercase(Locale.US)
+            val hashSuffix = if (readable && ext in AVM_HASH_EXTENSIONS && size in 1..(16L * 1024L * 1024L)) {
+                runCatching { " sha256=${sha256File(file)}" }.getOrDefault("")
+            } else {
+                ""
+            }
+            appendLine("- $rel readable=$readable bytes=$size$hashSuffix")
+        }
+    }.trimEnd()
+
     /** 4) 亿咖通系统库类加载与 Binder 服务可达性只读探测 */
     fun probeEcarxLibraries(): String = buildString {
         appendLine("--- Class.forName 可达性 ---")
@@ -298,14 +351,26 @@ object E02HardwareProbe {
         results["_adaptapi_methods"] = methodNames.joinToString(", ")
 
         var connectedEvent = false
+        var standaloneCarSensor: Any? = null
         try {
             connectedEvent = connectAdaptApiIfSupported(carInstance, timeoutMs = 2_000L)
-            val sensorMgr = invokeFirstNoArg(carInstance, listOf("getSensorManager", "getISensor"))
+            var sensorMgr = waitForSensorManager(carInstance, waitMs = 800L)
+            var sensorSource = if (sensorMgr != null) "ICar.getSensorManager" else "none"
+            if (sensorMgr == null) {
+                standaloneCarSensor = tryCreateStandaloneCarSensor(context.applicationContext)
+                if (standaloneCarSensor != null) {
+                    sensorMgr = standaloneCarSensor
+                    sensorSource = "CarSensor.create"
+                }
+            }
             val carFunc = invokeFirstNoArg(carInstance, listOf("getICarFunction", "getCarFunction"))
             val carInfo = invokeFirstNoArg(carInstance, listOf("getCarInfoManager", "getICarInfo"))
+            val carKeyMgr = invokeFirstNoArg(carInstance, listOf("getCarKeyManager", "getICarKeyManager", "getCarKey"))
             results["_adaptapi_status"] =
-                "CONNECTED(watcherOk=$connectedEvent, sensorMgr=${sensorMgr != null}, " +
-                    "carFunction=${carFunc != null}, carInfo=${carInfo != null})"
+                "CONNECTED(watcherOk=$connectedEvent, sensorMgr=${sensorMgr != null}($sensorSource), " +
+                    "carFunction=${carFunc != null}, carInfo=${carInfo != null}, carKeyMgr=${carKeyMgr != null})"
+            results["_adaptapi_car_key_manager"] = probeCarKeyManagerReadOnly(carKeyMgr)
+            results["_adaptapi_device_daynight"] = probeEcarxDeviceDayNightReadOnly(context.applicationContext)
 
             for (spec in SignalRegistry.ALL_SPECS) {
                 val id = spec.adaptApiId ?: continue
@@ -333,10 +398,120 @@ object E02HardwareProbe {
                 carFunc = carFunc,
             )
         } finally {
+            if (standaloneCarSensor != null) {
+                runCatching { standaloneCarSensor.javaClass.getMethod("disconnect").invoke(standaloneCarSensor) }
+            }
             runCatching { carInstance.javaClass.getMethod("disconnect").invoke(carInstance) }
         }
         return results
     }
+
+    private fun waitForSensorManager(carInstance: Any, waitMs: Long): Any? {
+        invokeFirstNoArg(carInstance, listOf("getSensorManager", "getISensor"))?.let { return it }
+        val deadline = System.currentTimeMillis() + waitMs
+        while (System.currentTimeMillis() < deadline) {
+            runCatching { Thread.sleep(80L) }
+            invokeFirstNoArg(carInstance, listOf("getSensorManager", "getISensor"))?.let { return it }
+        }
+        return null
+    }
+
+    private fun tryCreateStandaloneCarSensor(appContext: Context): Any? {
+        val candidates = listOf(
+            "com.ecarx.xui.adaptapi.car.sensor.CarSensor",
+            "com.ecarx.xui.adaptapi.car.sensor.Sensor",
+        )
+        for (className in candidates) {
+            val cls = runCatching { Class.forName(className) }.getOrNull() ?: continue
+            val created = runCatching {
+                cls.getMethod("create", Context::class.java).invoke(null, appContext)
+            }.getOrNull() ?: continue
+            // 若返回的 CarSensor 实现了 IConnectable，等待其异步 connect 完成
+            connectAdaptApiIfSupported(created, timeoutMs = 1_500L)
+            return created
+        }
+        return null
+    }
+
+    private fun probeCarKeyManagerReadOnly(carKeyMgr: Any?): String = buildString {
+        appendLine("--- ICar.getCarKeyManager() 方控管理器只读探测 ---")
+        if (carKeyMgr == null) {
+            appendLine("(getCarKeyManager 返回 null)")
+            return@buildString
+        }
+        appendLine("实现类: ${carKeyMgr.javaClass.name}")
+        val methods = runCatching {
+            carKeyMgr.javaClass.methods
+                .filter { it.declaringClass != Any::class.java }
+                .map { m -> "${m.name}(${m.parameterTypes.joinToString(",") { it.simpleName }}):${m.returnType.simpleName}" }
+                .distinct()
+                .sorted()
+                .take(40)
+        }.getOrDefault(emptyList())
+        appendLine("方法清单(${methods.size}): ${methods.joinToString("; ")}")
+        val keyIface = runCatching { Class.forName("com.ecarx.xui.adaptapi.car.key.ICarKey") }.getOrNull()
+        if (keyIface != null) {
+            val consts = keyIface.fields
+                .filter { Modifier.isStatic(it.modifiers) && it.type == Int::class.javaPrimitiveType }
+                .take(30)
+                .mapNotNull { f -> runCatching { "${f.name}=${f.getInt(null)}" }.getOrNull() }
+            if (consts.isNotEmpty()) {
+                appendLine("ICarKey 常量: ${consts.joinToString(", ")}")
+            }
+        }
+    }.trimEnd()
+
+    /** 探测 Device.create(context) 与原厂拼写 com.ecarx.xui.adaptapi.device.daynigntmode.IDayNightMode */
+    fun probeEcarxDeviceDayNightReadOnly(appContext: Context): String = buildString {
+        appendLine("--- Device.create & IDayNightMode (daynigntmode) 只读探测 ---")
+        val deviceCls = runCatching { Class.forName("com.ecarx.xui.adaptapi.device.Device") }.getOrNull()
+        if (deviceCls == null) {
+            appendLine("(com.ecarx.xui.adaptapi.device.Device 不在 classpath)")
+            return@buildString
+        }
+        val device = runCatching {
+            deviceCls.getMethod("create", Context::class.java).invoke(null, appContext)
+        }.getOrNull()
+        if (device == null) {
+            appendLine("(Device.create 返回 null)")
+            return@buildString
+        }
+        try {
+            val connected = connectAdaptApiIfSupported(device, timeoutMs = 1_500L)
+            val methods = runCatching {
+                device.javaClass.methods
+                    .filter { it.declaringClass != Any::class.java && it.parameterCount == 0 }
+                    .map { it.name }
+                    .distinct()
+                    .sorted()
+                    .take(35)
+            }.getOrDefault(emptyList())
+            appendLine("Device 实现类=${device.javaClass.name} connected=$connected")
+            appendLine("Device 无参方法: ${methods.joinToString(", ")}")
+            val dnMgr = invokeFirstNoArg(
+                device,
+                listOf("getDayNightMode", "getIDayNightMode", "getDayNigntMode", "getDayNightManager"),
+            )
+            if (dnMgr == null) {
+                appendLine("DayNightMode 管理器: null")
+            } else {
+                appendLine("DayNightMode 管理器类: ${dnMgr.javaClass.name}")
+                val dnMethods = runCatching {
+                    dnMgr.javaClass.methods
+                        .filter { it.declaringClass != Any::class.java }
+                        .map { m -> "${m.name}(${m.parameterTypes.joinToString(",") { it.simpleName }})" }
+                        .distinct()
+                        .sorted()
+                        .take(25)
+                }.getOrDefault(emptyList())
+                appendLine("DayNightMode 方法: ${dnMethods.joinToString(", ")}")
+                val modeVal = invokeFirstNoArg(dnMgr, listOf("getDayNightMode", "getDayNightModeState", "getMode", "getCurrentDayNightMode"))
+                appendLine("DayNightMode 当前只读值: $modeVal")
+            }
+        } finally {
+            runCatching { device.javaClass.getMethod("disconnect").invoke(device) }
+        }
+    }.trimEnd()
 
     private fun connectAdaptApiIfSupported(carInstance: Any, timeoutMs: Long): Boolean {
         val alreadyConnected = runCatching {

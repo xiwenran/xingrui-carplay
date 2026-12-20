@@ -439,7 +439,13 @@ private class VideoDecoder(
                         check(System.nanoTime() - pendingSinceNs < INPUT_STALL_NS) {
                             "Video decoder input stalled; waiting for a new random access frame"
                         }
-                        Thread.sleep(2)
+                        val activeCodec = decoder
+                        if (activeCodec != null) {
+                            // 先排空输出槽位释放缓冲，替代盲目 Thread.sleep(2) 防止输入/输出缓冲互锁
+                            drainOutput(activeCodec, PENDING_DRAIN_WAIT_US)
+                        } else {
+                            Thread.sleep(2)
+                        }
                         continue
                     }
                     if (heldFrame != null && outputSurface == null) {
@@ -527,53 +533,99 @@ private class VideoDecoder(
         }
         require(csd.isNotEmpty()) { "Missing or invalid video parameter sets" }
         val parameters = VideoParameters.parse(codec, csd)
-        val format = MediaFormat.createVideoFormat(mime, parameters.width, parameters.height).apply {
-            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_INPUT_SIZE)
-            setByteBuffer("csd-0", ByteBuffer.wrap(csd))
-            if (pps != null) setByteBuffer("csd-1", ByteBuffer.wrap(pps))
-            // Unspecified VUI fields remain unspecified; do not force full range or BT.709.
-            if (parameters.colorStandard != -1) setInteger(MediaFormat.KEY_COLOR_STANDARD, parameters.colorStandard)
-            if (parameters.colorRange != -1) setInteger(MediaFormat.KEY_COLOR_RANGE, parameters.colorRange)
-            if (parameters.colorTransfer != -1) setInteger(MediaFormat.KEY_COLOR_TRANSFER, parameters.colorTransfer)
-            setInteger(MediaFormat.KEY_PRIORITY, 0)
-        }
-        val next = createDecoder(mime)
+        val format = buildVideoFormat(mime, parameters, csd, pps)
+        var next = createDecoder(mime)
+        val isMtkPreR = Build.VERSION.SDK_INT < Build.VERSION_CODES.R &&
+            next.name.contains(MTK_OMX_PREFIX, ignoreCase = true)
+        var activeFormat = format
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
                 next.codecInfo.getCapabilitiesForType(mime)
                     .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
-            ) format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            next.configure(format, surface, null, 0)
+            ) {
+                activeFormat.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            } else if (isMtkPreR) {
+                activeFormat.setInteger(KEY_MTK_VDEC_LOWLATENCY, 1)
+                activeFormat.setInteger(MediaFormat.KEY_OPERATING_RATE, MTK_OPERATING_RATE_FPS)
+            }
+            try {
+                next.configure(activeFormat, surface, null, 0)
+            } catch (mtkError: Exception) {
+                if (!isMtkPreR) throw mtkError
+                Log.w(
+                    TAG,
+                    "MTK low-latency configure failed on ${next.name}; retrying without $KEY_MTK_VDEC_LOWLATENCY",
+                    mtkError,
+                )
+                runCatching { next.release() }
+                next = createDecoder(mime)
+                activeFormat = buildVideoFormat(mime, parameters, csd, pps).apply {
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, MTK_OPERATING_RATE_FPS)
+                }
+                try {
+                    next.configure(activeFormat, surface, null, 0)
+                } catch (_: Exception) {
+                    runCatching { next.release() }
+                    next = createDecoder(mime)
+                    activeFormat = buildVideoFormat(mime, parameters, csd, pps)
+                    next.configure(activeFormat, surface, null, 0)
+                }
+            }
             next.start()
         } catch (error: Exception) {
-            next.release()
+            runCatching { next.release() }
             throw error
         }
-        decoder = next
+        val configuredCodec = next
+        decoder = configuredCodec
         syncGate = VideoSyncGate(codec)
         pump = VideoDecodePump(object : VideoDecodePump.Port {
-            override fun drain() = drainOutput(next)
+            override fun drain() = drainOutput(configuredCodec)
             override fun queue(bytes: ByteArray, size: Int, presentationTimeUs: Long): Boolean {
-                val index = next.dequeueInputBuffer(0)
+                val index = configuredCodec.dequeueInputBuffer(0)
                 if (index < 0) {
                     inputRetries++
                     return false
                 }
-                val input = checkNotNull(next.getInputBuffer(index)) { "Missing video input buffer" }
+                val input = checkNotNull(configuredCodec.getInputBuffer(index)) { "Missing video input buffer" }
                 input.clear()
                 check(size <= input.remaining()) { "Video access unit exceeds decoder input capacity" }
                 input.put(bytes, 0, size)
-                next.queueInputBuffer(index, 0, size, presentationTimeUs, 0)
+                configuredCodec.queueInputBuffer(index, 0, size, presentationTimeUs, 0)
                 inputCount++
                 inFlight++
                 lastQueuedNs = System.nanoTime()
                 return true
             }
         })
-        Log.i(TAG, "video SPS parameters=$parameters negotiated=${width}x$height inputFormat=$format")
+        Log.i(TAG, "video SPS parameters=$parameters negotiated=${width}x$height inputFormat=$activeFormat")
         renderedFrameLogged = false
         submittedFrameLogged = false
-        Log.i(TAG, "video decoder configured name=${next.name} mime=$mime; waiting for random access")
+        Log.i(TAG, "video decoder configured name=${configuredCodec.name} mime=$mime; waiting for random access")
+    }
+
+    private fun buildVideoFormat(
+        mime: String,
+        parameters: VideoParameters,
+        csd: ByteArray,
+        pps: ByteArray?,
+    ): MediaFormat = MediaFormat.createVideoFormat(mime, parameters.width, parameters.height).apply {
+        setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_INPUT_SIZE)
+        setByteBuffer("csd-0", ByteBuffer.wrap(csd))
+        if (pps != null) setByteBuffer("csd-1", ByteBuffer.wrap(pps))
+        // SPS 缺失 VUI 时默认设 BT.709 + Limited 范围，防止车机屏幕灰雾偏白。
+        setInteger(
+            MediaFormat.KEY_COLOR_STANDARD,
+            if (parameters.colorStandard != -1) parameters.colorStandard else MediaFormat.COLOR_STANDARD_BT709,
+        )
+        setInteger(
+            MediaFormat.KEY_COLOR_RANGE,
+            if (parameters.colorRange != -1) parameters.colorRange else MediaFormat.COLOR_RANGE_LIMITED,
+        )
+        if (parameters.colorTransfer != -1) {
+            setInteger(MediaFormat.KEY_COLOR_TRANSFER, parameters.colorTransfer)
+        }
+        setInteger(MediaFormat.KEY_PRIORITY, 0)
     }
 
     private fun createDecoder(mime: String): MediaCodec {
@@ -770,6 +822,11 @@ private class VideoDecoder(
         const val SURFACE_DETACH_TIMEOUT_MS = 1_000L
         /** Longest single block on the codec, so a newly queued picture is fed without much delay. */
         const val OUTPUT_WAIT_US = 8_000L
+        /** 待决输入槽位满时先限时排空输出队列，防止输入/输出缓冲互锁。 */
+        const val PENDING_DRAIN_WAIT_US = 2_000L
+        const val MTK_OMX_PREFIX = "OMX.MTK."
+        const val KEY_MTK_VDEC_LOWLATENCY = "vdec-lowlatency"
+        const val MTK_OPERATING_RATE_FPS = 60
         /** After this, a queued picture with no output is treated as dropped by the codec. */
         const val OUTPUT_WAIT_LIMIT_NS = 500_000_000L
         /** Idle wait; Surface changes and new work wake the worker earlier. */
@@ -806,6 +863,7 @@ private class AudioRenderer(
     @Volatile private var started = false
     private var codec: MediaCodec? = null
     private var track: AudioTrack? = null
+    private val drainInfo = MediaCodec.BufferInfo()
     private var pcm = ByteArray(64 * 1024)
     private var playbackStarted = false
     private var prebufferBytes = 0
@@ -1083,7 +1141,7 @@ private class AudioRenderer(
     }
 
     private fun drainCodec(codec: MediaCodec) {
-        val info = MediaCodec.BufferInfo()
+        val info = drainInfo
         while (running) {
             val index = codec.dequeueOutputBuffer(info, 0)
             when {
@@ -1093,16 +1151,6 @@ private class AudioRenderer(
                     val size = info.size
                     if (size > 0) {
                         outputBuffers++
-                        if (outputBuffers == 1 || outputBuffers % DECODED_BUFFER_LOG_INTERVAL == 0) {
-                            Log.i(
-                                TAG,
-                                "audio decoder output codec=${format.codec} " +
-                                    "buffers=$outputBuffers bytes=$size " +
-                                    "queued=$inputQueued dropped=$inputDropped",
-                            )
-                        }
-                    }
-                    if (size > 0) {
                         val output = codec.getOutputBuffer(index)
                         if (output != null) {
                             if (size > pcm.size) pcm = ByteArray(size)
@@ -1300,7 +1348,6 @@ private class AudioRenderer(
         const val MIN_TRACK_BUFFER_BYTES = 16 * 1024
         const val MIN_START_BUFFER_BYTES = 4 * 1024
         const val PREBUFFER_WRITE_CHUNK_BYTES = 2 * 1024
-        const val DECODED_BUFFER_LOG_INTERVAL = 50
         const val AUDIO_TIMESTAMP_INTERVAL_NS = 200_000_000L
         const val NANOS_PER_SECOND = 1_000_000_000L
         const val BYTES_PER_PCM_16_SAMPLE = 2

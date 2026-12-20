@@ -8,10 +8,12 @@ import com.shilapi.xcertplay.vehicle.profile.RawPropertySample
 import com.shilapi.xcertplay.vehicle.profile.VehiclePropertyBackend
 import com.shilapi.xcertplay.xingrui.core.CarReturnCoordinator
 import com.shilapi.xcertplay.xingrui.core.LogSanitizer
+import com.shilapi.xcertplay.xingrui.core.SafeBitmapDecoder
 import com.shilapi.xcertplay.xingrui.core.VehiclePowerManager
 import com.shilapi.xcertplay.xingrui.probe.DriveModeCaptureSession
 import com.shilapi.xcertplay.xingrui.probe.E02HardwareProbe
 import com.shilapi.xcertplay.xingrui.probe.KeyEventProbeRecorder
+import com.shilapi.xcertplay.xingrui.probe.LiveVehicleSignalsSnapshot
 import com.shilapi.xcertplay.xingrui.update.LanApkPushServer
 import com.shilapi.xcertplay.xingrui.update.QrCodeMatrix
 import fi.iki.elonen.NanoHTTPD
@@ -316,6 +318,76 @@ class V02FoundationTest {
             ),
         )
         assertTrue(KeyEventProbeRecorder.latestSummary().contains("KEYCODE_CUSTOM_STAR"))
+        KeyEventProbeRecorder.recordEcarxBroadcast(
+            action = KeyEventProbeRecorder.ACTION_ECARX_KEY_SEEK_INC,
+            eventType = 1,
+            actionType = 0,
+            extraSummary = "ecarx.extra.ECARX_KEY_EVENT_TYPE=1",
+        )
+        assertTrue(KeyEventProbeRecorder.latestSummary().contains("ECARX_KEY_SEEK_INC"))
+        assertTrue(KeyEventProbeRecorder.snapshot().last().formatLine().contains("[ECARX_BCAST]"))
         KeyEventProbeRecorder.clear()
+    }
+
+    @Test
+    fun safeBitmapDecoderDownsamples5kWallpaperWithin1080p() {
+        // 5K (5120x2880) 与 5472x3078 降采样后必须严格 <= 1920x1080
+        val s5k = SafeBitmapDecoder.calculateInSampleSize(5120, 2880)
+        assertTrue("5K sample must be >= 4, got $s5k", s5k >= 4)
+        assertTrue(5120 / s5k <= 1920 && 2880 / s5k <= 1080)
+
+        val s1080 = SafeBitmapDecoder.calculateInSampleSize(1920, 1080)
+        assertEquals(1, s1080)
+    }
+
+    @Test
+    fun liveVehicleSignalsDecodesKnownE02VhalPropertiesAndAvmDirListing() {
+        var snap = LiveVehicleSignalsSnapshot()
+        snap = LiveVehicleSignalsSnapshot.applySample(
+            snap,
+            RawPropertySample(PropertyKey(LiveVehicleSignalsSnapshot.PROP_DRIVE_MODE_CANDIDATE, 0), 1, 0, 1L, 1L),
+        )
+        snap = LiveVehicleSignalsSnapshot.applySample(
+            snap,
+            RawPropertySample(PropertyKey(LiveVehicleSignalsSnapshot.PROP_BATTERY_12V_RAW, 0), 140, 0, 1L, 1L),
+        )
+        snap = LiveVehicleSignalsSnapshot.applySample(
+            snap,
+            RawPropertySample(PropertyKey(LiveVehicleSignalsSnapshot.PROP_ENGINE_OIL_TEMP, 0), 101.0f, 0, 1L, 1L),
+        )
+        snap = LiveVehicleSignalsSnapshot.applySample(
+            snap,
+            RawPropertySample(
+                PropertyKey(LiveVehicleSignalsSnapshot.PROP_TIRE_PRESSURE, LiveVehicleSignalsSnapshot.AREA_TIRE_FL),
+                273.2f,
+                0,
+                1L,
+                1L,
+            ),
+        )
+        snap = LiveVehicleSignalsSnapshot.applySample(
+            snap,
+            RawPropertySample(PropertyKey(LiveVehicleSignalsSnapshot.PROP_TIRE_TEMP_FL, 0), 59, 0, 1L, 1L),
+        )
+
+        assertEquals("1 (0x1)", snap.formatDriveMode())
+        assertEquals("14.0 V", snap.formatBatteryVoltage())
+        assertEquals("101.0 °C", snap.formatOilTemp())
+        assertEquals("左前：273 kPa (2.73 bar) · 19 °C", snap.formatTireWheel("左前", snap.tirePressureFlKpa, snap.tireTempFlC))
+
+        // avm_ss11_a2 全目录递归枚举验证
+        val avmDir = Files.createTempDirectory("avm-ss11-test").toFile()
+        try {
+            File(avmDir, "nested").mkdirs()
+            File(avmDir, "avm_config.json").writeText("{\"v\":1}")
+            File(avmDir, "nested/btn.png").writeBytes(byteArrayOf(1, 2, 3))
+            val listing = E02HardwareProbe.listAvmDirectoryAllFiles(avmDir)
+            assertTrue(listing.contains("文件总数: 2"))
+            assertTrue(listing.contains("avm_config.json"))
+            assertTrue(listing.contains("sha256="))
+            assertTrue(listing.contains("nested/btn.png"))
+        } finally {
+            avmDir.deleteRecursively()
+        }
     }
 }

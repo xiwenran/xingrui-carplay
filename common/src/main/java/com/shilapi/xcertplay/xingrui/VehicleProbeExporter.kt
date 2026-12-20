@@ -145,9 +145,11 @@ object VehicleProbeExporter {
         val vhalSection = probeVhalFullReadOnly(appContext, adaptApiMap)
         val displaysSection = E02HardwareProbe.probeDisplays(appContext)
         val camerasSection = E02HardwareProbe.probeCamerasReadOnly(appContext)
-        val calibSection = E02HardwareProbe.formatCalibrationReport(
-            E02HardwareProbe.scanFactoryCalibrationFiles(),
-        )
+        val calibSection = buildString {
+            appendLine(E02HardwareProbe.formatCalibrationReport(E02HardwareProbe.scanFactoryCalibrationFiles()))
+            appendLine()
+            appendLine(E02HardwareProbe.listAvmDirectoryAllFiles())
+        }.trimEnd()
         val ecarxLibsSection = E02HardwareProbe.probeEcarxLibraries()
         val dvrPathsSection = E02HardwareProbe.probeDvrStoragePaths(appContext)
 
@@ -329,6 +331,14 @@ object VehicleProbeExporter {
         adaptApiMap["_adaptapi_methods"]?.takeIf { it.isNotBlank() }?.let {
             appendLine("AdaptAPI ICar 方法清单: $it")
         }
+        adaptApiMap["_adaptapi_car_key_manager"]?.takeIf { it.isNotBlank() }?.let {
+            appendLine()
+            appendLine(it)
+        }
+        adaptApiMap["_adaptapi_device_daynight"]?.takeIf { it.isNotBlank() }?.let {
+            appendLine()
+            appendLine(it)
+        }
         adaptApiMap["_adaptapi_seat_mirror_drive_report"]?.takeIf { it.isNotBlank() }?.let {
             appendLine()
             appendLine(it)
@@ -507,10 +517,10 @@ object VehicleProbeExporter {
         appendLine(driveModeCaptureSession.formatReport())
         appendLine()
 
-        appendLine("[9. 方向盘 KeyEvent 物理键码捕手记录]")
+        appendLine("[9. 方向盘 KeyEvent 与亿咖通方控广播捕手记录]")
         val keys = KeyEventProbeRecorder.snapshot()
         if (keys.isEmpty()) {
-            appendLine("(尚未捕获到按键事件，请先在应用内按方向盘 * 键、左侧媒体键、上一曲/下一曲后导出)")
+            appendLine("(尚未捕获到按键或亿咖通方控广播事件，请先在应用内按方向盘 * 键、上一曲/下一曲、电话键后导出)")
         } else {
             keys.forEach { appendLine("- ${it.formatLine()}") }
         }
