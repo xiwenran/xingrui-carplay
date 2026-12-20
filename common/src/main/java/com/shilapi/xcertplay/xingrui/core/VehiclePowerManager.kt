@@ -4,9 +4,9 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import androidx.core.content.ContextCompat
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -81,12 +81,12 @@ object VehiclePowerManager {
                     handlePowerBroadcast(action, extrasMap)
                 }
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                appContext.registerReceiver(br, filter, Context.RECEIVER_EXPORTED)
-            } else {
-                @Suppress("DEPRECATION")
-                appContext.registerReceiver(br, filter)
-            }
+            ContextCompat.registerReceiver(
+                appContext,
+                br,
+                filter,
+                ContextCompat.RECEIVER_EXPORTED,
+            )
             receiver = br
             registeredContext = appContext
             runCatching { Log.i(TAG, "VehiclePowerManager registered at process scope") }

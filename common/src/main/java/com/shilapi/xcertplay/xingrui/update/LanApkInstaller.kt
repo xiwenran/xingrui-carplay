@@ -1,5 +1,6 @@
 package com.shilapi.xcertplay.xingrui.update
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -9,6 +10,7 @@ import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.shilapi.xcertplay.xingrui.core.LogSanitizer
 import java.io.File
@@ -69,10 +71,7 @@ object LanApkInstaller {
                 }
                 val action = "$ACTION_INSTALL_RESULT.${UUID.randomUUID()}"
                 registerOneShotStatusReceiver(appContext, action, onAsyncResult)
-                val callbackIntent = Intent(action).setPackage(appContext.packageName)
-                val flags = PendingIntent.FLAG_UPDATE_CURRENT or
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
-                val pendingIntent = PendingIntent.getBroadcast(appContext, sessionId, callbackIntent, flags)
+                val pendingIntent = buildSessionCallbackPendingIntent(appContext, sessionId, action)
                 session.commit(pendingIntent.intentSender)
                 InstallOutcome.SessionCommitted(sessionId)
             } catch (t: Throwable) {
@@ -101,6 +100,22 @@ object LanApkInstaller {
         }.getOrElse { err ->
             InstallOutcome.Failed("无法启动安装器：${LogSanitizer.sanitize(err.message)}")
         }
+    }
+
+    /**
+     * PackageInstaller.Session.commit 需要系统往 PendingIntent 写入 EXTRA_STATUS / EXTRA_INTENT，
+     * 因此必须可变（API 31+ 显式传 FLAG_MUTABLE，API 28 传 0），并通过 setPackage 锁定仅本应用接收。
+     */
+    @SuppressLint("UnspecifiedImmutableFlag", "MutableImplicitPendingIntent")
+    private fun buildSessionCallbackPendingIntent(
+        appContext: Context,
+        sessionId: Int,
+        action: String,
+    ): PendingIntent {
+        val callbackIntent = Intent(action).setPackage(appContext.packageName)
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+        return PendingIntent.getBroadcast(appContext, sessionId, callbackIntent, flags)
     }
 
     private fun registerOneShotStatusReceiver(
@@ -139,11 +154,11 @@ object LanApkInstaller {
                 }
             }
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            appContext.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            @Suppress("DEPRECATION")
-            appContext.registerReceiver(receiver, filter)
-        }
+        ContextCompat.registerReceiver(
+            appContext,
+            receiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
     }
 }
