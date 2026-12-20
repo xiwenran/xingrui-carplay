@@ -185,7 +185,7 @@ object XingruiCockpitCoordinator {
     private var parkingRecorder = ParkingGuideExporter.IndoorParkingTrailRecorder()
     private var parkingServer: ParkingGuideExporter.ParkingGuideServer? = null
     private var clusterBridge: DimClusterBridge? = null
-    private val avmSessionController = BdstarAvmBridge.SessionController()
+    private val avmSessionController = BdstarAvmBridge.SessionCoordinator()
 
     private var vhalBus: VhalEventBus? = null
     private val vhalSubscriptions = mutableListOf<Closeable>()
