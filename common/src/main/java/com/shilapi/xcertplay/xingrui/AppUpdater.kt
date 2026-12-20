@@ -5,12 +5,13 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import androidx.core.content.FileProvider
 import com.shilapi.xcertplay.xingrui.core.LogSanitizer
+import com.shilapi.xcertplay.xingrui.update.LanApkInstaller
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
@@ -23,10 +24,15 @@ import java.security.MessageDigest
 import java.util.Locale
 
 /**
- * 纯标准库 GitHub Release 安全升级器（零第三方镜像、零新增依赖）：
- * 1) 彻底清除第三方代理镜像，仅允许官方 GitHub HTTPS:443 白名单域名与仓库路径前缀；
- * 2) 禁止 URL 内嵌凭据与字面量 IP，连接前校验 DNS 解析真实公网 IP，逐跳手动复验 HTTP 重定向；
- * 3) 强制校验 APK SHA-256（缺失或失配直接拦断）＋ 原子落盘（fsync + rename）＋ 校验 APK 包名一致。
+ * 纯标准库国内高速加速 + SHA-256 双保险免 U 盘自更新器（零新增依赖）：
+ * 1) 优先直连官方 GitHub API / CDN（3.5s 连接/读取快速超时），国内车机 4G 超时或网络失败后按序回退
+ *    受控 HTTPS:443 Release 加速镜像白名单（ghfast.top / mirror.ghproxy.com）；
+ * 2) 禁止 URL 内嵌凭据、非 443 端口、明文 HTTP、路径穿越与 IP 字面量，连接前强制 DNS 解析真实公网 IP 防 SSRF，
+ *    手动跟随 HTTP 重定向并逐跳复验白名单与公网 IP；
+ * 3) 强制获取 64 位 SHA-256 摘要，下载落盘（fsync）后 100% 常量时间比对 SHA-256 并核验 APK 包名一致，
+ *    失配立即销毁临时文件拦截；
+ * 4) 校验通过后统一交由 LanApkInstaller.installConfirmedApk 走 uid 1000 PackageInstaller.Session 原地覆盖安装，
+ *    并自动写入 3 分钟自动重开标志，安装完毕由 SelfUpdateRestartReceiver 拉起新版。
  */
 object AppUpdater {
     private const val REPO = "xiwenran/xingrui-carplay"
@@ -34,10 +40,22 @@ object AppUpdater {
     private const val MAX_REDIRECTS = 5
     private const val MAX_APK_BYTES = 200L * 1024L * 1024L
     private const val MAX_CHECKSUM_TEXT_BYTES = 256 * 1024
+    private const val MIN_APK_BYTES = 100 * 1024L
+
+    internal const val DIRECT_CONNECT_TIMEOUT_MS = 3_500
+    internal const val DIRECT_READ_TIMEOUT_MS = 3_500
+    internal const val MIRROR_CONNECT_TIMEOUT_MS = 6_000
+    internal const val MIRROR_TEXT_READ_TIMEOUT_MS = 10_000
+    internal const val MIRROR_DOWNLOAD_READ_TIMEOUT_MS = 30_000
 
     private val ALLOWED_CDN_HOSTS = setOf(
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com",
+    )
+
+    internal val ALLOWED_MIRROR_HOSTS = listOf(
+        "ghfast.top",
+        "mirror.ghproxy.com",
     )
 
     private val HEX_64_REGEX = Regex("^[0-9a-f]{64}$")
@@ -67,6 +85,18 @@ object AppUpdater {
         data object NeedsInstallPermission : InstallOutcome()
     }
 
+    internal data class FetchCandidate(
+        val url: String,
+        val isMirror: Boolean,
+        val connectTimeoutMs: Int,
+        val readTimeoutMs: Int,
+    )
+
+    internal data class RedirectHopOutcome(
+        val statusCode: Int,
+        val location: String? = null,
+    )
+
     fun currentVersionName(context: Context): String = runCatching {
         @Suppress("DEPRECATION")
         context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0.1.1"
@@ -76,7 +106,10 @@ object AppUpdater {
         withContext(Dispatchers.IO) {
             val current = currentVersionName(context)
             runCatching {
-                val jsonText = fetchOfficialText(RELEASE_API, accept = "application/vnd.github+json")
+                val jsonText = fetchTextWithMirrorFallback(
+                    officialUrl = RELEASE_API,
+                    accept = "application/vnd.github+json",
+                )
                 val root = JSONObject(jsonText)
                 val tag = root.optString("tag_name").trim()
                 if (tag.isEmpty()) {
@@ -99,7 +132,11 @@ object AppUpdater {
                     assets = assets,
                     releaseBody = notes,
                     fetchChecksumFile = { checksumUrl ->
-                        fetchOfficialText(checksumUrl, accept = "text/plain", maxBytes = MAX_CHECKSUM_TEXT_BYTES)
+                        fetchTextWithMirrorFallback(
+                            officialUrl = checksumUrl,
+                            accept = "text/plain",
+                            maxBytes = MAX_CHECKSUM_TEXT_BYTES,
+                        )
                     },
                 ) ?: return@withContext CheckOutcome.Failed(
                     "发现新版本 $tag，但缺少官方 SHA-256 校验摘要，为防篡改已拦截；请改用 5GHz 局域网秒推升级",
@@ -154,34 +191,34 @@ object AppUpdater {
             check(finalFile.canonicalPath.startsWith(baseCanonical)) { "非法的更新文件路径" }
             check(tempFile.canonicalPath.startsWith(baseCanonical)) { "非法的临时文件路径" }
 
-            try {
-                val actualHex = downloadFileAndHash(
-                    url = release.downloadUrl,
-                    target = tempFile,
-                    expectedSize = release.sizeBytes,
-                    onProgress = onProgress,
-                )
-                if (tempFile.length() < 100 * 1024L) {
-                    throw IllegalStateException("下载的 APK 文件不完整")
-                }
-                if (!verifySha256Match(expectedHex, actualHex)) {
-                    throw SecurityException("APK SHA-256 校验失败，已自动拦截并删除文件")
-                }
-                @Suppress("DEPRECATION")
-                val pkgInfo = context.packageManager.getPackageArchiveInfo(tempFile.absolutePath, 0)
-                    ?: throw SecurityException("无法解析下载的 APK 包信息")
-                if (pkgInfo.packageName != context.packageName) {
-                    throw SecurityException("APK 包名不匹配（预期 ${context.packageName}）")
-                }
-                if (finalFile.exists()) finalFile.delete()
-                check(tempFile.renameTo(finalFile)) { "无法原子保存更新文件" }
-            } catch (t: Throwable) {
-                tempFile.delete()
-                throw t
-            }
+            downloadAndVerifyApkWithFallback(
+                officialUrl = release.downloadUrl,
+                expectedSha256 = expectedHex,
+                expectedPackageName = context.packageName,
+                tempFile = tempFile,
+                finalFile = finalFile,
+                minSizeBytes = MIN_APK_BYTES,
+                downloader = { candidate, target ->
+                    downloadFileAndHash(
+                        candidate = candidate,
+                        target = target,
+                        expectedSize = release.sizeBytes,
+                        onProgress = onProgress,
+                    )
+                },
+                packageNameInspector = { file ->
+                    @Suppress("DEPRECATION")
+                    context.packageManager.getPackageArchiveInfo(file.absolutePath, 0)?.packageName
+                },
+            )
 
-            withContext(Dispatchers.Main) {
-                launchApkInstaller(context, finalFile)
+            // 校验通过后统一交由 LanApkInstaller 走 uid 1000 PackageInstaller.Session 原地覆盖安装
+            when (val outcome = LanApkInstaller.installConfirmedApk(context, finalFile)) {
+                is LanApkInstaller.InstallOutcome.SessionCommitted,
+                LanApkInstaller.InstallOutcome.FallbackInstallerLaunched,
+                -> InstallOutcome.InstallerLaunched
+                LanApkInstaller.InstallOutcome.NeedsInstallPermission -> InstallOutcome.NeedsInstallPermission
+                is LanApkInstaller.InstallOutcome.Failed -> throw IllegalStateException(outcome.message)
             }
         }
     }
@@ -270,7 +307,6 @@ object AppUpdater {
                 }
             }
         }
-        // 单文件 .sha256（仅含 64 位 hex，无文件名列）
         if (lines.size == 1) {
             normalizeSha256(lines.first())?.let { return it }
         }
@@ -296,6 +332,114 @@ object AppUpdater {
         )
     }
 
+    /**
+     * 构造「官方直连（3.5s 快速超时） -> 受控 HTTPS:443 加速镜像白名单」按序回退候选链。
+     */
+    internal fun buildCandidateUrls(
+        officialUrl: String,
+        forBinaryDownload: Boolean,
+    ): List<FetchCandidate> {
+        check(isAllowedUpdateUrl(officialUrl)) { "仅允许官方 GitHub 仓库更新地址" }
+        val normalized = officialUrl.trim()
+        val list = ArrayList<FetchCandidate>(1 + ALLOWED_MIRROR_HOSTS.size)
+        list.add(
+            FetchCandidate(
+                url = normalized,
+                isMirror = false,
+                connectTimeoutMs = DIRECT_CONNECT_TIMEOUT_MS,
+                readTimeoutMs = DIRECT_READ_TIMEOUT_MS,
+            ),
+        )
+        val uri = URI(normalized)
+        val host = uri.host?.lowercase(Locale.US)
+        if (host == "github.com" || host == "api.github.com") {
+            val mirrorReadTimeout = if (forBinaryDownload) {
+                MIRROR_DOWNLOAD_READ_TIMEOUT_MS
+            } else {
+                MIRROR_TEXT_READ_TIMEOUT_MS
+            }
+            for (mirrorHost in ALLOWED_MIRROR_HOSTS) {
+                val mirrorUrl = "https://$mirrorHost/$normalized"
+                if (isAllowedMirrorUrl(mirrorUrl)) {
+                    list.add(
+                        FetchCandidate(
+                            url = mirrorUrl,
+                            isMirror = true,
+                            connectTimeoutMs = MIRROR_CONNECT_TIMEOUT_MS,
+                            readTimeoutMs = mirrorReadTimeout,
+                        ),
+                    )
+                }
+            }
+        }
+        return list
+    }
+
+    internal fun fetchTextWithMirrorFallback(
+        officialUrl: String,
+        accept: String,
+        maxBytes: Int = 1024 * 1024,
+        fetcher: (FetchCandidate) -> String = { candidate ->
+            fetchTextFromCandidate(candidate = candidate, accept = accept, maxBytes = maxBytes)
+        },
+    ): String {
+        val candidates = buildCandidateUrls(officialUrl, forBinaryDownload = false)
+        var lastError: Throwable? = null
+        for (candidate in candidates) {
+            try {
+                return fetcher(candidate)
+            } catch (t: Throwable) {
+                lastError = t
+            }
+        }
+        throw lastError ?: IllegalStateException("所有更新通道均不可达")
+    }
+
+    internal fun downloadAndVerifyApkWithFallback(
+        officialUrl: String,
+        expectedSha256: String,
+        expectedPackageName: String,
+        tempFile: File,
+        finalFile: File,
+        minSizeBytes: Long = MIN_APK_BYTES,
+        downloader: (FetchCandidate, File) -> String,
+        packageNameInspector: (File) -> String?,
+    ): FetchCandidate {
+        val expectedHex = normalizeSha256(expectedSha256)
+            ?: throw SecurityException("缺少合法的 64 位 SHA-256 校验摘要")
+        val candidates = buildCandidateUrls(officialUrl, forBinaryDownload = true)
+        var lastError: Throwable? = null
+
+        for (candidate in candidates) {
+            if (tempFile.exists()) tempFile.delete()
+            try {
+                val actualHex = downloader(candidate, tempFile)
+                if (tempFile.length() < minSizeBytes) {
+                    throw IllegalStateException("下载的 APK 文件不完整")
+                }
+                if (!verifySha256Match(expectedHex, actualHex)) {
+                    throw SecurityException("APK SHA-256 校验失败，已自动拦截并删除文件")
+                }
+                val parsedPackage = packageNameInspector(tempFile)
+                    ?: throw SecurityException("无法解析下载的 APK 包信息")
+                if (parsedPackage != expectedPackageName) {
+                    throw SecurityException("APK 包名不匹配（预期 $expectedPackageName）")
+                }
+                if (finalFile.exists()) finalFile.delete()
+                check(tempFile.renameTo(finalFile)) { "无法原子保存更新文件" }
+                return candidate
+            } catch (sec: SecurityException) {
+                // SHA-256 / 包名 / SSRF 安全校验失败立即销毁临时文件并硬拦截
+                tempFile.delete()
+                throw sec
+            } catch (t: Throwable) {
+                tempFile.delete()
+                lastError = t
+            }
+        }
+        throw lastError ?: IllegalStateException("下载更新包失败")
+    }
+
     private fun openUnknownSourcesSettings(context: Context) {
         val permIntent = Intent(
             Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
@@ -304,39 +448,19 @@ object AppUpdater {
         runCatching { context.startActivity(permIntent) }
     }
 
-    private fun launchApkInstaller(context: Context, apkFile: File): InstallOutcome {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            !context.packageManager.canRequestPackageInstalls()
-        ) {
-            openUnknownSourcesSettings(context)
-            return InstallOutcome.NeedsInstallPermission
-        }
-        val authority = "${context.packageName}.fileprovider"
-        val apkUri = FileProvider.getUriForFile(context, authority, apkFile)
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(apkUri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(intent)
-        return InstallOutcome.InstallerLaunched
-    }
-
-    private fun fetchOfficialText(
-        url: String,
+    private fun fetchTextFromCandidate(
+        candidate: FetchCandidate,
         accept: String,
-        maxBytes: Int = 1024 * 1024,
+        maxBytes: Int,
     ): String {
         val conn = openValidatedConnection(
-            initialUrl = url,
-            connectTimeoutMs = 10_000,
-            readTimeoutMs = 15_000,
+            candidate = candidate,
             accept = accept,
         )
         try {
             val code = conn.responseCode
             check(code in 200..299) { "HTTP $code" }
-            val out = java.io.ByteArrayOutputStream()
+            val out = ByteArrayOutputStream()
             conn.inputStream.use { input ->
                 val buf = ByteArray(8 * 1024)
                 var total = 0
@@ -355,15 +479,13 @@ object AppUpdater {
     }
 
     private fun downloadFileAndHash(
-        url: String,
+        candidate: FetchCandidate,
         target: File,
         expectedSize: Long,
         onProgress: (Int) -> Unit,
     ): String {
         val conn = openValidatedConnection(
-            initialUrl = url,
-            connectTimeoutMs = 15_000,
-            readTimeoutMs = 60_000,
+            candidate = candidate,
             accept = null,
         )
         try {
@@ -407,49 +529,86 @@ object AppUpdater {
     }
 
     /**
-     * 手动跟随 HTTP 重定向，确保每一跳均通过 HTTPS:443、路径前缀白名单及 DNS 公网 IP 校验（防 SSRF / DNS 重绑定）。
+     * 手动跟随 HTTP 重定向，确保每一跳均通过 HTTPS:443、无内嵌凭据、受控白名单及 DNS 公网 IP 校验（防 SSRF）。
      */
     private fun openValidatedConnection(
-        initialUrl: String,
-        connectTimeoutMs: Int,
-        readTimeoutMs: Int,
+        candidate: FetchCandidate,
         accept: String?,
+        resolver: (String) -> Array<InetAddress> = { InetAddress.getAllByName(it) },
     ): HttpURLConnection {
-        var currentUrl = initialUrl
-        repeat(MAX_REDIRECTS + 1) { hop ->
-            check(isAllowedUpdateUrl(currentUrl)) { "拦截不受信任的更新地址" }
-            val host = URI(currentUrl.trim()).host
-                ?: throw SecurityException("更新地址缺少合法主机名")
-            verifyResolvedPublicAddresses(host)
+        var openedConn: HttpURLConnection? = null
+        resolveValidatedRedirectChain(
+            initialUrl = candidate.url,
+            allowMirrors = candidate.isMirror,
+            resolver = resolver,
+        ) { currentUrl ->
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = connectTimeoutMs
-                readTimeout = readTimeoutMs
+                connectTimeout = candidate.connectTimeoutMs
+                readTimeout = candidate.readTimeoutMs
                 instanceFollowRedirects = false
                 setRequestProperty("User-Agent", "XingruiCarPlay-Updater")
                 if (accept != null) setRequestProperty("Accept", accept)
             }
             val code = conn.responseCode
-            if (code in listOf(301, 302, 303, 307, 308)) {
+            if (isRedirectStatus(code)) {
                 val location = conn.getHeaderField("Location")
                 conn.disconnect()
-                check(!location.isNullOrBlank()) { "重定向缺少目标地址" }
-                check(hop < MAX_REDIRECTS) { "更新地址重定向次数过多" }
-                currentUrl = URI(currentUrl).resolve(location).toString()
+                RedirectHopOutcome(statusCode = code, location = location)
             } else {
-                return conn
+                openedConn = conn
+                RedirectHopOutcome(statusCode = code, location = null)
             }
         }
-        throw IllegalStateException("更新地址重定向次数过多")
+        return openedConn ?: throw IllegalStateException("未能建立受控更新连接")
     }
+
+    internal fun resolveValidatedRedirectChain(
+        initialUrl: String,
+        allowMirrors: Boolean,
+        resolver: (String) -> Array<InetAddress> = { InetAddress.getAllByName(it) },
+        executeHop: (String) -> RedirectHopOutcome,
+    ): String {
+        var currentUrl = initialUrl
+        repeat(MAX_REDIRECTS + 1) { hop ->
+            if (!isAllowedFetchUrl(currentUrl, allowMirrors = allowMirrors)) {
+                throw SecurityException("拦截不受信任的更新地址")
+            }
+            val host = URI(currentUrl.trim()).host
+                ?: throw SecurityException("更新地址缺少合法主机名")
+            verifyResolvedPublicAddresses(host, resolver)
+
+            val outcome = executeHop(currentUrl)
+            if (isRedirectStatus(outcome.statusCode)) {
+                val location = outcome.location
+                if (location.isNullOrBlank()) {
+                    throw SecurityException("重定向缺少目标地址")
+                }
+                if (hop >= MAX_REDIRECTS) {
+                    throw SecurityException("更新地址重定向次数过多")
+                }
+                currentUrl = URI(currentUrl).resolve(location).toString()
+            } else {
+                return currentUrl
+            }
+        }
+        throw SecurityException("更新地址重定向次数过多")
+    }
+
+    private fun isRedirectStatus(code: Int): Boolean =
+        code == 301 || code == 302 || code == 303 || code == 307 || code == 308
 
     internal fun verifyResolvedPublicAddresses(
         host: String,
         resolver: (String) -> Array<InetAddress> = { InetAddress.getAllByName(it) },
     ) {
         val addrs = resolver(host)
-        check(addrs.isNotEmpty()) { "域名无法解析" }
+        if (addrs.isEmpty()) {
+            throw SecurityException("域名无法解析")
+        }
         addrs.forEach { addr ->
-            check(isPublicRoutableAddress(addr)) { "拦截解析到内网或回环地址的更新域名" }
+            if (!isPublicRoutableAddress(addr)) {
+                throw SecurityException("拦截解析到内网或回环地址的更新域名")
+            }
         }
     }
 
@@ -466,8 +625,10 @@ object AppUpdater {
             val b = addr.address
             val b0 = b[0].toInt() and 0xFF
             val b1 = b[1].toInt() and 0xFF
-            // 100.64.0.0/10 (CGNAT), 0.0.0.0/8, 192.0.2.0/24 等非公网段一并拒绝
-            if (b0 == 0 || (b0 == 100 && b1 in 64..127)) return false
+            // 100.64.0.0/10 (CGNAT), 0.0.0.0/8, 198.18.0.0/15 等非公网段一并拒绝
+            if (b0 == 0 || (b0 == 100 && b1 in 64..127) || (b0 == 198 && (b1 == 18 || b1 == 19))) {
+                return false
+            }
         }
         if (addr is Inet6Address) {
             val b0 = addr.address[0].toInt() and 0xFF
@@ -477,23 +638,52 @@ object AppUpdater {
         return true
     }
 
+    /**
+     * 严格校验官方 GitHub 仓库与官方 CDN 地址（Release 资产发现与基准白名单）。
+     */
     internal fun isAllowedUpdateUrl(rawUrl: String): Boolean {
-        val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return false
-        if (!uri.scheme.equals("https", ignoreCase = true)) return false
-        if (uri.port != -1 && uri.port != 443) return false
-        if (!uri.userInfo.isNullOrEmpty()) return false
+        val uri = parseSafeHttps443Uri(rawUrl) ?: return false
         val host = uri.host?.lowercase(Locale.US) ?: return false
-        if (host == "localhost" || host.contains(':') || IPV4_LITERAL_REGEX.matches(host)) {
-            return false
-        }
         val path = uri.rawPath ?: return false
-        if (path.contains("..")) return false
         return when (host) {
             "api.github.com" -> path.startsWith("/repos/$REPO/")
             "github.com" -> path.startsWith("/$REPO/")
             in ALLOWED_CDN_HOSTS -> path.startsWith("/")
             else -> false
         }
+    }
+
+    /**
+     * 严格校验受控 HTTPS:443 国内加速镜像白名单 URL：
+     * 1) 外层必须是 https:443、无内嵌凭据、无路径穿越、主机名属于 ALLOWED_MIRROR_HOSTS；
+     * 2) 路径内嵌目标地址必须且仅能指向本仓库官方 GitHub 地址（再次通过 isAllowedUpdateUrl 校验）。
+     */
+    internal fun isAllowedMirrorUrl(rawUrl: String): Boolean {
+        val uri = parseSafeHttps443Uri(rawUrl) ?: return false
+        val host = uri.host?.lowercase(Locale.US) ?: return false
+        if (host !in ALLOWED_MIRROR_HOSTS) return false
+        val rawPath = uri.rawPath ?: return false
+        if (!rawPath.startsWith("/https://")) return false
+        val embeddedTarget = rawPath.removePrefix("/") + (uri.rawQuery?.let { "?$it" } ?: "")
+        return isAllowedUpdateUrl(embeddedTarget)
+    }
+
+    internal fun isAllowedFetchUrl(rawUrl: String, allowMirrors: Boolean): Boolean {
+        return isAllowedUpdateUrl(rawUrl) || (allowMirrors && isAllowedMirrorUrl(rawUrl))
+    }
+
+    private fun parseSafeHttps443Uri(rawUrl: String): URI? {
+        val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return null
+        if (!uri.scheme.equals("https", ignoreCase = true)) return null
+        if (uri.port != -1 && uri.port != 443) return null
+        if (!uri.userInfo.isNullOrEmpty()) return null
+        val host = uri.host?.lowercase(Locale.US) ?: return null
+        if (host == "localhost" || host.contains(':') || IPV4_LITERAL_REGEX.matches(host)) {
+            return null
+        }
+        val path = uri.rawPath ?: return null
+        if (path.contains("..")) return null
+        return uri
     }
 
     internal fun sanitizeApkFileName(raw: String): String {

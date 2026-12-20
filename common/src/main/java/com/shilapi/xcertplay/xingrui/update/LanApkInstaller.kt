@@ -72,9 +72,12 @@ object LanApkInstaller {
                 val action = "$ACTION_INSTALL_RESULT.${UUID.randomUUID()}"
                 registerOneShotStatusReceiver(appContext, action, onAsyncResult)
                 val pendingIntent = buildSessionCallbackPendingIntent(appContext, sessionId, action)
+                // 提交覆写安装前写入 3 分钟自动重开标志，安装完毕由 SelfUpdateRestartReceiver 自动拉起新版
+                SelfUpdateRestartReceiver.markPendingAutoRelaunch(appContext)
                 session.commit(pendingIntent.intentSender)
                 InstallOutcome.SessionCommitted(sessionId)
             } catch (t: Throwable) {
+                SelfUpdateRestartReceiver.clearPendingAutoRelaunch(appContext)
                 runCatching { session.abandon() }
                 throw t
             } finally {
@@ -95,9 +98,11 @@ object LanApkInstaller {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
+            SelfUpdateRestartReceiver.markPendingAutoRelaunch(appContext)
             appContext.startActivity(intent)
             InstallOutcome.FallbackInstallerLaunched
         }.getOrElse { err ->
+            SelfUpdateRestartReceiver.clearPendingAutoRelaunch(appContext)
             InstallOutcome.Failed("无法启动安装器：${LogSanitizer.sanitize(err.message)}")
         }
     }
@@ -136,6 +141,7 @@ object LanApkInstaller {
                             confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             runCatching { appContext.startActivity(confirmIntent) }
                                 .onFailure { err ->
+                                    SelfUpdateRestartReceiver.clearPendingAutoRelaunch(appContext)
                                     runCatching { appContext.unregisterReceiver(this) }
                                     onAsyncResult(false, "拉起系统确认失败：${LogSanitizer.sanitize(err.message)}")
                                 }
@@ -146,6 +152,7 @@ object LanApkInstaller {
                         onAsyncResult(true, "安装成功")
                     }
                     else -> {
+                        SelfUpdateRestartReceiver.clearPendingAutoRelaunch(appContext)
                         runCatching { appContext.unregisterReceiver(this) }
                         val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
                             ?: "安装被取消或失败（状态码 $status）"
