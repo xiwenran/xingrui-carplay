@@ -400,7 +400,7 @@ object XingruiCockpitCoordinator {
                 startAdaptTelemetryListenersAsync(ctx)
                 Thread(
                     {
-                        val ok = runCatching { climateController?.start() }.getOrDefault(false)
+                        val ok = runCatching { climateController?.start() == true }.getOrDefault(false)
                         if (ok && !strSleeping) {
                             runCatching { climateController?.onVehicleIgnitionOn() }
                         }
