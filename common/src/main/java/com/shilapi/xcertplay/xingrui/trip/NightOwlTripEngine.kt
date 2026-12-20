@@ -278,8 +278,10 @@ class NightOwlTripEngine(
             val idleSec = acc.idleSeconds.toLong().coerceAtLeast(0L)
             val distKm = acc.distanceKm.coerceAtLeast(0.0)
 
-            val levelDelta = if (acc.startFuelLevelLiters != null && acc.lastFuelLevelLiters != null) {
-                (acc.startFuelLevelLiters - acc.lastFuelLevelLiters).coerceAtLeast(0.0)
+            val startFuel = acc.startFuelLevelLiters
+            val lastFuel = acc.lastFuelLevelLiters
+            val levelDelta = if (startFuel != null && lastFuel != null) {
+                (startFuel - lastFuel).coerceAtLeast(0.0)
             } else {
                 0.0
             }
