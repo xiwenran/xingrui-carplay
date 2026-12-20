@@ -83,6 +83,7 @@ class CarAudioCoordinator(
     interface HvacFanControlBackend {
         fun getFanSpeed(): Int?
         fun setFanSpeed(level: Int): Boolean
+        fun setFanSpeed(level: Int, urgentReset: Boolean): Boolean = setFanSpeed(level)
         val minFanLevel: Int get() = DEFAULT_MIN_FAN_LEVEL
         val maxFanLevel: Int get() = DEFAULT_MAX_FAN_LEVEL
     }
@@ -281,7 +282,7 @@ class CarAudioCoordinator(
             val fanBackend = hvacFanBackend
             if (fanToRestore != null && fanBackend != null) {
                 val clamped = fanToRestore.coerceIn(fanBackend.minFanLevel, fanBackend.maxFanLevel)
-                runCatching { fanBackend.setFanSpeed(clamped) }
+                runCatching { fanBackend.setFanSpeed(clamped, urgentReset = true) }
                 lastFanWriteMs = nowMs
                 logInfo("shutdown restored HVAC fan=$clamped")
             }

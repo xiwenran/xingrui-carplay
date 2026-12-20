@@ -2,6 +2,7 @@ package com.shilapi.xcertplay
 
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -216,6 +217,7 @@ import com.shilapi.xcertplay.xingrui.update.LanApkInstaller
 import com.shilapi.xcertplay.xingrui.update.LanApkPushController
 import com.shilapi.xcertplay.xingrui.update.LanApkPushServer
 import com.shilapi.xcertplay.xingrui.update.QrCodeMatrix
+import com.shilapi.xcertplay.xingrui.vision.AckermannTrajectoryOverlay
 import com.shilapi.xcertplay.xingrui.vision.CornerRadarOverlay
 import java.io.File
 import java.text.SimpleDateFormat
@@ -3479,12 +3481,14 @@ class CarPlayHostActivity : ComponentActivity() {
         val cockpitSnap by XingruiCockpitCoordinator.uiState.collectAsState()
         val climateSnap by XingruiCockpitCoordinator.climateState.collectAsState()
 
-        // 前台活跃期每 2 秒推进一次舒适车控倒计时（座椅 15min 降档 / 60s 暖风切换 / 10min 后视镜烘干 / 40min 换氧）
-        LaunchedEffect(Unit) {
-            while (true) {
-                kotlinx.coroutines.delay(2_000L)
-                if (VehiclePowerManager.currentState == VehiclePowerManager.PowerState.ACTIVE_FOREGROUND) {
-                    XingruiCockpitCoordinator.tickForeground()
+        // 仅在 Activity RESUMED 前台可见期每 2 秒推进一次舒适车控计时，退后台/息屏立即挂起（0 唤醒、0 耗电）
+        LaunchedEffect(lifecycle) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                while (true) {
+                    kotlinx.coroutines.delay(2_000L)
+                    if (VehiclePowerManager.currentState == VehiclePowerManager.PowerState.ACTIVE_FOREGROUND) {
+                        XingruiCockpitCoordinator.tickForeground()
+                    }
                 }
             }
         }
@@ -3567,10 +3571,18 @@ class CarPlayHostActivity : ComponentActivity() {
                 )
             }
 
-            // 2) 橙色四角三级冗余雷达光弧层（0 外层重组，lambda 内延迟读取）
+            // 2) 橙色四角三级冗余雷达光弧层（无告警时 0 动画帧、0 GPU 唤醒；有告警时按需挂载呼吸光弧）
             if (!safeAreaEditorActive && !menuOpen) {
                 CornerRadarOverlay(
                     stateProvider = { XingruiCockpitCoordinator.latestRadarSnapshot },
+                    hasActiveAlert = cockpitSnap.hasActiveRadarAlert,
+                )
+            }
+
+            // 2.5) 挂 R 倒车挡且在主画面时叠加 2800mm 轴距三层物理冗余动态倒车轨迹线（信号超时 >300ms 自动熔断静态安全走廊）
+            if (!safeAreaEditorActive && !menuOpen && cockpitSnap.isInReverseGear) {
+                AckermannTrajectoryOverlay(
+                    signalProvider = { XingruiCockpitCoordinator.latestSteeringSignal },
                 )
             }
 
@@ -5891,7 +5903,6 @@ private object CarPlayBackgroundSession {
             clear()
         }
         runCatching { LanApkPushController.stop() }
-        runCatching { XingruiCockpitCoordinator.performStrSleepShutdown() }
         runCatching { oldAudioFocus?.forceAbandon() }
         runCatching { oldController?.emergencyPowerOff() }
         if (appCtx != null) {

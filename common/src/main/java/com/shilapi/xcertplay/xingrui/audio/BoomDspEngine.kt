@@ -74,14 +74,18 @@ data class BoomDspConfig(
     fun clamped(): BoomDspConfig {
         val offsets = FloatArray(EQ_BAND_COUNT) { idx ->
             val raw = if (idx < customBandOffsetsDb.size) customBandOffsetsDb[idx] else 0f
-            raw.coerceIn(MIN_CUSTOM_BAND_DB, MAX_CUSTOM_BAND_DB)
+            val safe = if (raw.isFinite()) raw else 0f
+            safe.coerceIn(MIN_CUSTOM_BAND_DB, MAX_CUSTOM_BAND_DB)
         }
+        val safeGain = if (gainLinear.isFinite()) gainLinear else preset.defaultGainLinear
+        val safeWidth = if (stereoWidth.isFinite()) stereoWidth else preset.defaultStereoWidth
+        val safeBass = if (bassBoostDb.isFinite()) bassBoostDb else preset.defaultBassBoostDb
         return BoomDspConfig(
             enabled = enabled,
             preset = preset,
-            gainLinear = gainLinear.coerceIn(MIN_GAIN_LINEAR, MAX_GAIN_LINEAR),
-            stereoWidth = stereoWidth.coerceIn(MIN_STEREO_WIDTH, MAX_STEREO_WIDTH),
-            bassBoostDb = bassBoostDb.coerceIn(MIN_BASS_BOOST_DB, MAX_BASS_BOOST_DB),
+            gainLinear = safeGain.coerceIn(MIN_GAIN_LINEAR, MAX_GAIN_LINEAR),
+            stereoWidth = safeWidth.coerceIn(MIN_STEREO_WIDTH, MAX_STEREO_WIDTH),
+            bassBoostDb = safeBass.coerceIn(MIN_BASS_BOOST_DB, MAX_BASS_BOOST_DB),
             customBandOffsetsDb = offsets,
         )
     }
@@ -211,21 +215,80 @@ class BoomDspEngine(
     @Volatile
     private var config: BoomDspConfig = initialConfig.clamped()
 
-    @Volatile
-    private var nativeHandle: Long = 0L
+    /**
+     * 按 (audioType, sampleRate) 隔离的多流 DSP 槽位：
+     * - 避免媒体流(48kHz)与导航提示流(24k/44.1kHz)并发共享同一组 Biquad 状态导致串音与采样率反复销毁；
+     * - 每个槽位用独立 slotLock 保护 nativeHandle 生命周期与 Kotlin fallback 系数，100% 根除 Native UAF。
+     */
+    private inner class StreamDspSlot(val sampleRate: Int, initialCfg: BoomDspConfig) {
+        val slotLock = Any()
+        var nativeHandle: Long = if (!forceKotlinFallback && BoomDspNative.isLoaded) {
+            createAndConfigureNative(sampleRate, initialCfg)
+        } else {
+            0L
+        }
+        val kotlinKernel = KotlinBoomDspKernel(sampleRate).apply { applyConfig(initialCfg) }
+        var destroyed = false
 
-    private var kotlinKernel = KotlinBoomDspKernel(activeSampleRate).apply {
-        applyConfig(config)
+        fun process(buffer: ByteArray, offset: Int, byteCount: Int): Int = synchronized(slotLock) {
+            if (destroyed) return 0
+            val handle = nativeHandle
+            return if (!forceKotlinFallback && handle != 0L) {
+                BoomDspNative.nativeProcessPcm16(handle, buffer, offset, byteCount)
+            } else {
+                kotlinKernel.processPcm16Stereo(buffer, offset, byteCount)
+            }
+        }
+
+        fun applyConfig(cfg: BoomDspConfig) = synchronized(slotLock) {
+            if (destroyed) return
+            kotlinKernel.applyConfig(cfg)
+            val handle = nativeHandle
+            if (handle != 0L) {
+                BoomDspNative.nativeConfigure(
+                    handle,
+                    cfg.enabled,
+                    cfg.preset.nativeId,
+                    cfg.gainLinear,
+                    cfg.stereoWidth,
+                    cfg.bassBoostDb,
+                )
+                for (i in 0 until BoomDspConfig.EQ_BAND_COUNT) {
+                    BoomDspNative.nativeSetEqBandGain(handle, i, cfg.customBandOffsetsDb[i])
+                }
+            }
+        }
+
+        fun resetState() = synchronized(slotLock) {
+            if (destroyed) return
+            kotlinKernel.resetState()
+            val handle = nativeHandle
+            if (handle != 0L) {
+                BoomDspNative.nativeResetState(handle)
+            }
+        }
+
+        fun destroy() = synchronized(slotLock) {
+            if (destroyed) return
+            destroyed = true
+            val handle = nativeHandle
+            nativeHandle = 0L
+            if (handle != 0L) {
+                BoomDspNative.nativeDestroy(handle)
+            }
+        }
     }
+
+    private val streamSlots = LinkedHashMap<String, StreamDspSlot>(4)
 
     private val hookProcessor = AudioDspHook.Processor { data, offset, byteCount, sampleRate, channels, audioType ->
         if (closed) return@Processor
         if (!shouldProcessStream(audioType, channels)) return@Processor
-        processPcm16StereoInPlace(data, offset, byteCount, sampleRate)
+        processPcm16StereoInPlace(data, offset, byteCount, sampleRate, audioType)
     }
 
     val isUsingNative: Boolean
-        get() = !forceKotlinFallback && nativeHandle != 0L
+        get() = !forceKotlinFallback && BoomDspNative.isLoaded && !closed
 
     val isNeonAccelerated: Boolean
         get() = isUsingNative && runCatching { BoomDspNative.nativeIsNeonCompiled() }.getOrDefault(false)
@@ -237,12 +300,25 @@ class BoomDspEngine(
         get() = activeSampleRate
 
     init {
-        if (!forceKotlinFallback && BoomDspNative.isLoaded) {
-            nativeHandle = createAndConfigureNative(activeSampleRate, config)
+        synchronized(lock) {
+            getOrCreateSlotLocked("default", activeSampleRate)
         }
         if (autoAttachHook) {
             attachToAudioHook()
         }
+    }
+
+    private fun getOrCreateSlotLocked(streamType: String, normalizedRate: Int): StreamDspSlot? {
+        if (closed) return null
+        val key = "${streamType.lowercase(Locale.US)}@$normalizedRate"
+        streamSlots[key]?.let { return it }
+        if (streamSlots.size >= MAX_CONCURRENT_STREAM_SLOTS) {
+            val eldestKey = streamSlots.keys.firstOrNull()
+            if (eldestKey != null) {
+                streamSlots.remove(eldestKey)?.destroy()
+            }
+        }
+        return StreamDspSlot(normalizedRate, config).also { streamSlots[key] = it }
     }
 
     fun attachToAudioHook() {
@@ -257,25 +333,13 @@ class BoomDspEngine(
 
     fun updateConfig(newConfig: BoomDspConfig) {
         val clamped = newConfig.clamped()
+        val slotsSnapshot: List<StreamDspSlot>
         synchronized(lock) {
             if (closed) return
             config = clamped
-            kotlinKernel.applyConfig(clamped)
-            val handle = nativeHandle
-            if (handle != 0L) {
-                BoomDspNative.nativeConfigure(
-                    handle,
-                    clamped.enabled,
-                    clamped.preset.nativeId,
-                    clamped.gainLinear,
-                    clamped.stereoWidth,
-                    clamped.bassBoostDb,
-                )
-                for (i in 0 until BoomDspConfig.EQ_BAND_COUNT) {
-                    BoomDspNative.nativeSetEqBandGain(handle, i, clamped.customBandOffsetsDb[i])
-                }
-            }
+            slotsSnapshot = streamSlots.values.toList()
         }
+        slotsSnapshot.forEach { it.applyConfig(clamped) }
     }
 
     fun selectPreset(preset: BoomPreset, enabled: Boolean = config.enabled) {
@@ -284,29 +348,27 @@ class BoomDspEngine(
 
     fun setCustomBandOffset(bandIndex: Int, gainDb: Float) {
         if (bandIndex !in 0 until BoomDspConfig.EQ_BAND_COUNT) return
-        val clampedDb = gainDb.coerceIn(BoomDspConfig.MIN_CUSTOM_BAND_DB, BoomDspConfig.MAX_CUSTOM_BAND_DB)
+        val safeDb = if (gainDb.isFinite()) gainDb else 0f
+        val clampedDb = safeDb.coerceIn(BoomDspConfig.MIN_CUSTOM_BAND_DB, BoomDspConfig.MAX_CUSTOM_BAND_DB)
+        val updatedCfg: BoomDspConfig
+        val slotsSnapshot: List<StreamDspSlot>
         synchronized(lock) {
             if (closed) return
             val nextOffsets = config.customBandOffsetsDb.copyOf()
             nextOffsets[bandIndex] = clampedDb
             config = config.copy(customBandOffsetsDb = nextOffsets)
-            kotlinKernel.applyConfig(config)
-            val handle = nativeHandle
-            if (handle != 0L) {
-                BoomDspNative.nativeSetEqBandGain(handle, bandIndex, clampedDb)
-            }
+            updatedCfg = config
+            slotsSnapshot = streamSlots.values.toList()
         }
+        slotsSnapshot.forEach { it.applyConfig(updatedCfg) }
     }
 
     fun resetFilterState() {
-        synchronized(lock) {
+        val slotsSnapshot = synchronized(lock) {
             if (closed) return
-            kotlinKernel.resetState()
-            val handle = nativeHandle
-            if (handle != 0L) {
-                BoomDspNative.nativeResetState(handle)
-            }
+            streamSlots.values.toList()
         }
+        slotsSnapshot.forEach { it.resetState() }
     }
 
     /**
@@ -318,35 +380,18 @@ class BoomDspEngine(
         offset: Int = 0,
         byteCount: Int = buffer.size - offset,
         sampleRate: Int = activeSampleRate,
+        streamType: String = "default",
     ): Int {
         if (closed || byteCount < 4 || offset < 0 || offset > buffer.size || byteCount > buffer.size - offset) {
             return 0
         }
         val normalizedRate = sanitizeSampleRate(sampleRate)
-        if (normalizedRate != activeSampleRate) {
-            reconfigureSampleRate(normalizedRate)
-        }
-        val handle = nativeHandle
-        return if (!forceKotlinFallback && handle != 0L) {
-            BoomDspNative.nativeProcessPcm16(handle, buffer, offset, byteCount)
-        } else {
-            kotlinKernel.processPcm16Stereo(buffer, offset, byteCount)
-        }
-    }
-
-    private fun reconfigureSampleRate(newRate: Int) {
-        synchronized(lock) {
-            if (closed || newRate == activeSampleRate) return
-            activeSampleRate = newRate
-            kotlinKernel = KotlinBoomDspKernel(newRate).apply { applyConfig(config) }
-            val oldHandle = nativeHandle
-            if (!forceKotlinFallback && BoomDspNative.isLoaded) {
-                nativeHandle = createAndConfigureNative(newRate, config)
-                if (oldHandle != 0L) {
-                    BoomDspNative.nativeDestroy(oldHandle)
-                }
-            }
-        }
+        val slot = synchronized(lock) {
+            if (closed) return 0
+            activeSampleRate = normalizedRate
+            getOrCreateSlotLocked(streamType, normalizedRate)
+        } ?: return 0
+        return slot.process(buffer, offset, byteCount)
     }
 
     private fun createAndConfigureNative(sampleRate: Int, cfg: BoomDspConfig): Long {
@@ -369,21 +414,21 @@ class BoomDspEngine(
 
     override fun close() {
         detachFromAudioHook()
+        val toDestroy: List<StreamDspSlot>
         synchronized(lock) {
             if (closed) return
             closed = true
-            val handle = nativeHandle
-            nativeHandle = 0L
-            if (handle != 0L) {
-                BoomDspNative.nativeDestroy(handle)
-            }
+            toDestroy = streamSlots.values.toList()
+            streamSlots.clear()
         }
+        toDestroy.forEach { it.destroy() }
     }
 
     companion object {
         const val DEFAULT_SAMPLE_RATE = 48_000
         private const val MIN_SAMPLE_RATE = 8_000
         private const val MAX_SAMPLE_RATE = 192_000
+        private const val MAX_CONCURRENT_STREAM_SLOTS = 4
 
         /** 通话与语音识别流保持原声直通，仅对媒体/导航/通用立体声施加 Boom DSP。 */
         fun shouldProcessStream(audioType: String, channels: Int): Boolean {

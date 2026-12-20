@@ -299,4 +299,38 @@ class BoomDspEngineTest {
         }
         return if (count == 0) 0.0 else sqrt(sumSq / count)
     }
+
+    @Test
+    fun multiStreamConcurrentProcessingAndNanConfigRemainSafe() {
+        val nanConfig = BoomDspConfig(
+            enabled = true,
+            preset = BoomPreset.XINGRUI_BOOM,
+            gainLinear = Float.NaN,
+            stereoWidth = Float.POSITIVE_INFINITY,
+            bassBoostDb = Float.NaN,
+            customBandOffsetsDb = FloatArray(BoomDspConfig.EQ_BAND_COUNT) { Float.NaN },
+        ).clamped()
+
+        assertTrue(nanConfig.gainLinear.isFinite())
+        assertTrue(nanConfig.stereoWidth.isFinite())
+        assertTrue(nanConfig.bassBoostDb.isFinite())
+        assertTrue(nanConfig.customBandOffsetsDb.all { it.isFinite() })
+
+        BoomDspEngine(
+            initialSampleRate = 48_000,
+            initialConfig = nanConfig,
+            autoAttachHook = false,
+            forceKotlinFallback = true,
+        ).use { engine ->
+            val mediaBuf = generateStereoSinePcm16(256, 440.0, 0.3, 0.3, 48_000)
+            val navBuf = generateStereoSinePcm16(256, 880.0, 0.3, 0.3, 24_000)
+
+            val f1 = engine.processPcm16StereoInPlace(mediaBuf, sampleRate = 48_000, streamType = "media")
+            val f2 = engine.processPcm16StereoInPlace(navBuf, sampleRate = 24_000, streamType = "navigation")
+            assertEquals(256, f1)
+            assertEquals(256, f2)
+            assertTrue(channelRms(mediaBuf, left = true) > 0.05)
+            assertTrue(channelRms(navBuf, left = true) > 0.05)
+        }
+    }
 }

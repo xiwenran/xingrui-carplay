@@ -699,6 +699,9 @@ class E02DualChannelTransport(context: Context) : XingruiVehicleActuator.Vehicle
                         "hashCode" -> System.identityHashCode(instance)
                         "toString" -> "XingruiActuatorAdaptWatcher"
                         "onConnected" -> {
+                            synchronized(lock) {
+                                adaptFunction = invokeFirstNoArg(carInst, listOf("getICarFunction", "getCarFunction"))
+                            }
                             latch.countDown()
                             Unit
                         }
@@ -732,16 +735,17 @@ class E02DualChannelTransport(context: Context) : XingruiVehicleActuator.Vehicle
         }.getOrDefault(false)
     }
 
+    /**
+     * 写路径零阻塞获取 ICarFunction：严禁在 UI 或 STRMODE 100ms 熄火写路径上触发 latch.await(800ms)；
+     * 连接由后台 connect() 发起，此处仅从内存或已创建的 adaptCar 即时读取。
+     */
     private fun ensureAdaptFunction(): Any? {
         adaptFunction?.let { return it }
         synchronized(lock) {
             if (closed) return null
             adaptFunction?.let { return it }
-            adaptCar?.let { carInst ->
-                adaptFunction = invokeFirstNoArg(carInst, listOf("getICarFunction", "getCarFunction"))
-                if (adaptFunction != null) return adaptFunction
-            }
-            connectAdaptApiLocked()
+            val carInst = adaptCar ?: return null
+            adaptFunction = invokeFirstNoArg(carInst, listOf("getICarFunction", "getCarFunction"))
             return adaptFunction
         }
     }

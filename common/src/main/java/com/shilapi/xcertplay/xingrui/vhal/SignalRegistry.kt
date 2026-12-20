@@ -37,6 +37,14 @@ object SignalRegistry {
             valueRangeHint = "0..160+",
         ),
         SignalSpec(
+            key = "steering_angle",
+            label = "方向盘转角 PERF_STEERING_ANGLE",
+            channel = Channel.VHAL,
+            vhalPropertyId = 0x11600209,
+            unit = "deg",
+            valueRangeHint = "-540..540",
+        ),
+        SignalSpec(
             key = "current_gear",
             label = "当前档位 CURRENT_GEAR",
             channel = Channel.DUAL,

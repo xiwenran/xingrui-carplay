@@ -224,14 +224,15 @@ private val RadarOrangeColor = Color(0xFFFF9F0A)
 private val RadarRedColor = Color(0xFFFF453A)
 
 /**
- * 全屏四角与前后中段雷达光弧层（0 外层重组）：
- * stateProvider 在 onDrawBehind 阶段读取，父界面仅传递稳定 lambda，高频雷达数据不触发任何 Composable 重组。
+ * 全屏四角与前后中段雷达光弧层（无告警时 0 动画帧、0 GPU 开销；有告警时才挂载呼吸过渡）：
  */
 @Composable
 fun CornerRadarOverlay(
     stateProvider: () -> RadarDistanceSnapshot,
     modifier: Modifier = Modifier,
+    hasActiveAlert: Boolean = true,
 ) {
+    if (!hasActiveAlert) return
     val infinite = rememberInfiniteTransition(label = "corner-radar-glow")
     val yellowBreathState = infinite.animateFloat(
         initialValue = 0.35f,

@@ -49,6 +49,7 @@ class XingruiClimateController(
     private var fogLightsOwnedByApp = false
 
     private var mirrorHeatAutoOffAtMs: Long? = null
+    private var mirrorHeatTriggeredThisHeavyRain = false
     private var rainWindowCloseTriggeredThisStorm = false
 
     // 内外循环换氧计时器（仅在非 P 档畅通且处于内循环时累计）
@@ -267,15 +268,16 @@ class XingruiClimateController(
         res
     }
 
-    fun setFanSpeed(level: Int): XingruiVehicleActuator.ActuatorResult = synchronized(lock) {
-        val res = actuator.setFanSpeed(level)
-        if (res is XingruiVehicleActuator.ActuatorResult.Applied) {
-            val applied = (res.clampedValue as? Int)
-                ?: level.coerceIn(XingruiVehicleActuator.FAN_SPEED_MIN, XingruiVehicleActuator.FAN_SPEED_MAX)
-            updateStateLocked { it.copy(hvacPowerOn = true, fanSpeed = applied) }
+    fun setFanSpeed(level: Int, urgentReset: Boolean = false): XingruiVehicleActuator.ActuatorResult =
+        synchronized(lock) {
+            val res = actuator.setFanSpeed(level, urgentReset = urgentReset)
+            if (res is XingruiVehicleActuator.ActuatorResult.Applied) {
+                val applied = (res.clampedValue as? Int)
+                    ?: level.coerceIn(XingruiVehicleActuator.FAN_SPEED_MIN, XingruiVehicleActuator.FAN_SPEED_MAX)
+                updateStateLocked { it.copy(hvacPowerOn = true, fanSpeed = applied) }
+            }
+            res
         }
-        res
-    }
 
     fun setFanDirection(direction: XingruiVehicleActuator.FanDirection): XingruiVehicleActuator.ActuatorResult =
         synchronized(lock) {
@@ -715,7 +717,11 @@ class XingruiClimateController(
 
         if (clamped == 0) {
             rainWindowCloseTriggeredThisStorm = false
+            mirrorHeatTriggeredThisHeavyRain = false
             return@synchronized
+        }
+        if (clamped < 2) {
+            mirrorHeatTriggeredThisHeavyRain = false
         }
 
         val now = nowMillis()
@@ -760,8 +766,9 @@ class XingruiClimateController(
             }
         }
 
-        // 2) 中大雨自动开启外后视镜电加热 10 分钟倒计时
-        if (prefs.autoMirrorHeatOnHeavyRain && clamped >= 2 && (prevLevel < 2 || !_state.value.mirrorHeatEnabled)) {
+        // 2) 中大雨单场雨仅自动触发一次外后视镜电加热 10 分钟倒计时（10 分钟到点或手动关闭后不死循环重开）
+        if (prefs.autoMirrorHeatOnHeavyRain && clamped >= 2 && !mirrorHeatTriggeredThisHeavyRain) {
+            mirrorHeatTriggeredThisHeavyRain = true
             if (!_state.value.mirrorHeatEnabled) {
                 val res = actuator.setMirrorAndRearDefrostHeat(true)
                 if (res.isApplied) {
@@ -1264,6 +1271,7 @@ class XingruiClimateController(
         passengerSuspendedHeatLevel = 0
         warmDefogSwitchAtMs = null
         mirrorHeatAutoOffAtMs = null
+        mirrorHeatTriggeredThisHeavyRain = false
         rainWindowCloseTriggeredThisStorm = false
         lastRecircTickAtMs = null
         smoothCruiseInnerAccumMs = 0L

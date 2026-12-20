@@ -43,6 +43,7 @@ constexpr float kPresetBandGainsDb[kPresetCount][kEqBandCount] = {
 };
 
 inline float clampFloat(float v, float lo, float hi) noexcept {
+    if (!std::isfinite(v)) return lo;
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
@@ -230,8 +231,7 @@ class BoomDspCore {
 public:
     explicit BoomDspCore(int sampleRate) noexcept
         : sampleRate_(clampSampleRate(sampleRate)) {
-        configSeq_.store(0, std::memory_order_relaxed);
-        appliedSeq_ = 0;
+        configDirty_.store(false, std::memory_order_relaxed);
         pendingConfig_ = DspConfig{};
         activeConfig_ = pendingConfig_;
         subBassFilter_ = designSubBassBandpass(static_cast<float>(sampleRate_));
@@ -241,45 +241,39 @@ public:
 
     void configure(bool enabled, int presetId, float gainLinear, float stereoWidth, float bassBoostDb) noexcept {
         acquireConfigWriteLock();
-        uint32_t seq = configSeq_.load(std::memory_order_relaxed);
-        configSeq_.store(seq + 1, std::memory_order_release);
         pendingConfig_.enabled = enabled;
         pendingConfig_.presetId = (presetId >= 0 && presetId < kPresetCount) ? presetId : 0;
         pendingConfig_.gainLinear = clampFloat(gainLinear, 1.0f, 2.5f);
         pendingConfig_.stereoWidth = clampFloat(stereoWidth, 0.5f, 1.8f);
         pendingConfig_.bassBoostDb = clampFloat(bassBoostDb, 0.0f, 9.0f);
-        configSeq_.store(seq + 2, std::memory_order_release);
+        configDirty_.store(true, std::memory_order_release);
         releaseConfigWriteLock();
     }
 
     void setCustomBandOffset(int bandIndex, float gainDb) noexcept {
         if (bandIndex < 0 || bandIndex >= kEqBandCount) return;
         acquireConfigWriteLock();
-        uint32_t seq = configSeq_.load(std::memory_order_relaxed);
-        configSeq_.store(seq + 1, std::memory_order_release);
         pendingConfig_.customBandOffsetsDb[bandIndex] = clampFloat(gainDb, -12.0f, 12.0f);
-        configSeq_.store(seq + 2, std::memory_order_release);
+        configDirty_.store(true, std::memory_order_release);
         releaseConfigWriteLock();
     }
 
     void resetState() noexcept {
-        subBassStateL_.reset();
-        subBassStateR_.reset();
-        subBassEnvelope_ = 0.0f;
-        for (int i = 0; i < kEqBandCount; ++i) {
-            eqStateL_[i].reset();
-            eqStateR_[i].reset();
-        }
+        acquireProcessLock();
+        resetStateUnlocked();
+        releaseProcessLock();
     }
 
     // In-place zero-allocation stereo 16-bit little-endian PCM processing.
     // Returns number of processed stereo frames.
     int processPcm16Stereo(uint8_t* bytes, int byteCount) noexcept {
         if (bytes == nullptr || byteCount < 4) return 0;
+        acquireProcessLock();
         syncConfigIfNeeded();
 
         const int totalFrames = byteCount / 4;
         if (isPureBypass_) {
+            releaseProcessLock();
             return totalFrames;
         }
 
@@ -336,10 +330,21 @@ public:
 
             processed += n;
         }
+        releaseProcessLock();
         return totalFrames;
     }
 
 private:
+    void resetStateUnlocked() noexcept {
+        subBassStateL_.reset();
+        subBassStateR_.reset();
+        subBassEnvelope_ = 0.0f;
+        for (int i = 0; i < kEqBandCount; ++i) {
+            eqStateL_[i].reset();
+            eqStateR_[i].reset();
+        }
+    }
+
     static int clampSampleRate(int sr) noexcept {
         if (sr < 8000) return 48000;
         if (sr > 192000) return 192000;
@@ -347,17 +352,14 @@ private:
     }
 
     void syncConfigIfNeeded() noexcept {
-        uint32_t seq1 = configSeq_.load(std::memory_order_acquire);
-        if (seq1 == appliedSeq_ || (seq1 & 1u) != 0u) {
+        if (!configDirty_.load(std::memory_order_acquire)) {
             return;
         }
-        DspConfig snapshot = pendingConfig_;
-        uint32_t seq2 = configSeq_.load(std::memory_order_acquire);
-        if (seq1 == seq2) {
-            activeConfig_ = snapshot;
-            appliedSeq_ = seq2;
-            rebuildDerivedParams();
-        }
+        acquireConfigWriteLock();
+        activeConfig_ = pendingConfig_;
+        configDirty_.store(false, std::memory_order_relaxed);
+        releaseConfigWriteLock();
+        rebuildDerivedParams();
     }
 
     void rebuildDerivedParams() noexcept {
@@ -482,7 +484,6 @@ private:
 
     void acquireConfigWriteLock() noexcept {
         while (configWriteLock_.test_and_set(std::memory_order_acquire)) {
-            // Short spin only between rare UI config writers; audio thread never waits here.
         }
     }
 
@@ -490,10 +491,19 @@ private:
         configWriteLock_.clear(std::memory_order_release);
     }
 
+    void acquireProcessLock() noexcept {
+        while (processLock_.test_and_set(std::memory_order_acquire)) {
+        }
+    }
+
+    void releaseProcessLock() noexcept {
+        processLock_.clear(std::memory_order_release);
+    }
+
     int sampleRate_;
     std::atomic_flag configWriteLock_ = ATOMIC_FLAG_INIT;
-    std::atomic<uint32_t> configSeq_{0};
-    uint32_t appliedSeq_{0};
+    std::atomic_flag processLock_ = ATOMIC_FLAG_INIT;
+    std::atomic<bool> configDirty_{false};
     DspConfig pendingConfig_{};
     DspConfig activeConfig_{};
 

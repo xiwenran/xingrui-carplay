@@ -106,7 +106,8 @@ object AppUpdater {
         withContext(Dispatchers.IO) {
             val current = currentVersionName(context)
             runCatching {
-                val jsonText = fetchTextWithMirrorFallback(
+                // 元数据与 SHA-256 信任根必须直连官方 GitHub TLS 获取（allowMirrors = false），防止第三方镜像同时篡改摘要与二进制包
+                val jsonText = fetchOfficialTrustedText(
                     officialUrl = RELEASE_API,
                     accept = "application/vnd.github+json",
                 )
@@ -132,7 +133,7 @@ object AppUpdater {
                     assets = assets,
                     releaseBody = notes,
                     fetchChecksumFile = { checksumUrl ->
-                        fetchTextWithMirrorFallback(
+                        fetchOfficialTrustedText(
                             officialUrl = checksumUrl,
                             accept = "text/plain",
                             maxBytes = MAX_CHECKSUM_TEXT_BYTES,
@@ -191,6 +192,7 @@ object AppUpdater {
             check(finalFile.canonicalPath.startsWith(baseCanonical)) { "非法的更新文件路径" }
             check(tempFile.canonicalPath.startsWith(baseCanonical)) { "非法的临时文件路径" }
 
+            val installedSigDigest = readInstalledSigningDigest(context)
             downloadAndVerifyApkWithFallback(
                 officialUrl = release.downloadUrl,
                 expectedSha256 = expectedHex,
@@ -207,8 +209,7 @@ object AppUpdater {
                     )
                 },
                 packageNameInspector = { file ->
-                    @Suppress("DEPRECATION")
-                    context.packageManager.getPackageArchiveInfo(file.absolutePath, 0)?.packageName
+                    inspectArchiveAndVerifySameSigner(context, file, installedSigDigest)
                 },
             )
 
@@ -284,8 +285,8 @@ object AppUpdater {
             }
         }
 
-        // 3. Release body 中显式标注的 SHA-256 64 位摘要
-        return extractSha256FromBody(releaseBody)
+        // 3. Release body 中显式标注的 SHA-256 64 位摘要（优先匹配绑定目标 APK 文件名的行）
+        return extractSha256FromBody(releaseBody, apkAsset.rawName)
     }
 
     internal fun parseDigestField(rawDigest: String?): String? {
@@ -313,7 +314,31 @@ object AppUpdater {
         return null
     }
 
-    internal fun extractSha256FromBody(body: String): String? {
+    internal fun extractSha256FromBody(body: String, targetApkName: String? = null): String? {
+        if (!targetApkName.isNullOrBlank()) {
+            val leaf = File(targetApkName.replace('\\', '/')).name
+            // 1) 优先匹配同行带目标 APK 文件名的 checksum 行或描述行
+            for (rawLine in body.lineSequence()) {
+                val line = rawLine.trim()
+                if (line.contains(leaf, ignoreCase = true)) {
+                    CHECKSUM_LINE_REGEX.matchEntire(line)?.let { m ->
+                        normalizeSha256(m.groupValues[1])?.let { return it }
+                    }
+                    BODY_SHA256_REGEX.find(line)?.let { m ->
+                        normalizeSha256(m.groupValues[1])?.let { return it }
+                    }
+                    Regex("(?i)\\b([0-9a-f]{64})\\b").find(line)?.let { m ->
+                        normalizeSha256(m.groupValues[1])?.let { return it }
+                    }
+                }
+            }
+            // 若正文显式列出了其他 .apk 的校验行但未包含当前目标 APK，拒绝误绑其他包摘要
+            val mentionsOtherApk = body.lineSequence().any { line ->
+                line.contains(".apk", ignoreCase = true) && !line.contains(leaf, ignoreCase = true) &&
+                    Regex("(?i)\\b[0-9a-f]{64}\\b").containsMatchIn(line)
+            }
+            if (mentionsOtherApk) return null
+        }
         val match = BODY_SHA256_REGEX.find(body) ?: return null
         return normalizeSha256(match.groupValues[1])
     }
@@ -373,6 +398,52 @@ object AppUpdater {
             }
         }
         return list
+    }
+
+    internal fun fetchOfficialTrustedText(
+        officialUrl: String,
+        accept: String,
+        maxBytes: Int = 1024 * 1024,
+    ): String {
+        check(isAllowedUpdateUrl(officialUrl)) { "仅允许官方 GitHub 信任根地址" }
+        val candidate = FetchCandidate(
+            url = officialUrl.trim(),
+            isMirror = false,
+            connectTimeoutMs = 8_000,
+            readTimeoutMs = 10_000,
+        )
+        return fetchTextFromCandidate(candidate = candidate, accept = accept, maxBytes = maxBytes)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readInstalledSigningDigest(context: Context): ByteArray? = runCatching {
+        val pm = context.packageManager
+        val info = pm.getPackageInfo(context.packageName, android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES)
+        val certBytes = info.signingInfo?.apkContentsSigners?.firstOrNull()?.toByteArray()
+            ?: return@runCatching null
+        MessageDigest.getInstance("SHA-256").digest(certBytes)
+    }.getOrNull()
+
+    @Suppress("DEPRECATION")
+    private fun inspectArchiveAndVerifySameSigner(
+        context: Context,
+        apkFile: File,
+        expectedSignerDigest: ByteArray?,
+    ): String? {
+        val pm = context.packageManager
+        val info = pm.getPackageArchiveInfo(
+            apkFile.absolutePath,
+            android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES,
+        ) ?: return null
+        if (expectedSignerDigest != null) {
+            val archiveCert = info.signingInfo?.apkContentsSigners?.firstOrNull()?.toByteArray()
+                ?: throw SecurityException("下载的 APK 缺少有效签名证书，已拦截")
+            val archiveDigest = MessageDigest.getInstance("SHA-256").digest(archiveCert)
+            if (!MessageDigest.isEqual(expectedSignerDigest, archiveDigest)) {
+                throw SecurityException("下载的 APK 签名证书与本机系统公签不一致，已拦截防篡改")
+            }
+        }
+        return info.packageName
     }
 
     internal fun fetchTextWithMirrorFallback(
@@ -673,7 +744,13 @@ object AppUpdater {
     }
 
     private fun parseSafeHttps443Uri(rawUrl: String): URI? {
-        val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return null
+        val trimmed = rawUrl.trim()
+        if ('\\' in trimmed) return null
+        val lowerRaw = trimmed.lowercase(Locale.US)
+        if ("%2e" in lowerRaw || "%2f" in lowerRaw || "%5c" in lowerRaw || "%00" in lowerRaw) {
+            return null
+        }
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
         if (!uri.scheme.equals("https", ignoreCase = true)) return null
         if (uri.port != -1 && uri.port != 443) return null
         if (!uri.userInfo.isNullOrEmpty()) return null
@@ -681,8 +758,9 @@ object AppUpdater {
         if (host == "localhost" || host.contains(':') || IPV4_LITERAL_REGEX.matches(host)) {
             return null
         }
-        val path = uri.rawPath ?: return null
-        if (path.contains("..")) return null
+        val rawPath = uri.rawPath ?: return null
+        val decodedPath = uri.path ?: return null
+        if (rawPath.contains("..") || decodedPath.contains("..") || '\\' in decodedPath) return null
         return uri
     }
 

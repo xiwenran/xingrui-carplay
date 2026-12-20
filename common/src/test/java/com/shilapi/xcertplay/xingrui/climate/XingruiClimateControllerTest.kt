@@ -326,4 +326,38 @@ class XingruiClimateControllerTest {
 
         assertEquals(0f, resolveNightEyeShieldAlpha(false, 50), 0.001f)
     }
+
+    @Test
+    fun heavyRainMirrorHeatAutoTurnsOffAfter10MinWithoutInfiniteReopenLoop() {
+        var now = 50_000L
+        val transport = RecordingTransport()
+        val actuator = XingruiVehicleActuator(transport, nowMillis = { now })
+        val store = InMemoryClimatePreferencesStore(
+            ClimatePreferences(autoMirrorHeatOnHeavyRain = true),
+        )
+        val controller = XingruiClimateController(actuator, store, nowMillis = { now })
+
+        // 进入中大雨 (level=2) -> 单次自动开启外后视镜烘干
+        controller.onRainLevelChanged(2)
+        assertTrue(controller.state.value.mirrorHeatEnabled)
+
+        // 10 分钟到期自动关闭
+        now += XingruiClimateController.MIRROR_HEAT_AUTO_OFF_MS + 1_000L
+        controller.tick()
+        assertFalse(controller.state.value.mirrorHeatEnabled)
+
+        // 雨量持续维持在中大雨 (level=2 / level=3)，绝不能死循环重新开启加热！
+        now += 2_000L
+        controller.onRainLevelChanged(2)
+        assertFalse("同一场大雨 10 分钟烘干结束后不得死循环重开", controller.state.value.mirrorHeatEnabled)
+        controller.onRainLevelChanged(3)
+        assertFalse(controller.state.value.mirrorHeatEnabled)
+
+        // 雨停归零后再遇下一场大雨，正常再次开启
+        now += 2_000L
+        controller.onRainLevelChanged(0)
+        now += 2_000L
+        controller.onRainLevelChanged(2)
+        assertTrue(controller.state.value.mirrorHeatEnabled)
+    }
 }

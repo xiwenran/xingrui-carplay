@@ -82,6 +82,9 @@ class OtaAndVisionSuiteTest {
         val credMirrorUrl = "https://" + "usr:pwd" + "@" + "ghfast.top/$officialApk"
         assertFalse(AppUpdater.isAllowedMirrorUrl(credMirrorUrl))
         assertFalse(AppUpdater.isAllowedMirrorUrl("https://ghfast.top/https://github.com/xiwenran/xingrui-carplay/../evil/a.apk"))
+        assertFalse(AppUpdater.isAllowedMirrorUrl("https://ghfast.top/https://github.com/xiwenran/xingrui-carplay/%2e%2e/evil/a.apk"))
+        assertFalse(AppUpdater.isAllowedUpdateUrl("https://github.com/xiwenran/xingrui-carplay/%2E%2E/evil/releases/download/v1/a.apk"))
+        assertFalse(AppUpdater.isAllowedUpdateUrl("https://github.com/xiwenran/xingrui-carplay/releases%2f..%2fevil/a.apk"))
 
         val publicResolver: (String) -> Array<InetAddress> = { arrayOf(InetAddress.getByName("140.82.121.4")) }
         val privateResolver: (String) -> Array<InetAddress> = { arrayOf(InetAddress.getByName("10.0.0.8")) }
@@ -490,6 +493,30 @@ class OtaAndVisionSuiteTest {
         assertTrue(shader.contains("uHighlightRollOff"))
         assertTrue(shader.contains("uShadowGamma"))
         assertTrue(shader.contains("uRainNightStrength"))
+    }
+
+    @Test
+    fun appUpdaterExtractSha256FromBodyBindsToTargetApkName() {
+        val autoSha = "a".repeat(64)
+        val mobileSha = "b".repeat(64)
+        val body = """
+            Release v0.2.0
+            $mobileSha  XingruiCarPlay-v0.2.0-mobile.apk
+            $autoSha  XingruiCarPlay-v0.2.0-automotive.apk
+        """.trimIndent()
+
+        assertEquals(
+            autoSha,
+            AppUpdater.extractSha256FromBody(body, "XingruiCarPlay-v0.2.0-automotive.apk"),
+        )
+        assertEquals(
+            mobileSha,
+            AppUpdater.extractSha256FromBody(body, "XingruiCarPlay-v0.2.0-mobile.apk"),
+        )
+        // 若请求一个未在多 APK 列表中出现的包名，必须拒绝误绑其它包的 SHA-256
+        assertNull(
+            AppUpdater.extractSha256FromBody(body, "XingruiCarPlay-v0.2.0-other.apk"),
+        )
     }
 
     private fun sha256Hex(bytes: ByteArray): String =
