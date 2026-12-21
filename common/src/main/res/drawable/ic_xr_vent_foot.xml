@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 坐姿侧影 -->
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M16.5,6.8m-2,0a2,2 0,1 1,4 0a2,2 0,1 1,-4 0" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M16,10.5L13.5,15.5H9.5L8,19.5"
+        android:strokeWidth="2.0"
+        android:strokeColor="#FF000000"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- 向下吹脚箭头 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M5.5,10.5L9.2,14.2M6.2,14.2H9.3V11.1"
+        android:strokeWidth="1.85"
+        android:strokeColor="#FF000000"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

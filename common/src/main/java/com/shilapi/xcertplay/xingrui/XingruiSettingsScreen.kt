@@ -33,7 +33,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -198,11 +197,15 @@ fun XingruiSettingsScreen(
         Box(modifier = Modifier.fillMaxSize()) {
             XingruiLiquidAmbientBackdrop(tokens = tokens)
 
-            // 1) 左侧 112dp 一级导航轨（切页 0 像素位移）
+            // 1) 左侧统一一级导航轨（切页 0 像素位移）
             Box(
                 modifier = Modifier
                     .fillMaxHeight()
-                    .padding(start = 18.dp, top = 18.dp, bottom = 18.dp),
+                    .padding(
+                        start = XingruiDesignTokens.EdgePadDp,
+                        top = XingruiDesignTokens.EdgePadDp,
+                        bottom = XingruiDesignTokens.EdgePadDp,
+                    ),
             ) {
                 XingruiLeftNavigationRail(
                     currentPage = XingruiPrimaryPage.SETTINGS,
@@ -218,24 +221,29 @@ fun XingruiSettingsScreen(
                 )
             }
 
-            // 2) 右侧主舞台（left=148, right=18, top=18, bottom=18）
+            // 2) 右侧主舞台
             Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(start = 148.dp, end = 18.dp, top = 18.dp, bottom = 18.dp),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    .padding(
+                        start = XingruiDesignTokens.StageStartDp,
+                        end = XingruiDesignTokens.EdgePadDp,
+                        top = XingruiDesignTokens.EdgePadDp,
+                        bottom = XingruiDesignTokens.EdgePadDp,
+                    ),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 // 二级 7 分类侧栏 + 底部双退出隔离区
                 LiquidGlassShell(
                     tokens = tokens,
                     modifier = Modifier
-                        .width(292.dp)
+                        .width(264.dp)
                         .fillMaxHeight(),
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(16.dp),
+                            .padding(14.dp),
                         verticalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Column(
@@ -246,34 +254,29 @@ fun XingruiSettingsScreen(
                         ) {
                             XingruiSettingsTab.entries.forEach { tab ->
                                 val active = selectedTab == tab
-                                val rowShape = RoundedCornerShape(18.dp)
+                                val rowShape = RoundedCornerShape(16.dp)
+                                val rowBg = if (active) tokens.activePillBg else Color.Transparent
+                                val rowFg = if (active) tokens.activePillText else tokens.inkPrimary
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(64.dp)
-                                        .then(
-                                            if (active) {
-                                                Modifier.shadow(6.dp, rowShape, ambientColor = Color(0x22000000))
-                                            } else {
-                                                Modifier
-                                            },
-                                        )
+                                        .height(56.dp)
                                         .clip(rowShape)
-                                        .background(if (active) tokens.activePillBg else Color.Transparent)
+                                        .background(rowBg)
                                         .clickable { selectedTab = tab }
-                                        .padding(horizontal = 20.dp),
+                                        .padding(horizontal = 16.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
                                     LvIcon(
                                         icon = tab.iconRes,
-                                        tint = if (active) tokens.activePillText else tokens.inkSecondary,
-                                        size = 24.dp,
+                                        tint = if (active) tokens.accentBlue else tokens.accentBlue.copy(alpha = 0.78f),
+                                        size = 21.dp,
                                     )
                                     Text(
                                         text = tab.title,
-                                        color = if (active) tokens.activePillText else tokens.inkPrimary,
-                                        fontSize = 23.sp,
+                                        color = rowFg,
+                                        fontSize = 19.sp,
                                         fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
                                         maxLines = 1,
                                     )
@@ -290,37 +293,37 @@ fun XingruiSettingsScreen(
                                 active = false,
                                 onClick = actions.onReturnCarHome,
                                 tokens = tokens,
-                                cornerRadius = 18.dp,
+                                cornerRadius = 16.dp,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(58.dp),
+                                    .height(52.dp),
                             ) { fg, sub ->
                                 Row(
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .padding(horizontal = 20.dp),
+                                        .padding(horizontal = 16.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
-                                        LvIcon(icon = R.drawable.ic_ms_directions_car, tint = fg, size = 22.dp)
-                                        Text("原车桌面", color = fg, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+                                        LvIcon(icon = R.drawable.ic_ms_directions_car, tint = fg, size = 20.dp)
+                                        Text("原车桌面", color = fg, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
                                     }
-                                    Text("›", color = sub, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                                    LvIcon(icon = R.drawable.ic_xr_chevron_right, tint = sub, size = 18.dp)
                                 }
                             }
 
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(58.dp)
-                                    .clip(RoundedCornerShape(18.dp))
+                                    .height(52.dp)
+                                    .clip(RoundedCornerShape(16.dp))
                                     .background(tokens.dangerSoftBg)
                                     .clickable { showExitConfirmDialog = true }
-                                    .padding(horizontal = 20.dp),
+                                    .padding(horizontal = 16.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Row(
@@ -330,17 +333,17 @@ fun XingruiSettingsScreen(
                                 ) {
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
-                                        LvIcon(icon = R.drawable.ic_ms_power_settings_new, tint = tokens.dangerRed, size = 22.dp)
+                                        LvIcon(icon = R.drawable.ic_ms_power_settings_new, tint = tokens.dangerRed, size = 20.dp)
                                         Text(
                                             text = "退出 CarPlay",
                                             color = tokens.dangerRed,
-                                            fontSize = 22.sp,
+                                            fontSize = 19.sp,
                                             fontWeight = FontWeight.Bold,
                                         )
                                     }
-                                    Text("›", color = tokens.dangerRed, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                                    LvIcon(icon = R.drawable.ic_xr_chevron_right, tint = tokens.dangerRed, size = 18.dp)
                                 }
                             }
                         }
@@ -507,20 +510,20 @@ private fun SettingsAutomationPane(
     // 顶部两张突出快捷配置大卡
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         ProminentSettingHeroCard(
-            glyph = "☼",
-            title = "自动亮度与外观",
-            subtitle = "${if (cs.autoBrightnessEnabled) "随近光灯/光线自动" else "手动亮度"} · ${cs.screenBrightnessPercent}%",
+            iconRes = R.drawable.ic_xr_sun,
+            title = "亮度与外观",
+            subtitle = "${if (cs.autoBrightnessEnabled) "随光线自动" else "手动"} · ${cs.screenBrightnessPercent}%",
             onClick = onJumpToDisplay,
             tokens = tokens,
             modifier = Modifier.weight(1f),
         )
         ProminentSettingHeroCard(
-            glyph = "◎",
-            title = "默认驾驶模式",
-            subtitle = "${cs.preferredDriveMode.label}模式 ▾",
+            iconRes = R.drawable.ic_xr_steering,
+            title = "上车默认驾驶模式",
+            subtitle = "${cs.preferredDriveMode.label}模式",
             onClick = actions.onCyclePreferredDriveMode,
             tokens = tokens,
             modifier = Modifier.weight(1f),
@@ -530,16 +533,16 @@ private fun SettingsAutomationPane(
     // 7 条标准 iOS 单行大字号场景列表（实车真实传感器阈值 + 翠绿白圆球开关）
     SettingsGroupCard(tokens = tokens) {
         IosSettingToggleRow(
-            title = "自动座椅通风与加热",
-            tagText = "外温 >30° / <8°",
+            title = "自动座椅冷暖",
+            tagText = ">30° / <8°",
             checked = cs.autoSeatComfortOnStart,
             onCheckedChange = actions.onToggleAutoSeatComfort,
             tokens = tokens,
         )
         SettingsHairline(tokens)
         IosSettingToggleRow(
-            title = "点火恢复默认驾驶模式",
-            tagText = "${cs.preferredDriveMode.label}模式",
+            title = "点火恢复驾驶模式",
+            tagText = cs.preferredDriveMode.label,
             checked = cs.autoRestoreDriveModeOnIgnition,
             onCheckedChange = actions.onToggleAutoRestoreDriveMode,
             tokens = tokens,
@@ -554,15 +557,15 @@ private fun SettingsAutomationPane(
         )
         SettingsHairline(tokens)
         IosSettingToggleRow(
-            title = "雨刮联动自动关窗",
-            tagText = "四窗 + 天窗",
+            title = "下雨自动关窗",
+            tagText = "四窗+天窗",
             checked = cs.autoCloseWindowsOnRain,
             onCheckedChange = actions.onToggleAutoCloseWindowsOnRain,
             tokens = tokens,
         )
         SettingsHairline(tokens)
         IosSettingToggleRow(
-            title = "倒车自动降低音量",
+            title = "倒车自动降音",
             tagText = "8 级",
             checked = state.cockpit.reverseDuckEnabled,
             onCheckedChange = actions.onToggleReverseDuck,
@@ -570,7 +573,7 @@ private fun SettingsAutomationPane(
         )
         SettingsHairline(tokens)
         IosSettingToggleRow(
-            title = "通话自动降低风速",
+            title = "通话自动降风",
             tagText = "2 档",
             checked = state.cockpit.callFanReduceEnabled,
             onCheckedChange = actions.onToggleCallFanReduce,
@@ -579,7 +582,7 @@ private fun SettingsAutomationPane(
         SettingsHairline(tokens)
         IosSettingToggleRow(
             title = "驻车保持内循环",
-            tagText = "按需开启",
+            tagText = "防异味",
             checked = cs.hometownOdorLockRecircInPark,
             onCheckedChange = actions.onToggleHometownOdorLock,
             tokens = tokens,
@@ -622,13 +625,13 @@ private fun SettingsDisplayPane(
                     active = cs.autoBrightnessEnabled,
                     onClick = { actions.onToggleAutoBrightness(!cs.autoBrightnessEnabled) },
                     tokens = tokens,
-                    cornerRadius = 18.dp,
+                    cornerRadius = 16.dp,
                     modifier = Modifier
-                        .height(58.dp)
-                        .width(152.dp),
+                        .height(52.dp)
+                        .width(136.dp),
                 ) { fg, _ ->
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("自动亮度", color = fg, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                        Text("自动亮度", color = fg, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -1125,14 +1128,14 @@ private fun PaneSectionTitle(text: String, tokens: XingruiTokens) {
     Text(
         text = text,
         color = tokens.inkPrimary,
-        fontSize = 27.sp,
+        fontSize = 23.sp,
         fontWeight = FontWeight.Bold,
     )
 }
 
 @Composable
 private fun ProminentSettingHeroCard(
-    glyph: String,
+    @DrawableRes iconRes: Int,
     title: String,
     subtitle: String,
     onClick: () -> Unit,
@@ -1143,27 +1146,27 @@ private fun ProminentSettingHeroCard(
         active = false,
         onClick = onClick,
         tokens = tokens,
-        cornerRadius = 22.dp,
-        modifier = modifier.height(98.dp),
+        cornerRadius = 20.dp,
+        modifier = modifier.height(86.dp),
     ) { fg, sub ->
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 24.dp),
+                .padding(horizontal = 22.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                Text(glyph, color = fg, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+                LvIcon(icon = iconRes, tint = tokens.accentBlue, size = 26.dp)
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text(title, color = fg, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                    Text(subtitle, color = sub, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    Text(title, color = fg, fontSize = 21.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    Text(subtitle, color = sub, fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                 }
             }
-            Text("›", color = sub, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+            LvIcon(icon = R.drawable.ic_xr_chevron_right, tint = sub, size = 18.dp)
         }
     }
 }
@@ -1176,8 +1179,9 @@ private fun SettingsGroupCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(22.dp))
-            .background(tokens.subtleFill.copy(alpha = if (tokens.darkMode) 0.55f else 0.72f)),
+            .clip(RoundedCornerShape(20.dp))
+            .background(tokens.subtleFill.copy(alpha = if (tokens.darkMode) 0.56f else 0.52f))
+            .padding(vertical = 2.dp),
     ) {
         content()
     }
@@ -1185,11 +1189,12 @@ private fun SettingsGroupCard(
 
 @Composable
 private fun SettingsHairline(tokens: XingruiTokens) {
+    // 复刻 iOS Settings 极淡 0.5dp 缩进分隔细线，让多行设置清晰有序
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 24.dp)
-            .height(1.dp)
+            .padding(horizontal = 22.dp)
+            .height(0.75.dp)
             .background(tokens.hairline),
     )
 }
@@ -1205,16 +1210,16 @@ private fun IosSettingToggleRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(78.dp)
+            .height(68.dp)
             .clickable { onCheckedChange(!checked) }
-            .padding(horizontal = 24.dp),
+            .padding(horizontal = 22.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Text(
             text = title,
             color = tokens.inkPrimary,
-            fontSize = 24.sp,
+            fontSize = 21.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -1223,21 +1228,21 @@ private fun IosSettingToggleRow(
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .height(40.dp)
-                    .clip(RoundedCornerShape(13.dp))
-                    .background(tokens.subtleFill)
-                    .padding(horizontal = 14.dp),
+                    .height(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (tokens.darkMode) Color(0x52121A32) else Color.White.copy(alpha = 0.78f))
+                    .padding(horizontal = 12.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     text = tagText,
                     color = tokens.inkSecondary,
-                    fontSize = 19.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Medium,
                     maxLines = 1,
                 )
             }
@@ -1262,15 +1267,15 @@ private fun IosSettingStepperRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(76.dp)
-            .padding(horizontal = 24.dp),
+            .height(68.dp)
+            .padding(horizontal = 22.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Text(
             text = title,
             color = tokens.inkPrimary,
-            fontSize = 24.sp,
+            fontSize = 21.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
         )
@@ -1294,18 +1299,18 @@ private fun IosSettingActionRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 24.dp, vertical = 16.dp),
+            .padding(horizontal = 22.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Column(
             modifier = Modifier.weight(1f).padding(end = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
             Text(
                 text = title,
                 color = tokens.inkPrimary,
-                fontSize = 23.sp,
+                fontSize = 20.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1313,8 +1318,8 @@ private fun IosSettingActionRow(
             Text(
                 text = statusText,
                 color = tokens.inkSecondary,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Medium,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Normal,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1336,7 +1341,7 @@ private fun IosInfoSummaryRow(
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Text(title, color = tokens.inkSecondary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-        Text(summary, color = tokens.inkPrimary, fontSize = 21.sp, fontWeight = FontWeight.SemiBold)
+        Text(summary, color = tokens.inkPrimary, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 

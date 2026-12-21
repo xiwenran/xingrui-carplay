@@ -29,6 +29,7 @@ class DvrLanStreamServer(
     private val maxScanDepth: Int = DEFAULT_MAX_SCAN_DEPTH,
     private val maxScanNodes: Int = DEFAULT_MAX_SCAN_NODES,
     private val maxListItems: Int = DEFAULT_MAX_LIST_ITEMS,
+    private val emptyDiagnosticHint: String = "",
 ) : NanoHTTPD(boundHost, requestedPort) {
 
     data class MediaItem(
@@ -279,6 +280,10 @@ class DvrLanStreamServer(
         val listHtml = buildString {
             if (items.isEmpty()) {
                 append("<p class=\"empty\">当前目录暂无可播放的 .mp4 / .ts / .jpg 录像文件。</p>")
+                val safeHint = escapeHtml(LogSanitizer.sanitize(emptyDiagnosticHint.trim()))
+                if (safeHint.isNotEmpty()) {
+                    append("<p class=\"empty\">$safeHint</p>")
+                }
             } else {
                 for (item in items) {
                     val safeName = escapeHtml(item.fileName)

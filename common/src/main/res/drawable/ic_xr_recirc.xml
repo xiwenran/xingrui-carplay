@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 汽车轮廓上半与循环箭头 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M3.5,14.5L5.3,9.2C5.7,8 6.8,7.2 8.1,7.2H15.9C17.2,7.2 18.3,8 18.7,9.2L20.5,14.5V17.2C20.5,17.8 20,18.2 19.5,18.2H18.2V16.8H5.8V18.2H4.5C4,18.2 3.5,17.8 3.5,17.2V14.5Z"
+        android:strokeWidth="1.8"
+        android:strokeColor="#FF000000"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- 内循环 U 形回流箭头 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M9,11.3H14.2C15.3,11.3 16,12 16,13C16,13.9 15.3,14.6 14.2,14.6H10.5M11.6,9.8L9,11.3L11.6,12.8"
+        android:strokeWidth="1.65"
+        android:strokeColor="#FF000000"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

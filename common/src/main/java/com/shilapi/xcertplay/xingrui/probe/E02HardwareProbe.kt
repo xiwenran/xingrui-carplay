@@ -736,6 +736,12 @@ object E02HardwareProbe {
                     if (sampleFiles.isNotEmpty()) " recent=[$sampleFiles]" else "",
             )
         }
+        appendLine("--- 全卷 DVR / StorageManager / MediaStore / IDvr 深度探测 ---")
+        appendLine(
+            runCatching {
+                com.shilapi.xcertplay.xingrui.dvr.DvrStorageResolver.buildFullDiagnosticReport(context)
+            }.getOrElse { "DvrStorageResolver probe error: ${LogSanitizer.sanitize(it.message)}" },
+        )
     }.trimEnd()
 
     private fun sha256File(file: File): String {

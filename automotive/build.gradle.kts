@@ -13,8 +13,8 @@ android {
         applicationId = "com.xili.xingrui.carplay"
         minSdk = 28
         targetSdk = 37
-        versionCode = 108
-        versionName = "0.2.1"
+        versionCode = 109
+        versionName = "0.2.2"
 
     }
 

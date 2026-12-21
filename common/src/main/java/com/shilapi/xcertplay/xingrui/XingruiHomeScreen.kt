@@ -1,5 +1,6 @@
 package com.shilapi.xcertplay.xingrui
 
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -32,6 +33,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -46,7 +48,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.shilapi.xcertplay.host.R
 import com.shilapi.xcertplay.orchestration.PairedIphoneRegistry
+import com.shilapi.xcertplay.ui.components.LvIcon
 import com.shilapi.xcertplay.xingrui.climate.ClimateCockpitState
 import com.shilapi.xcertplay.xingrui.climate.ClimateDrawerActions
 import com.shilapi.xcertplay.xingrui.climate.DefogPreset
@@ -56,15 +60,15 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * 基于屏幕长边物理像素归一化为 1920dp 标准车载画布：
- * 确保在 1920×1080 与 1920×968（不论系统 DPI 为 160 / 240 / 320）下 1dp 精确对应 1px 设计标尺。
+ * 基于屏幕长边物理像素归一化为 1600dp 车载视网膜画布：
+ * 在 1920×1080 与 1920×968 下保持 1.20x 清晰缩放与零溢出。
  */
 @Composable
 fun ProvideXingruiDensity(content: @Composable () -> Unit) {
     val context = LocalContext.current
     val dm = context.resources.displayMetrics
     val longEdgePx = maxOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(960)
-    val normalizedDensity = (longEdgePx / 1920f).coerceIn(0.55f, 3.0f)
+    val normalizedDensity = (longEdgePx / XingruiDesignTokens.BaseCanvasLongEdgeDp).coerceIn(0.75f, 3.0f)
     val xingruiDensity = remember(normalizedDensity) {
         Density(density = normalizedDensity, fontScale = 1f)
     }
@@ -88,9 +92,9 @@ fun PairedIphoneQuickSwitchRow(
         modifier = modifier.horizontalScroll(rememberScrollState()),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = if (centered) {
-            Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally)
+            Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
         } else {
-            Arrangement.spacedBy(10.dp)
+            Arrangement.spacedBy(8.dp)
         },
     ) {
         phones.forEach { item ->
@@ -99,26 +103,26 @@ fun PairedIphoneQuickSwitchRow(
                 active = highlighted,
                 onClick = { onSelectPhone(item) },
                 tokens = tokens,
-                cornerRadius = 16.dp,
-                modifier = Modifier.height(48.dp),
+                cornerRadius = 15.dp,
+                modifier = Modifier.height(44.dp),
             ) { fg, _ ->
                 Row(
                     modifier = Modifier
                         .fillMaxHeight()
-                        .padding(horizontal = 16.dp),
+                        .padding(horizontal = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(8.dp)
+                            .size(7.dp)
                             .clip(CircleShape)
-                            .background(if (highlighted) tokens.iosSwitchGreen else tokens.inkMuted),
+                            .background(if (highlighted) tokens.accentBlue else tokens.inkMuted),
                     )
                     Text(
                         text = item.displayName,
                         color = fg,
-                        fontSize = 19.sp,
+                        fontSize = 17.sp,
                         fontWeight = if (highlighted) FontWeight.Bold else FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -130,8 +134,8 @@ fun PairedIphoneQuickSwitchRow(
 }
 
 /**
- * L3 星瑞原生液态玻璃主视图（全系统零顶栏 + 左侧 112dp 统一垂直导航轨）：
- * 承载「座舱控制（完整双区空调与车控）」与「车况小组件（2×2 动态可视化大卡）」双页无缝切换。
+ * L3 星瑞原生液态玻璃主视图（全系统零顶栏 + 左侧 104dp 统一垂直导航轨）：
+ * 承载「座舱控制（完整双区空调与车控）」与「车况小组件（2×2 可视化大卡）」双页切换。
  */
 @Composable
 fun XingruiHomeScreen(
@@ -176,11 +180,15 @@ fun XingruiHomeScreen(
         ) {
             XingruiLiquidAmbientBackdrop(tokens = tokens)
 
-            // 1) 左侧 112dp 固定导航轨（left=18, top=18, bottom=18）
+            // 1) 左侧统一固定导航轨
             Box(
                 modifier = Modifier
                     .fillMaxHeight()
-                    .padding(start = 18.dp, top = 18.dp, bottom = 18.dp),
+                    .padding(
+                        start = XingruiDesignTokens.EdgePadDp,
+                        top = XingruiDesignTokens.EdgePadDp,
+                        bottom = XingruiDesignTokens.EdgePadDp,
+                    ),
             ) {
                 XingruiLeftNavigationRail(
                     currentPage = currentPage,
@@ -198,11 +206,16 @@ fun XingruiHomeScreen(
                 )
             }
 
-            // 2) 右侧主舞台（left=148, right=18, top=18, bottom=18，四边严格 18dp 齐平，零顶栏！）
+            // 2) 右侧主舞台（四边齐平，零顶栏）
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(start = 148.dp, end = 18.dp, top = 18.dp, bottom = 18.dp),
+                    .padding(
+                        start = XingruiDesignTokens.StageStartDp,
+                        end = XingruiDesignTokens.EdgePadDp,
+                        top = XingruiDesignTokens.EdgePadDp,
+                        bottom = XingruiDesignTokens.EdgePadDp,
+                    ),
             ) {
                 when (currentPage) {
                     XingruiPrimaryPage.WIDGETS -> {
@@ -244,7 +257,7 @@ fun XingruiHomeScreen(
 }
 
 // =========================================================================================
-// 视图 A：完整双区座舱控制页（主驾 + 出风与除雾 + 副驾 + 底部驾驶模式与 6 键快捷栏）
+// 视图 A：完整双区座舱控制页（1:1 对齐 iOS 27 参考稿构图与全矢量图标语言）
 // =========================================================================================
 
 @Composable
@@ -265,33 +278,33 @@ private fun XingruiFullCabinPage(
 ) {
     Column(
         modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // 上半三列双区空调与座椅大卡
+        // 上半三列双区空调与座椅玻璃大卡
         Row(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             // 1) 主驾卡
             LiquidGlassShell(
                 tokens = tokens,
                 modifier = Modifier
-                    .weight(1.08f)
+                    .weight(1.16f)
                     .fillMaxHeight(),
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(22.dp),
+                        .padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    val ventSummary = buildVentComboLabel(climateState)
-                    val acPrefix = if (climateState.acEnabled) "A/C 制冷" else "自然通风"
+                    val acLabel = if (climateState.acEnabled) "A/C 制冷" else "自然通风"
                     CardHeaderRow(
                         title = "主驾",
-                        meta = "$acPrefix · $ventSummary",
+                        meta = acLabel,
+                        accentMeta = true,
                         tokens = tokens,
                     )
 
@@ -299,15 +312,15 @@ private fun XingruiFullCabinPage(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         val drvTempFrac = (0.14f + ((climateState.driverTempC - 15.5f) / 13.0f) * 0.80f).coerceIn(0.14f, 0.94f)
                         LiquidVerticalPillarSlider(
                             fraction = drvTempFrac,
                             centerText = String.format(Locale.US, "%.1f°", climateState.driverTempC),
-                            subIconText = null,
-                            showTicks = true,
+                            showTicks = false,
                             warmTopArrow = true,
+                            fillLiquid = false,
                             onStepUp = { climateActions.onSetDriverTemp((climateState.driverTempC + 0.5f).coerceAtMost(28.5f)) },
                             onStepDown = { climateActions.onSetDriverTemp((climateState.driverTempC - 0.5f).coerceAtLeast(15.5f)) },
                             onDragFraction = { r ->
@@ -315,18 +328,20 @@ private fun XingruiFullCabinPage(
                                 climateActions.onSetDriverTemp(q)
                             },
                             tokens = tokens,
+                            compactText = false,
                             modifier = Modifier
-                                .width(136.dp)
+                                .width(106.dp)
                                 .fillMaxHeight(),
                         )
 
-                        val fanFrac = (0.14f + ((climateState.fanSpeed - 1) / 8f) * 0.82f).coerceIn(0.14f, 0.96f)
+                        val fanFrac = (0.44f + ((climateState.fanSpeed - 1) / 8f) * 0.54f).coerceIn(0.44f, 0.98f)
                         LiquidVerticalPillarSlider(
                             fraction = fanFrac,
                             centerText = "${climateState.fanSpeed} 档",
-                            subIconText = "❋",
+                            subIconRes = R.drawable.ic_xr_fan,
                             showTicks = false,
                             warmTopArrow = false,
+                            fillLiquid = true,
                             onStepUp = { climateActions.onSetFanSpeed((climateState.fanSpeed + 1).coerceAtMost(9)) },
                             onStepDown = { climateActions.onSetFanSpeed((climateState.fanSpeed - 1).coerceAtLeast(1)) },
                             onDragFraction = { r ->
@@ -334,8 +349,9 @@ private fun XingruiFullCabinPage(
                                 climateActions.onSetFanSpeed(lv)
                             },
                             tokens = tokens,
+                            compactText = true,
                             modifier = Modifier
-                                .width(118.dp)
+                                .width(92.dp)
                                 .fillMaxHeight(),
                         )
 
@@ -347,7 +363,7 @@ private fun XingruiFullCabinPage(
                         ) {
                             val ventL = climateState.driverSeatVentLevel
                             CabinWideActionTile(
-                                glyph = "❖",
+                                iconRes = R.drawable.ic_xr_seat_vent,
                                 title = "主驾通风",
                                 stateText = if (ventL > 0) "$ventL 档" else "关",
                                 active = ventL > 0,
@@ -359,7 +375,7 @@ private fun XingruiFullCabinPage(
                             // 25 款昆仑版实车 003355 探针证实座椅加热走 VHAL 0x1540050B 为 0..2 档
                             val heatL = climateState.driverSeatHeatLevel
                             CabinWideActionTile(
-                                glyph = "♨",
+                                iconRes = R.drawable.ic_xr_seat_heat,
                                 title = "主驾加热",
                                 stateText = if (heatL > 0) "$heatL 档" else "关",
                                 active = heatL > 0,
@@ -370,7 +386,7 @@ private fun XingruiFullCabinPage(
 
                             val innerOn = climateState.recirculationMode == XingruiVehicleActuator.RecirculationMode.INNER
                             CabinWideActionTile(
-                                glyph = "⟳",
+                                iconRes = R.drawable.ic_xr_recirc,
                                 title = "车内循环",
                                 stateText = if (innerOn) "开" else "关",
                                 active = innerOn,
@@ -390,34 +406,34 @@ private fun XingruiFullCabinPage(
                 }
             }
 
-            // 2) 出风与除雾卡
+            // 2) 出风与除雾卡（对齐参考稿：顶排 4 颗正方形出风键 + 下半充裕 2×2 左上图标左下标题矩阵）
             LiquidGlassShell(
                 tokens = tokens,
                 modifier = Modifier
-                    .weight(1.02f)
+                    .weight(0.96f)
                     .fillMaxHeight(),
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(22.dp),
+                        .padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     CardHeaderRow(
                         title = "出风与除雾",
                         meta = buildVentComboLabel(climateState),
+                        accentMeta = true,
                         tokens = tokens,
                     )
 
-                    // 4 颗同心圆角出风口键（多选叠加 + 自动配风）
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(94.dp),
+                            .height(92.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         CabinVentSquareTile(
-                            glyph = "⇪",
+                            iconRes = R.drawable.ic_xr_vent_windshield,
                             label = "吹窗",
                             active = climateState.hasWindshieldVent(),
                             onClick = { climateActions.onToggleFanDirectionBit(4) },
@@ -425,7 +441,7 @@ private fun XingruiFullCabinPage(
                             modifier = Modifier.weight(1f),
                         )
                         CabinVentSquareTile(
-                            glyph = "⇉",
+                            iconRes = R.drawable.ic_xr_vent_face,
                             label = "吹面",
                             active = climateState.hasFaceVent(),
                             onClick = { climateActions.onToggleFanDirectionBit(1) },
@@ -433,7 +449,7 @@ private fun XingruiFullCabinPage(
                             modifier = Modifier.weight(1f),
                         )
                         CabinVentSquareTile(
-                            glyph = "⇘",
+                            iconRes = R.drawable.ic_xr_vent_foot,
                             label = "吹脚",
                             active = climateState.hasFootVent(),
                             onClick = { climateActions.onToggleFanDirectionBit(2) },
@@ -441,7 +457,7 @@ private fun XingruiFullCabinPage(
                             modifier = Modifier.weight(1f),
                         )
                         CabinVentSquareTile(
-                            glyph = "❋",
+                            iconRes = R.drawable.ic_xr_fan,
                             label = "自动",
                             active = false,
                             onClick = { climateActions.onSetFanDirection(XingruiVehicleActuator.FanDirection.FACE_FOOT) },
@@ -450,44 +466,7 @@ private fun XingruiFullCabinPage(
                         )
                     }
 
-                    // 恒温气流动态贝塞尔曲线展示条
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(56.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(tokens.subtleFill)
-                            .padding(horizontal = 18.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    ) {
-                        Text("恒温气流", color = tokens.inkSecondary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-                        val norm = ((climateState.driverTempC - 15.5f) / 13.0f).coerceIn(0f, 1f)
-                        Canvas(modifier = Modifier.weight(1f).height(30.dp)) {
-                            val w = size.width
-                            val h = size.height
-                            val peakY = h * (0.78f - norm * 0.56f)
-                            val p = Path().apply {
-                                moveTo(0f, h * 0.78f)
-                                cubicTo(w * 0.34f, h * 0.72f, w * 0.48f, peakY, w * 0.68f, peakY)
-                                cubicTo(w * 0.84f, peakY, w * 0.92f, h * 0.50f, w, h * 0.52f)
-                            }
-                            drawPath(
-                                path = p,
-                                brush = XingruiDesignTokens.SiriHorizontalBrush,
-                                style = Stroke(width = 3.5.dp.toPx(), cap = StrokeCap.Round),
-                            )
-                        }
-                        Text(
-                            text = String.format(Locale.US, "%.1f°", climateState.driverTempC),
-                            color = tokens.inkPrimary,
-                            fontSize = 21.sp,
-                            fontWeight = FontWeight.Bold,
-                            style = TextStyle(fontFeatureSettings = XingruiDesignTokens.TabularFeature),
-                        )
-                    }
-
-                    // 下半 2x2 除雾与制冷同步矩阵
+                    // 下半 2×2 苹果控制中心经典构图（图标左上、标题左下，无冗余关/开字样）
                     Column(
                         modifier = Modifier
                             .weight(1f)
@@ -495,24 +474,24 @@ private fun XingruiFullCabinPage(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Row(
-                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             val frontDefogOn = climateState.activeDefogPreset == DefogPreset.SILENT_FAST_DEFOG
-                            CabinWideActionTile(
-                                glyph = "⇪",
+                            CabinCornerIconTile(
+                                iconRes = R.drawable.ic_xr_defog_front,
                                 title = "前挡除雾",
-                                stateText = if (frontDefogOn) "开" else "关",
                                 active = frontDefogOn,
                                 onClick = { climateActions.onToggleFrontDefog() },
                                 tokens = tokens,
                                 modifier = Modifier.weight(1f),
                             )
                             val warmDefogOn = climateState.activeDefogPreset == DefogPreset.WARM_GLASS_DEFOG
-                            CabinWideActionTile(
-                                glyph = "♨",
+                            CabinCornerIconTile(
+                                iconRes = R.drawable.ic_xr_thermometer,
                                 title = "暖风吹窗",
-                                stateText = if (warmDefogOn) "开" else "关",
                                 active = warmDefogOn,
                                 onClick = { climateActions.onActivateWarmGlassDefog() },
                                 tokens = tokens,
@@ -520,22 +499,22 @@ private fun XingruiFullCabinPage(
                             )
                         }
                         Row(
-                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            CabinWideActionTile(
-                                glyph = "✻",
+                            CabinCornerIconTile(
+                                iconRes = R.drawable.ic_xr_snowflake,
                                 title = "A/C 制冷",
-                                stateText = if (climateState.acEnabled) "开" else "关",
                                 active = climateState.acEnabled,
                                 onClick = { climateActions.onToggleAc(!climateState.acEnabled) },
                                 tokens = tokens,
                                 modifier = Modifier.weight(1f),
                             )
-                            CabinWideActionTile(
-                                glyph = "⇄",
+                            CabinCornerIconTile(
+                                iconRes = R.drawable.ic_xr_dual_sync,
                                 title = "双区同步",
-                                stateText = if (climateState.dualZoneSync) "开" else "关",
                                 active = climateState.dualZoneSync,
                                 onClick = { climateActions.onToggleDualZoneSync(!climateState.dualZoneSync) },
                                 tokens = tokens,
@@ -550,18 +529,19 @@ private fun XingruiFullCabinPage(
             LiquidGlassShell(
                 tokens = tokens,
                 modifier = Modifier
-                    .weight(0.92f)
+                    .weight(0.96f)
                     .fillMaxHeight(),
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(22.dp),
+                        .padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     CardHeaderRow(
                         title = "副驾",
                         meta = if (climateState.dualZoneSync) "已同步" else "独立温区",
+                        accentMeta = true,
                         tokens = tokens,
                     )
 
@@ -569,15 +549,15 @@ private fun XingruiFullCabinPage(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         val paxTempFrac = (0.14f + ((climateState.passengerTempC - 15.5f) / 13.0f) * 0.80f).coerceIn(0.14f, 0.94f)
                         LiquidVerticalPillarSlider(
                             fraction = paxTempFrac,
                             centerText = String.format(Locale.US, "%.1f°", climateState.passengerTempC),
-                            subIconText = null,
-                            showTicks = true,
+                            showTicks = false,
                             warmTopArrow = true,
+                            fillLiquid = false,
                             onStepUp = { climateActions.onSetPassengerTemp((climateState.passengerTempC + 0.5f).coerceAtMost(28.5f)) },
                             onStepDown = { climateActions.onSetPassengerTemp((climateState.passengerTempC - 0.5f).coerceAtLeast(15.5f)) },
                             onDragFraction = { r ->
@@ -585,8 +565,9 @@ private fun XingruiFullCabinPage(
                                 climateActions.onSetPassengerTemp(q)
                             },
                             tokens = tokens,
+                            compactText = false,
                             modifier = Modifier
-                                .width(136.dp)
+                                .width(106.dp)
                                 .fillMaxHeight(),
                         )
 
@@ -598,7 +579,7 @@ private fun XingruiFullCabinPage(
                         ) {
                             val ventR = climateState.passengerSeatVentLevel
                             CabinWideActionTile(
-                                glyph = "❖",
+                                iconRes = R.drawable.ic_xr_seat_vent,
                                 title = "副驾通风",
                                 stateText = if (ventR > 0) "$ventR 档" else "关",
                                 active = ventR > 0,
@@ -609,7 +590,7 @@ private fun XingruiFullCabinPage(
 
                             val heatR = climateState.passengerSeatHeatLevel
                             CabinWideActionTile(
-                                glyph = "♨",
+                                iconRes = R.drawable.ic_xr_seat_heat,
                                 title = "副驾加热",
                                 stateText = if (heatR > 0) "$heatR 档" else "关",
                                 active = heatR > 0,
@@ -619,7 +600,7 @@ private fun XingruiFullCabinPage(
                             )
 
                             CabinWideActionTile(
-                                glyph = "⛨",
+                                iconRes = R.drawable.ic_xr_child_lock,
                                 title = "后排窗锁",
                                 stateText = if (climateState.rearChildWindowLocked) "已锁" else "关",
                                 active = climateState.rearChildWindowLocked,
@@ -633,7 +614,7 @@ private fun XingruiFullCabinPage(
             }
         }
 
-        // 下半横贯玻璃卡：左置四档驾驶模式 + 右置 iPhone 连接/续航与自动亮度 + 底排 6 张 20dp 状态磁贴
+        // 下半横贯玻璃卡：左置四档驾驶模式 + 右置 iPhone 状态与自动亮度 + 底排 6 颗居中大图标方块
         LiquidGlassShell(
             tokens = tokens,
             modifier = Modifier
@@ -643,7 +624,7 @@ private fun XingruiFullCabinPage(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 22.dp, vertical = 18.dp),
+                    .padding(horizontal = 20.dp, vertical = 16.dp),
                 verticalArrangement = Arrangement.SpaceBetween,
             ) {
                 Row(
@@ -653,12 +634,12 @@ private fun XingruiFullCabinPage(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(18.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         Text(
                             text = "驾驶模式",
                             color = tokens.inkPrimary,
-                            fontSize = 27.sp,
+                            fontSize = 22.sp,
                             fontWeight = FontWeight.Bold,
                         )
                         val modes = XingruiVehicleActuator.DriveMode.entries
@@ -668,13 +649,13 @@ private fun XingruiFullCabinPage(
                             selectedIndex = modeIdx,
                             onSelected = { idx -> climateActions.onSelectDriveMode(modes[idx]) },
                             tokens = tokens,
-                            modifier = Modifier.width(468.dp),
+                            modifier = Modifier.width(348.dp),
                         )
                     }
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         if (pairedPhones.size > 1) {
                             PairedIphoneQuickSwitchRow(
@@ -689,24 +670,24 @@ private fun XingruiFullCabinPage(
                                 ?: if (cockpitSnapshot.isEmulatorDemo) 490 else null
                             Row(
                                 modifier = Modifier
-                                    .height(54.dp)
-                                    .clip(RoundedCornerShape(18.dp))
+                                    .height(44.dp)
+                                    .clip(RoundedCornerShape(999.dp))
                                     .background(tokens.subtleFill)
                                     .clickable(onClick = onReconnect)
-                                    .padding(horizontal = 20.dp),
+                                    .padding(horizontal = 16.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .size(8.dp)
+                                        .size(7.dp)
                                         .clip(CircleShape)
-                                        .background(if (mfiReady) tokens.iosSwitchGreen else tokens.warningAmber),
+                                        .background(if (mfiReady) tokens.accentBlue else tokens.warningAmber),
                                 )
                                 Text(
                                     text = if (rangeKm != null) "$activePhone · 续航 $rangeKm km" else activePhone,
                                     color = tokens.inkPrimary,
-                                    fontSize = 20.sp,
+                                    fontSize = 17.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                 )
@@ -717,41 +698,39 @@ private fun XingruiFullCabinPage(
                             active = false,
                             onClick = onOpenDisplaySettings,
                             tokens = tokens,
-                            cornerRadius = 18.dp,
-                            modifier = Modifier.height(54.dp),
-                        ) { fg, sub ->
+                            cornerRadius = 999.dp,
+                            modifier = Modifier.height(44.dp),
+                        ) { fg, _ ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxHeight()
-                                    .padding(horizontal = 20.dp),
+                                    .padding(horizontal = 16.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
                             ) {
-                                Text("☼", color = fg, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                                LvIcon(icon = R.drawable.ic_xr_sun, tint = tokens.accentBlue, size = 18.dp)
                                 Text(
                                     text = "${if (climateState.autoBrightnessEnabled) "自动亮度" else "亮度"} · ${climateState.screenBrightnessPercent}%",
                                     color = fg,
-                                    fontSize = 21.sp,
+                                    fontSize = 17.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     style = TextStyle(fontFeatureSettings = XingruiDesignTokens.TabularFeature),
                                 )
-                                Text("›", color = sub, fontSize = 23.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
                 }
 
-                // 底排 6 张 20dp 同心圆角快捷磁贴
+                // 底排 6 颗同心圆角舒展大方块（参考稿同款：居中精致矢量图标 + 下方简洁单行标题）
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(92.dp),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        .height(104.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     BottomQuickCard6(
-                        glyph = "◎",
+                        iconRes = R.drawable.ic_ms_crop_free,
                         title = "360 环视",
-                        stateText = "就绪",
                         active = false,
                         onClick = onLaunch360,
                         tokens = tokens,
@@ -759,9 +738,8 @@ private fun XingruiFullCabinPage(
                     )
                     val anyVentOpen = climateState.windowFlPercent in 1..30
                     BottomQuickCard6(
-                        glyph = "≋",
+                        iconRes = R.drawable.ic_xr_wind_vent,
                         title = "车窗透气",
-                        stateText = if (anyVentOpen) "透气 15%" else "已关闭",
                         active = anyVentOpen,
                         onClick = {
                             if (anyVentOpen) climateActions.onCloseAllWindows()
@@ -771,21 +749,16 @@ private fun XingruiFullCabinPage(
                         modifier = Modifier.weight(1f),
                     )
                     BottomQuickCard6(
-                        glyph = "▣",
+                        iconRes = R.drawable.ic_xr_window_close,
                         title = "四窗全关",
-                        stateText = VehicleTelemetryDisplay.evaluateWindowsTileState(
-                            climateState,
-                            cockpitSnapshot.isEmulatorDemo,
-                        ),
                         active = !climateState.allWindowsAndRoofClosed(),
                         onClick = { climateActions.onCloseAllWindows() },
                         tokens = tokens,
                         modifier = Modifier.weight(1f),
                     )
                     BottomQuickCard6(
-                        glyph = "⬒",
+                        iconRes = R.drawable.ic_xr_sunroof,
                         title = "天窗透气",
-                        stateText = if (climateState.sunroofTilted) "起翘换气" else "已关闭",
                         active = climateState.sunroofTilted,
                         onClick = { climateActions.onTiltSunroof(!climateState.sunroofTilted) },
                         tokens = tokens,
@@ -793,27 +766,17 @@ private fun XingruiFullCabinPage(
                     )
                     val boomOn = cockpitSnapshot.boomConfig.enabled
                     BottomQuickCard6(
-                        glyph = "川",
+                        iconRes = R.drawable.ic_ms_graphic_eq,
                         title = "空间音效",
-                        stateText = if (boomOn) {
-                            String.format(Locale.US, "环绕 %.1f×", cockpitSnapshot.boomConfig.gainLinear)
-                        } else {
-                            "原音直通"
-                        },
                         active = boomOn,
                         onClick = onToggleSpatialAudio,
                         tokens = tokens,
                         modifier = Modifier.weight(1f),
                     )
                     BottomQuickCard6(
-                        glyph = "◉",
+                        iconRes = R.drawable.ic_xr_dashcam,
                         title = "行车记录",
-                        stateText = if (cockpitSnapshot.lockedIncidentCount > 0) {
-                            "锁存 ${cockpitSnapshot.lockedIncidentCount}"
-                        } else {
-                            "录制中"
-                        },
-                        active = false,
+                        active = cockpitSnapshot.lockedIncidentCount > 0,
                         onClick = onOpenDvrSettings,
                         tokens = tokens,
                         modifier = Modifier.weight(1f),
@@ -825,7 +788,7 @@ private fun XingruiFullCabinPage(
 }
 
 // =========================================================================================
-// 视图 B：2×2 宽幅车况小组件专页（四轮胎压与车身 / 燃油续航与能耗 / 座舱恒温曲线 / 声场频谱与连接）
+// 视图 B：2×2 宽幅车况小组件专页（去花哨彩虹、留白克制、精修轿跑俯视图）
 // =========================================================================================
 
 @Composable
@@ -847,14 +810,14 @@ private fun XingruiWidgetsBentoPage(
 
     Column(
         modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         // 上排 2 张大卡
         Row(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             // 左上：四轮胎压与车身状态
             LiquidGlassShell(
@@ -866,13 +829,14 @@ private fun XingruiWidgetsBentoPage(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(24.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                        .padding(22.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     val isDemo = cockpitSnapshot.isEmulatorDemo
                     CardHeaderRow(
-                        title = "四轮胎压与车身状态",
+                        title = "胎压与车身",
                         meta = VehicleTelemetryDisplay.evaluateBodyClosureLabel(climateState, cockpitSnapshot),
+                        accentMeta = !cockpitSnapshot.anyDoorOrTrunkOpen,
                         tokens = tokens,
                     )
 
@@ -884,27 +848,31 @@ private fun XingruiWidgetsBentoPage(
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
                         Column(
-                            modifier = Modifier.weight(1f).fillMaxHeight(),
-                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            CompactTireCard("左前轮", sig.tirePressureFlKpa, sig.tireTempFlC, 242f, 35, isDemo, tokens, Modifier.weight(1f))
-                            CompactTireCard("左后轮", sig.tirePressureRlKpa, sig.tireTempRlC, 238f, 34, isDemo, tokens, Modifier.weight(1f))
+                            CompactTireCard("左前", sig.tirePressureFlKpa, sig.tireTempFlC, 242f, 35, isDemo, tokens, Modifier.weight(1f))
+                            CompactTireCard("左后", sig.tirePressureRlKpa, sig.tireTempRlC, 238f, 34, isDemo, tokens, Modifier.weight(1f))
                         }
 
-                        // 中央星瑞俯视流线轿跑车身图
+                        // 中央精修星瑞流线轿跑俯视图
                         TopDownSedanSilhouette(
                             tokens = tokens,
                             modifier = Modifier
-                                .width(126.dp)
-                                .fillMaxHeight(0.88f),
+                                .width(124.dp)
+                                .fillMaxHeight(0.90f),
                         )
 
                         Column(
-                            modifier = Modifier.weight(1f).fillMaxHeight(),
-                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            CompactTireCard("右前轮", sig.tirePressureFrKpa, sig.tireTempFrC, 240f, 36, isDemo, tokens, Modifier.weight(1f))
-                            CompactTireCard("右后轮", sig.tirePressureRrKpa, sig.tireTempRrC, 240f, 34, isDemo, tokens, Modifier.weight(1f))
+                            CompactTireCard("右前", sig.tirePressureFrKpa, sig.tireTempFrC, 240f, 36, isDemo, tokens, Modifier.weight(1f))
+                            CompactTireCard("右后", sig.tirePressureRrKpa, sig.tireTempRrC, 240f, 34, isDemo, tokens, Modifier.weight(1f))
                         }
                     }
                 }
@@ -920,8 +888,8 @@ private fun XingruiWidgetsBentoPage(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(24.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                        .padding(22.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -929,9 +897,9 @@ private fun XingruiWidgetsBentoPage(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "燃油续航与行程能耗",
+                            text = "续航与油耗",
                             color = tokens.inkPrimary,
-                            fontSize = 27.sp,
+                            fontSize = 24.sp,
                             fontWeight = FontWeight.Bold,
                         )
                         XingruiSegmentedBar(
@@ -948,7 +916,7 @@ private fun XingruiWidgetsBentoPage(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         val isDemo = cockpitSnapshot.isEmulatorDemo
                         val rangeKm = sig.estimatedRangeKm() ?: if (isDemo) 490 else null
@@ -958,9 +926,9 @@ private fun XingruiWidgetsBentoPage(
                         val battDisp = VehicleTelemetryDisplay.evaluateBattery(sig.batteryVoltageV, isDemo)
                         Box(
                             modifier = Modifier
-                                .width(206.dp)
+                                .width(168.dp)
                                 .fillMaxHeight()
-                                .clip(RoundedCornerShape(20.dp))
+                                .clip(RoundedCornerShape(18.dp))
                                 .background(tokens.subtleFill),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -969,7 +937,7 @@ private fun XingruiWidgetsBentoPage(
                                 subLabel = if (fuelL != null) String.format(Locale.US, "km · %.1f L", fuelL) else "km · 待同步",
                                 progress = if (fuelPct != null) (fuelPct / 100f).coerceIn(0.12f, 1f) else 0.12f,
                                 tokens = tokens,
-                                ringSize = 156.dp,
+                                ringSize = 136.dp,
                             )
                         }
 
@@ -977,7 +945,7 @@ private fun XingruiWidgetsBentoPage(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight(),
-                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             val rawPeriodAvg = when (fuelPeriodIdx) {
                                 0 -> cockpitSnapshot.latestTripAvgFuelL100 ?: cockpitSnapshot.recentSegmentFuelBarsL100.lastOrNull()
@@ -996,39 +964,29 @@ private fun XingruiWidgetsBentoPage(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(86.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    .height(80.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                StatSmallTile("平均油耗", periodAvg, tokens, Modifier.weight(1f))
-                                StatSmallTile(
-                                    "机油温度",
-                                    oilDisp.valueText,
-                                    tokens,
-                                    Modifier.weight(1f),
-                                )
-                                StatSmallTile(
-                                    "电瓶电压",
-                                    battDisp.valueText,
-                                    tokens,
-                                    Modifier.weight(1f),
-                                )
+                                StatSmallTile("油耗", periodAvg, tokens, Modifier.weight(1f))
+                                StatSmallTile("水温", oilDisp.valueText, tokens, Modifier.weight(1f))
+                                StatSmallTile("电瓶", battDisp.valueText, tokens, Modifier.weight(1f))
                             }
 
                             Column(
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(20.dp))
+                                    .clip(RoundedCornerShape(18.dp))
                                     .background(tokens.subtleFill)
-                                    .padding(horizontal = 18.dp, vertical = 14.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
-                                    Text("分段动态能耗趋势", color = tokens.inkSecondary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                                    Text("单位 L/100km", color = tokens.inkSecondary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                                    Text("百公里油耗", color = tokens.inkSecondary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                                    Text("L/100km", color = tokens.inkMuted, fontSize = 15.sp, fontWeight = FontWeight.Medium)
                                 }
                                 val bars = if (cockpitSnapshot.recentSegmentFuelBarsL100.isNotEmpty() && !isDemo) {
                                     cockpitSnapshot.recentSegmentFuelBarsL100
@@ -1061,7 +1019,7 @@ private fun XingruiWidgetsBentoPage(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             // 左下：座舱恒温曲线
             LiquidGlassShell(
@@ -1073,24 +1031,25 @@ private fun XingruiWidgetsBentoPage(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(24.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                        .padding(22.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     val acPrefix = if (climateState.acEnabled) "A/C 制冷" else "自然通风"
                     CardHeaderRow(
-                        title = "座舱恒温曲线",
+                        title = "恒温空调",
                         meta = "$acPrefix · ${buildVentComboLabel(climateState)}",
+                        accentMeta = true,
                         tokens = tokens,
                     )
 
                     ThermostatCurveStepperBar(
                         tempC = climateState.driverTempC,
-                        subtitle = if (climateState.dualZoneSync) "双区智能恒温目标" else "主驾独立温区目标",
+                        subtitle = if (climateState.dualZoneSync) "双区同步" else "主驾独立",
                         onMinus = { climateActions.onSetDriverTemp((climateState.driverTempC - 0.5f).coerceAtLeast(15.5f)) },
                         onPlus = { climateActions.onSetDriverTemp((climateState.driverTempC + 0.5f).coerceAtMost(28.5f)) },
                         onCenterTap = onOpenClimateDrawer,
                         tokens = tokens,
-                        heroFontSizeSp = 54,
+                        heroFontSizeSp = 46,
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth(),
@@ -1099,11 +1058,12 @@ private fun XingruiWidgetsBentoPage(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(74.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            .height(58.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         WidgetBottomPill(
-                            text = "❋ ${climateState.fanSpeed} 档",
+                            iconRes = R.drawable.ic_xr_fan,
+                            text = "${climateState.fanSpeed} 档",
                             active = true,
                             onClick = { climateActions.onSetFanSpeed((climateState.fanSpeed % 9) + 1) },
                             tokens = tokens,
@@ -1111,6 +1071,7 @@ private fun XingruiWidgetsBentoPage(
                         )
                         val ventL = climateState.driverSeatVentLevel
                         WidgetBottomPill(
+                            iconRes = R.drawable.ic_xr_seat_vent,
                             text = if (ventL > 0) "通风 $ventL" else "通风",
                             active = ventL > 0,
                             onClick = { climateActions.onSetDriverSeatVent((ventL + 1) % 4) },
@@ -1119,6 +1080,7 @@ private fun XingruiWidgetsBentoPage(
                         )
                         val defogOn = climateState.activeDefogPreset == DefogPreset.SILENT_FAST_DEFOG
                         WidgetBottomPill(
+                            iconRes = R.drawable.ic_xr_defog_front,
                             text = "除雾",
                             active = defogOn,
                             onClick = { climateActions.onToggleFrontDefog() },
@@ -1127,6 +1089,7 @@ private fun XingruiWidgetsBentoPage(
                         )
                         val innerOn = climateState.recirculationMode == XingruiVehicleActuator.RecirculationMode.INNER
                         WidgetBottomPill(
+                            iconRes = R.drawable.ic_xr_recirc,
                             text = "内循环",
                             active = innerOn,
                             onClick = {
@@ -1142,7 +1105,7 @@ private fun XingruiWidgetsBentoPage(
                 }
             }
 
-            // 右下：声场频谱与快捷控制（兼无线手机连接切换）
+            // 右下：声场与车控
             LiquidGlassShell(
                 tokens = tokens,
                 modifier = Modifier
@@ -1152,47 +1115,51 @@ private fun XingruiWidgetsBentoPage(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(24.dp),
-                    verticalArrangement = Arrangement.SpaceBetween,
+                        .padding(22.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     CardHeaderRow(
-                        title = "声场频谱与快捷控制",
+                        title = "音乐与车控",
                         meta = "${climateState.driveMode.label}模式",
+                        accentMeta = true,
                         tokens = tokens,
                     )
 
-                    // 频谱与无线连接状态横卡
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(108.dp)
-                            .clip(RoundedCornerShape(20.dp))
+                            .weight(1f)
+                            .clip(RoundedCornerShape(18.dp))
                             .background(tokens.subtleFill)
                             .clickable(onClick = onReconnect)
-                            .padding(horizontal = 20.dp),
+                            .padding(horizontal = 18.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(68.dp)
-                                .clip(RoundedCornerShape(18.dp))
-                                .background(XingruiDesignTokens.SiriVerticalBrush),
+                                .size(54.dp)
+                                .clip(RoundedCornerShape(15.dp))
+                                .background(
+                                    Brush.linearGradient(
+                                        listOf(Color(0xFFFF5E7E), Color(0xFFFA243C)),
+                                    ),
+                                ),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text("♪", color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Bold)
+                            LvIcon(icon = R.drawable.ic_xr_music_note, tint = Color.White, size = 26.dp)
                         }
 
                         Column(
-                            modifier = Modifier.width(210.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.width(196.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
                             val activePhone = pairedPhones.firstOrNull { it.isActiveCarPlay || it.isPreferred }?.displayName
-                                ?: if (mfiReady) "无线 CarPlay 就绪" else "请导入连接证书"
+                                ?: if (mfiReady) "无线 CarPlay 就绪" else "点击配置连接证书"
                             Text(
                                 text = activePhone,
                                 color = tokens.inkPrimary,
-                                fontSize = 23.sp,
+                                fontSize = 19.sp,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -1204,18 +1171,19 @@ private fun XingruiWidgetsBentoPage(
                                     "点击快速重连"
                                 },
                                 color = tokens.inkSecondary,
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
                                 maxLines = 1,
                             )
                         }
 
                         LiveSiriAudioSpectrumBars(
                             active = cockpitSnapshot.isMediaAudioPlaying,
-                            barCount = 22,
+                            tokens = tokens,
+                            barCount = 16,
                             modifier = Modifier
                                 .weight(1f)
-                                .height(58.dp),
+                                .height(42.dp),
                         )
                     }
 
@@ -1240,10 +1208,11 @@ private fun XingruiWidgetsBentoPage(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(74.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            .height(58.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         WidgetBottomPill(
+                            iconRes = R.drawable.ic_ms_crop_free,
                             text = "360 环视",
                             active = false,
                             onClick = onLaunch360,
@@ -1252,6 +1221,7 @@ private fun XingruiWidgetsBentoPage(
                         )
                         val ventOpen = climateState.windowFlPercent in 1..30
                         WidgetBottomPill(
+                            iconRes = R.drawable.ic_xr_wind_vent,
                             text = "车窗透气",
                             active = ventOpen,
                             onClick = {
@@ -1262,6 +1232,7 @@ private fun XingruiWidgetsBentoPage(
                             modifier = Modifier.weight(1f),
                         )
                         WidgetBottomPill(
+                            iconRes = R.drawable.ic_xr_window_close,
                             text = "四窗全关",
                             active = false,
                             onClick = { climateActions.onCloseAllWindows() },
@@ -1276,7 +1247,7 @@ private fun XingruiWidgetsBentoPage(
 }
 
 // =========================================================================================
-// 内部排版组件
+// 内部排版组件（全矢量图标 + 克制字号 + 呼吸留白）
 // =========================================================================================
 
 private fun buildVentComboLabel(state: ClimateCockpitState): String {
@@ -1284,7 +1255,7 @@ private fun buildVentComboLabel(state: ClimateCockpitState): String {
     if (state.hasWindshieldVent()) parts += "吹窗"
     if (state.hasFaceVent()) parts += "吹面"
     if (state.hasFootVent()) parts += "吹脚"
-    return if (parts.isEmpty()) "自动配风" else parts.joinToString("+")
+    return if (parts.isEmpty()) "自动配风" else parts.joinToString(" + ")
 }
 
 @Composable
@@ -1292,6 +1263,7 @@ private fun CardHeaderRow(
     title: String,
     meta: String,
     tokens: XingruiTokens,
+    accentMeta: Boolean = false,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -1301,14 +1273,14 @@ private fun CardHeaderRow(
         Text(
             text = title,
             color = tokens.inkPrimary,
-            fontSize = 28.sp,
+            fontSize = 24.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
         )
         Text(
             text = meta,
-            color = tokens.inkSecondary,
-            fontSize = 20.sp,
+            color = if (accentMeta) tokens.accentBlue else tokens.inkSecondary,
+            fontSize = 18.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
         )
@@ -1317,7 +1289,7 @@ private fun CardHeaderRow(
 
 @Composable
 private fun CabinWideActionTile(
-    glyph: String,
+    @DrawableRes iconRes: Int,
     title: String,
     stateText: String,
     active: Boolean,
@@ -1334,28 +1306,28 @@ private fun CabinWideActionTile(
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 20.dp),
+                .padding(horizontal = 18.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(11.dp),
             ) {
-                Text(text = glyph, color = fg, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                LvIcon(icon = iconRes, tint = fg, size = 22.dp)
                 Text(
                     text = title,
                     color = fg,
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                 )
             }
             Text(
                 text = stateText,
                 color = sub,
-                fontSize = 21.sp,
-                fontWeight = FontWeight.Bold,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Medium,
                 maxLines = 1,
             )
         }
@@ -1364,7 +1336,7 @@ private fun CabinWideActionTile(
 
 @Composable
 private fun CabinVentSquareTile(
-    glyph: String,
+    @DrawableRes iconRes: Int,
     label: String,
     active: Boolean,
     onClick: () -> Unit,
@@ -1380,20 +1352,22 @@ private fun CabinVentSquareTile(
         Column(
             modifier = Modifier.fillMaxSize(),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
+            verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
         ) {
-            Text(text = glyph, color = fg, fontSize = 25.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(2.dp))
-            Text(text = label, color = fg, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            LvIcon(icon = iconRes, tint = fg, size = 24.dp)
+            Text(text = label, color = fg, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
         }
     }
 }
 
+/**
+ * 苹果控制中心经典构图（1:1 复刻参考稿中列 2×2 大方块）：
+ * 左上角精致矢量图标 + 左下角简洁标题，靠白瓷激活态直观反馈开关状态。
+ */
 @Composable
-private fun BottomQuickCard6(
-    glyph: String,
+private fun CabinCornerIconTile(
+    @DrawableRes iconRes: Int,
     title: String,
-    stateText: String,
     active: Boolean,
     onClick: () -> Unit,
     tokens: XingruiTokens,
@@ -1404,31 +1378,54 @@ private fun BottomQuickCard6(
         onClick = onClick,
         tokens = tokens,
         modifier = modifier.fillMaxHeight(),
-    ) { fg, sub ->
-        Row(
+    ) { fg, _ ->
+        Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 18.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(horizontal = 18.dp, vertical = 18.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
+            horizontalAlignment = Alignment.Start,
         ) {
-            Text(text = glyph, color = fg, fontSize = 24.sp, fontWeight = FontWeight.Bold)
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = title,
-                    color = fg,
-                    fontSize = 23.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                )
-                Text(
-                    text = stateText,
-                    color = sub,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                )
-            }
+            LvIcon(icon = iconRes, tint = fg, size = 26.dp)
+            Text(
+                text = title,
+                color = fg,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun BottomQuickCard6(
+    @DrawableRes iconRes: Int,
+    title: String,
+    active: Boolean,
+    onClick: () -> Unit,
+    tokens: XingruiTokens,
+    modifier: Modifier = Modifier,
+) {
+    LiquidBentoTile(
+        active = active,
+        onClick = onClick,
+        tokens = tokens,
+        modifier = modifier.fillMaxHeight(),
+    ) { fg, _ ->
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
+        ) {
+            LvIcon(icon = iconRes, tint = fg, size = 26.dp)
+            Text(
+                text = title,
+                color = fg,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
         }
     }
 }
@@ -1443,17 +1440,17 @@ private fun StatSmallTile(
     Column(
         modifier = modifier
             .fillMaxHeight()
-            .clip(RoundedCornerShape(18.dp))
+            .clip(RoundedCornerShape(16.dp))
             .background(tokens.subtleFill)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
-        Text(label, color = tokens.inkSecondary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Text(label, color = tokens.inkSecondary, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1)
         Text(
             text = value,
             color = tokens.inkPrimary,
-            fontSize = 25.sp,
-            fontWeight = FontWeight.ExtraBold,
+            fontSize = 24.sp,
+            fontWeight = FontWeight.Bold,
             style = TextStyle(fontFeatureSettings = XingruiDesignTokens.TabularFeature),
             maxLines = 1,
         )
@@ -1462,6 +1459,7 @@ private fun StatSmallTile(
 
 @Composable
 private fun WidgetBottomPill(
+    @DrawableRes iconRes: Int,
     text: String,
     active: Boolean,
     onClick: () -> Unit,
@@ -1474,18 +1472,28 @@ private fun WidgetBottomPill(
         tokens = tokens,
         modifier = modifier.fillMaxHeight(),
     ) { fg, _ ->
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        ) {
+            LvIcon(icon = iconRes, tint = fg, size = 18.dp)
             Text(
                 text = text,
                 color = fg,
-                fontSize = 22.sp,
-                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
             )
         }
     }
 }
 
+/**
+ * 精修星瑞轿跑俯视矢量剪影（含引擎盖折线、后视镜、圆润流线车身与全景天幕玻璃）。
+ */
 @Composable
 private fun TopDownSedanSilhouette(
     tokens: XingruiTokens,
@@ -1494,46 +1502,121 @@ private fun TopDownSedanSilhouette(
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
-        val bodyColor = if (tokens.darkMode) Color(0xFFE5EAF5) else Color(0xFFFFFFFF)
-        val glassColor = Color(0xFF1D2233)
-        val wheelColor = Color(0xFF3A4154)
+        val bodyTop = if (tokens.darkMode) Color(0xFFF2F6FF) else Color(0xFFFFFFFF)
+        val bodyBottom = if (tokens.darkMode) Color(0xFFCED9EE) else Color(0xFFE7EEF9)
+        val glassTop = Color(0xFF28324C)
+        val glassBottom = Color(0xFF131929)
+        val wheelColor = if (tokens.darkMode) Color(0xFF434D66) else Color(0xFF394358)
+        val shadowColor = if (tokens.darkMode) Color(0x44000000) else Color(0x1C142038)
 
-        // 四轮
-        val wheelW = w * 0.10f
-        val wheelH = h * 0.17f
+        // 柔和底盘投影
+        drawRoundRect(
+            color = shadowColor,
+            topLeft = Offset(w * 0.14f, h * 0.05f),
+            size = Size(w * 0.72f, h * 0.92f),
+            cornerRadius = CornerRadius(w * 0.34f, w * 0.34f),
+        )
+
+        // 四只轮胎
+        val wheelW = w * 0.09f
+        val wheelH = h * 0.16f
         val wr = CornerRadius(wheelW / 2f, wheelW / 2f)
-        drawRoundRect(wheelColor, Offset(w * 0.10f, h * 0.16f), Size(wheelW, wheelH), wr)
-        drawRoundRect(wheelColor, Offset(w * 0.80f, h * 0.16f), Size(wheelW, wheelH), wr)
-        drawRoundRect(wheelColor, Offset(w * 0.10f, h * 0.67f), Size(wheelW, wheelH), wr)
+        drawRoundRect(wheelColor, Offset(w * 0.11f, h * 0.17f), Size(wheelW, wheelH), wr)
+        drawRoundRect(wheelColor, Offset(w * 0.80f, h * 0.17f), Size(wheelW, wheelH), wr)
+        drawRoundRect(wheelColor, Offset(w * 0.11f, h * 0.67f), Size(wheelW, wheelH), wr)
         drawRoundRect(wheelColor, Offset(w * 0.80f, h * 0.67f), Size(wheelW, wheelH), wr)
 
-        // 车身轮廓
-        drawRoundRect(
-            color = bodyColor,
-            topLeft = Offset(w * 0.17f, h * 0.05f),
-            size = Size(w * 0.66f, h * 0.90f),
-            cornerRadius = CornerRadius(w * 0.24f, w * 0.24f),
-        )
-        drawRoundRect(
-            color = tokens.inkSecondary.copy(alpha = 0.22f),
-            topLeft = Offset(w * 0.17f, h * 0.05f),
-            size = Size(w * 0.66f, h * 0.90f),
-            cornerRadius = CornerRadius(w * 0.24f, w * 0.24f),
-            style = Stroke(width = 2.dp.toPx()),
+        // 外后视镜（精致流线耳翼）
+        val leftMirror = Path().apply {
+            moveTo(w * 0.17f, h * 0.30f)
+            lineTo(w * 0.05f, h * 0.32f)
+            quadraticTo(w * 0.04f, h * 0.35f, w * 0.09f, h * 0.36f)
+            lineTo(w * 0.18f, h * 0.35f)
+            close()
+        }
+        val rightMirror = Path().apply {
+            moveTo(w * 0.83f, h * 0.30f)
+            lineTo(w * 0.95f, h * 0.32f)
+            quadraticTo(w * 0.96f, h * 0.35f, w * 0.91f, h * 0.36f)
+            lineTo(w * 0.82f, h * 0.35f)
+            close()
+        }
+        drawPath(leftMirror, color = bodyTop)
+        drawPath(rightMirror, color = bodyTop)
+
+        // 流线轿跑车身主体（前窄略收、腰线饱满、车尾微收）
+        val bodyPath = Path().apply {
+            moveTo(w * 0.50f, h * 0.03f)
+            cubicTo(w * 0.72f, h * 0.03f, w * 0.82f, h * 0.11f, w * 0.83f, h * 0.24f)
+            lineTo(w * 0.84f, h * 0.72f)
+            cubicTo(w * 0.84f, h * 0.86f, w * 0.75f, h * 0.95f, w * 0.50f, h * 0.96f)
+            cubicTo(w * 0.25f, h * 0.95f, w * 0.16f, h * 0.86f, w * 0.16f, h * 0.72f)
+            lineTo(w * 0.17f, h * 0.24f)
+            cubicTo(w * 0.18f, h * 0.11f, w * 0.28f, h * 0.03f, w * 0.50f, h * 0.03f)
+            close()
+        }
+        drawPath(bodyPath, brush = Brush.verticalGradient(listOf(bodyTop, bodyBottom)))
+        drawPath(
+            bodyPath,
+            color = tokens.inkSecondary.copy(alpha = 0.24f),
+            style = Stroke(width = 1.4.dp.toPx()),
         )
 
-        // 前后挡风与全景天幕玻璃
+        // 引擎盖两条柔和筋线
+        val hoodStroke = Stroke(width = 1.2.dp.toPx(), cap = StrokeCap.Round)
+        val hoodColor = tokens.inkSecondary.copy(alpha = 0.14f)
+        drawLine(hoodColor, Offset(w * 0.33f, h * 0.09f), Offset(w * 0.29f, h * 0.26f), hoodStroke.width)
+        drawLine(hoodColor, Offset(w * 0.67f, h * 0.09f), Offset(w * 0.71f, h * 0.26f), hoodStroke.width)
+
+        // 前挡风玻璃（弧形倒梯形）
+        val windshield = Path().apply {
+            moveTo(w * 0.25f, h * 0.29f)
+            quadraticTo(w * 0.50f, h * 0.23f, w * 0.75f, h * 0.29f)
+            lineTo(w * 0.70f, h * 0.43f)
+            quadraticTo(w * 0.50f, h * 0.40f, w * 0.30f, h * 0.43f)
+            close()
+        }
+        drawPath(windshield, brush = Brush.verticalGradient(listOf(glassTop, glassBottom)))
+
+        // 全景天幕与车顶玻璃
         drawRoundRect(
-            color = glassColor,
-            topLeft = Offset(w * 0.25f, h * 0.24f),
-            size = Size(w * 0.50f, h * 0.21f),
-            cornerRadius = CornerRadius(w * 0.10f, w * 0.10f),
-        )
-        drawRoundRect(
-            color = glassColor,
-            topLeft = Offset(w * 0.26f, h * 0.49f),
-            size = Size(w * 0.48f, h * 0.26f),
+            brush = Brush.verticalGradient(listOf(Color(0xFF202A42), Color(0xFF141B2D))),
+            topLeft = Offset(w * 0.29f, h * 0.45f),
+            size = Size(w * 0.42f, h * 0.24f),
             cornerRadius = CornerRadius(w * 0.08f, w * 0.08f),
+        )
+
+        // 后风挡溜背玻璃
+        val rearGlass = Path().apply {
+            moveTo(w * 0.30f, h * 0.71f)
+            quadraticTo(w * 0.50f, h * 0.73f, w * 0.70f, h * 0.71f)
+            lineTo(w * 0.73f, h * 0.83f)
+            quadraticTo(w * 0.50f, h * 0.87f, w * 0.27f, h * 0.83f)
+            close()
+        }
+        drawPath(rearGlass, brush = Brush.verticalGradient(listOf(glassBottom, glassTop)))
+
+        // 贯穿式精致日行灯与尾灯细节
+        drawLine(
+            color = Color(0x993A9BFF),
+            start = Offset(w * 0.26f, h * 0.075f),
+            end = Offset(w * 0.42f, h * 0.06f),
+            strokeWidth = 2.dp.toPx(),
+            cap = StrokeCap.Round,
+        )
+        drawLine(
+            color = Color(0x993A9BFF),
+            start = Offset(w * 0.58f, h * 0.06f),
+            end = Offset(w * 0.74f, h * 0.075f),
+            strokeWidth = 2.dp.toPx(),
+            cap = StrokeCap.Round,
+        )
+        drawLine(
+            color = Color(0xAAFF453A),
+            start = Offset(w * 0.27f, h * 0.91f),
+            end = Offset(w * 0.73f, h * 0.91f),
+            strokeWidth = 2.dp.toPx(),
+            cap = StrokeCap.Round,
         )
     }
 }

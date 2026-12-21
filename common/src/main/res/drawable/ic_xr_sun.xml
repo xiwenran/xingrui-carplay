@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 太阳 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M12,12m-4.2,0a4.2,4.2 0,1 1,8.4 0a4.2,4.2 0,1 1,-8.4 0"
+        android:strokeWidth="1.9"
+        android:strokeColor="#FF000000" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M12,2.8V5M12,19V21.2M2.8,12H5M19,12H21.2M5.5,5.5L7.1,7.1M16.9,16.9L18.5,18.5M18.5,5.5L16.9,7.1M7.1,16.9L5.5,18.5"
+        android:strokeWidth="1.85"
+        android:strokeColor="#FF000000"
+        android:strokeLineCap="round" />
+</vector>

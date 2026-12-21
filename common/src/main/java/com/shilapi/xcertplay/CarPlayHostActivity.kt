@@ -1154,11 +1154,6 @@ class CarPlayHostActivity : ComponentActivity() {
         applyFullscreenMode()
     }
 
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) applyFullscreenMode()
-    }
-
     override fun onStop() {
         stopMicrophoneGainTest()
         stopLiveVehicleSignalsMonitor()
@@ -1299,27 +1294,21 @@ class CarPlayHostActivity : ComponentActivity() {
             }
         }
         mainFrame = frame
-        val cluster = TextureView(this).apply {
-            isOpaque = false
-            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
-                    texture.setDefaultBufferSize(clusterWebDisplay.width, clusterWebDisplay.height)
-                    clusterPreviewSurface = Surface(texture).also { attachDisplaySurface(SCREEN_TYPE_ALT, it) }
-                }
-                override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) = Unit
-                override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
-                override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
-                    clusterPreviewSurface?.let { detachSurface(SCREEN_TYPE_ALT, it); it.release() }
-                    clusterPreviewSurface = null
-                    return true
-                }
-            }
-        }
-        clusterPreview = cluster
         val displays = FrameLayout(this).apply {
             addView(frame, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         }
-        buildClusterPreviewWindow(displays, cluster)
+        clusterPreviewContainer = displays
+        var clusterContainerArea = 0 to 0
+        displays.addOnLayoutChangeListener { view, left, top, right, bottom, _, _, _, _ ->
+            val next = (right - left - view.paddingLeft - view.paddingRight) to
+                (bottom - top - view.paddingTop - view.paddingBottom)
+            if (next != clusterContainerArea) {
+                clusterContainerArea = next
+                if (clusterPreviewWindow != null) {
+                    view.post { updateWebDisplayPreviews() }
+                }
+            }
+        }
         padForSystemBars(displays)
         root.addView(displays, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
@@ -1361,6 +1350,29 @@ class CarPlayHostActivity : ComponentActivity() {
         updateWebDisplayPreviews()
         updateDebugOverlays()
         return root
+    }
+
+    private fun ensureClusterPreviewMounted() {
+        if (clusterPreviewWindow != null) return
+        val container = clusterPreviewContainer ?: return
+        val cluster = TextureView(this).apply {
+            isOpaque = false
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
+                    texture.setDefaultBufferSize(clusterWebDisplay.width, clusterWebDisplay.height)
+                    clusterPreviewSurface = Surface(texture).also { attachDisplaySurface(SCREEN_TYPE_ALT, it) }
+                }
+                override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) = Unit
+                override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
+                override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
+                    clusterPreviewSurface?.let { detachSurface(SCREEN_TYPE_ALT, it); it.release() }
+                    clusterPreviewSurface = null
+                    return true
+                }
+            }
+        }
+        clusterPreview = cluster
+        buildClusterPreviewWindow(container, cluster)
     }
 
     /**
@@ -3279,10 +3291,13 @@ class CarPlayHostActivity : ComponentActivity() {
                 placeView(view, 0, 0, (rect[2] / share[0]).roundToInt(), (rect[3] / share[1]).roundToInt())
             }
         }
+        val shownClusterPreview = clusterWebDisplay.enabled && clusterWebDisplay.preview
+        if (shownClusterPreview) {
+            ensureClusterPreviewMounted()
+        }
         clusterPreviewWindow?.let { window ->
-            val shown = clusterWebDisplay.enabled && clusterWebDisplay.preview
-            window.visibility = if (shown && !clusterPreviewCollapsed) View.VISIBLE else View.GONE
-            clusterPreviewHandle?.visibility = if (shown && clusterPreviewCollapsed) View.VISIBLE else View.GONE
+            window.visibility = if (shownClusterPreview && !clusterPreviewCollapsed) View.VISIBLE else View.GONE
+            clusterPreviewHandle?.visibility = if (shownClusterPreview && clusterPreviewCollapsed) View.VISIBLE else View.GONE
             layoutClusterWindow()
         }
         currentSurface?.let { webDisplays?.preview(SCREEN_TYPE_MAIN, it) }
@@ -3644,6 +3659,13 @@ class CarPlayHostActivity : ComponentActivity() {
         screenLogs = emptyList()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && !shuttingDown.get()) {
+            applyFullscreenMode()
+        }
+    }
+
     private fun applyFullscreenMode() {
         // Always edge-to-edge: the video pads itself by the visible bars, Compose by safeDrawing.
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -3743,11 +3765,11 @@ class CarPlayHostActivity : ComponentActivity() {
         val cockpitSnap by XingruiCockpitCoordinator.uiState.collectAsState()
         val climateSnap by XingruiCockpitCoordinator.climateState.collectAsState()
 
-        // 仅在 Activity RESUMED 前台可见期每 2 秒推进一次舒适车控计时，退后台/息屏立即挂起（0 唤醒、0 耗电）
+        // 仅在 Activity RESUMED 前台可见期每 4 秒推进一次舒适车控计时（含 15min 座椅降档、40min 换氧、60s 除湿、10min 烘干），退后台/息屏立即挂起
         LaunchedEffect(lifecycle) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 while (true) {
-                    kotlinx.coroutines.delay(2_000L)
+                    kotlinx.coroutines.delay(4_000L)
                     if (VehiclePowerManager.currentState == VehiclePowerManager.PowerState.ACTIVE_FOREGROUND) {
                         XingruiCockpitCoordinator.tickForeground()
                     }
@@ -3941,20 +3963,6 @@ class CarPlayHostActivity : ComponentActivity() {
                 )
             }
 
-            // 3) 顶部护车预警胶囊（胎温过热 / 冷车高转 / 12V 低压 / P 档门窗防漏锁 + 一键升齐四窗）
-            if (!safeAreaEditorActive && !menuOpen) {
-                DynamicIslandBanner(
-                    alert = cockpitSnap.activeAlert,
-                    onCloseAllWindows = { XingruiCockpitCoordinator.closeAllWindowsFromAlert() },
-                    onDismiss = { XingruiCockpitCoordinator.dismissActiveAlert() },
-                    darkMode = effectiveDark,
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .windowInsetsPadding(WindowInsets.safeDrawing)
-                        .padding(top = 14.dp),
-                )
-            }
-
             // 4) L1 投屏导航同屏分屏双可视化小卡片 + 地图右上角轻胶囊（联动 updateViewArea 全屏/分屏）
             if (!safeAreaEditorActive && !menuOpen && !homeVisible && xingruiQuickCapsuleEnabled) {
                 XingruiQuickCapsuleOverlay(
@@ -4010,6 +4018,20 @@ class CarPlayHostActivity : ComponentActivity() {
                         xingruiPrimaryPage = XingruiPrimaryPage.CABIN
                         xingruiNativePageForcedOverStream = true
                     },
+                )
+            }
+
+            // 6) 最高优顶部护车安全预警胶囊（始终浮于分屏卡片、原生页与快捷浮卡最顶层，零遮挡）
+            if (!safeAreaEditorActive) {
+                DynamicIslandBanner(
+                    alert = cockpitSnap.activeAlert,
+                    onCloseAllWindows = { XingruiCockpitCoordinator.closeAllWindowsFromAlert() },
+                    onDismiss = { XingruiCockpitCoordinator.dismissActiveAlert() },
+                    darkMode = effectiveDark,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(top = 14.dp),
                 )
             }
 

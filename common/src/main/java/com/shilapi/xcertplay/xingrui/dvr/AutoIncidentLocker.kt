@@ -30,7 +30,7 @@ import kotlin.math.abs
  * 4) 支持 STRMODE 100ms 内优雅 close()，绝不阻塞主线程或后台常驻耗电。
  */
 class AutoIncidentLocker(
-    private val sourceDir: File,
+    internal val sourceDir: File,
     private val lockedRootDir: File = File(sourceDir, LOCKED_DIR_NAME),
     private val preWindowMs: Long = DEFAULT_PRE_WINDOW_MS,
     private val postWindowMs: Long = DEFAULT_POST_WINDOW_MS,

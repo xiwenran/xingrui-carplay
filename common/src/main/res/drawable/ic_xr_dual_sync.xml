@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 双区同步：双人温区同步箭头 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M4.5,9.5H18.5M15.2,6.2L18.7,9.5L15.2,12.8M19.5,14.8H5.5M8.8,11.5L5.3,14.8L8.8,18.1"
+        android:strokeWidth="1.9"
+        android:strokeColor="#FF000000"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

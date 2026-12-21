@@ -32,9 +32,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -46,6 +46,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.shilapi.xcertplay.host.R
+import com.shilapi.xcertplay.ui.components.LvIcon
 import com.shilapi.xcertplay.xingrui.climate.ClimateCockpitState
 import com.shilapi.xcertplay.xingrui.climate.ClimateDrawerActions
 import com.shilapi.xcertplay.xingrui.cockpit.CockpitUiSnapshot
@@ -87,87 +89,92 @@ fun XingruiQuickCapsuleOverlay(
         Box(
             modifier = modifier
                 .fillMaxSize()
-                .padding(18.dp),
+                .padding(XingruiDesignTokens.EdgePadDp),
         ) {
-            // 1) 地图区右上角三枚轻量悬浮胶囊（全屏地图态与分屏态均常驻可达）
+            // 1) 地图区右上角三枚轻量液态玻璃胶囊（分屏时 end=520.dp 严格落在地图框右上内侧，零压界）
             Row(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(
-                        top = 14.dp,
-                        end = if (splitCardsVisible) 608.dp else 14.dp,
+                        top = 12.dp,
+                        end = if (splitCardsVisible) 520.dp else 14.dp,
                     ),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val pillShape = RoundedCornerShape(999.dp)
-                Row(
+                LiquidGlassShell(
+                    tokens = tokens,
+                    cornerRadius = 999.dp,
                     modifier = Modifier
-                        .height(54.dp)
-                        .shadow(8.dp, pillShape, ambientColor = Color(0x22000000))
-                        .clip(pillShape)
-                        .background(tokens.cardBg)
-                        .clickable { onOpenClimateDrawer?.invoke() }
-                        .padding(horizontal = 20.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(9.dp),
+                        .height(48.dp)
+                        .clickable { onOpenClimateDrawer?.invoke() },
                 ) {
-                    XingruiGeelyShieldLogo(size = 24.dp, tint = tokens.inkPrimary)
-                    Text(
-                        text = String.format(Locale.US, "%.1f°", climateState.driverTempC),
-                        color = tokens.inkPrimary,
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.Bold,
-                        style = TextStyle(fontFeatureSettings = XingruiDesignTokens.TabularFeature),
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        XingruiGeelyShieldLogo(size = 21.dp, tint = tokens.inkPrimary)
+                        Text(
+                            text = String.format(Locale.US, "%.1f°", climateState.driverTempC),
+                            color = tokens.inkPrimary,
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.Bold,
+                            style = TextStyle(fontFeatureSettings = XingruiDesignTokens.TabularFeature),
+                        )
+                    }
                 }
 
-                Box(
+                LiquidGlassShell(
+                    tokens = tokens,
+                    cornerRadius = 999.dp,
                     modifier = Modifier
-                        .size(54.dp)
-                        .shadow(8.dp, CircleShape, ambientColor = Color(0x22000000))
-                        .clip(CircleShape)
-                        .background(tokens.cardBg)
+                        .size(48.dp)
                         .clickable(onClick = onToggleAppearance),
-                    contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = if (darkMode) "☼" else "☾",
-                        color = tokens.inkPrimary,
-                        fontSize = 23.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        LvIcon(
+                            icon = if (darkMode) R.drawable.ic_xr_sun else R.drawable.ic_xr_moon,
+                            tint = tokens.inkPrimary,
+                            size = 20.dp,
+                        )
+                    }
                 }
 
-                Box(
+                LiquidGlassShell(
+                    tokens = tokens,
+                    cornerRadius = 999.dp,
                     modifier = Modifier
-                        .height(54.dp)
-                        .shadow(8.dp, pillShape, ambientColor = Color(0x22000000))
-                        .clip(pillShape)
-                        .background(tokens.cardBg)
-                        .clickable(onClick = onToggleSplitMapFullscreen)
-                        .padding(horizontal = 22.dp),
-                    contentAlignment = Alignment.Center,
+                        .height(48.dp)
+                        .clickable(onClick = onToggleSplitMapFullscreen),
                 ) {
-                    Text(
-                        text = if (splitCardsVisible) "全屏地图" else "显示小卡片",
-                        color = tokens.inkPrimary,
-                        fontSize = 21.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .padding(horizontal = 18.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (splitCardsVisible) "全屏地图" else "小卡片",
+                            color = tokens.inkPrimary,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
 
-            // 2) 右侧两张饱满可视化小卡片（588dp 宽，上下右边缘与左侧 112dp Dock 严格 18dp 四边齐平）
+            // 2) 右侧两张可视化小卡片（492dp + 14dp = 506dp = 607.2px <= 624px safeArea，0 像素遮挡 CarPlay 地图）
             if (splitCardsVisible) {
                 Column(
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
-                        .width(588.dp)
+                        .width(492.dp)
                         .fillMaxHeight()
                         .pointerInput(Unit) {
-                            // 拦截右侧原生小卡片面板空白区未被子控件消费的触摸，100% 防止穿透到底层 CarPlay 视频流误触；左侧地图区 100% 透传
                             awaitPointerEventScope {
                                 while (true) {
                                     val ev = awaitPointerEvent(PointerEventPass.Final)
@@ -175,7 +182,7 @@ fun XingruiQuickCapsuleOverlay(
                                 }
                             }
                         },
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     // 上小卡：座舱快捷
                     LiquidGlassShell(
@@ -187,8 +194,8 @@ fun XingruiQuickCapsuleOverlay(
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(22.dp),
-                            verticalArrangement = Arrangement.SpaceBetween,
+                                .padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -196,21 +203,31 @@ fun XingruiQuickCapsuleOverlay(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    text = "座舱快捷",
+                                    text = "空调",
                                     color = tokens.inkPrimary,
-                                    fontSize = 27.sp,
+                                    fontSize = 23.sp,
                                     fontWeight = FontWeight.Bold,
                                 )
-                                Text(
-                                    text = "完整座舱 ›",
-                                    color = tokens.inkSecondary,
-                                    fontSize = 21.sp,
-                                    fontWeight = FontWeight.SemiBold,
+                                Row(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(12.dp))
+                                        .clip(RoundedCornerShape(10.dp))
                                         .clickable(onClick = onOpenFullCabin)
-                                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                                )
+                                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = "座舱",
+                                        color = tokens.accentBlue,
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    LvIcon(
+                                        icon = R.drawable.ic_xr_chevron_right,
+                                        tint = tokens.accentBlue,
+                                        size = 16.dp,
+                                    )
+                                }
                             }
 
                             val modes = XingruiVehicleActuator.DriveMode.entries
@@ -223,7 +240,7 @@ fun XingruiQuickCapsuleOverlay(
                                 modifier = Modifier.fillMaxWidth(),
                             )
 
-                            // 内置恒温贝塞尔曲线调温步进条（Motion Prompt #063 · MIT License）
+                            // 弹性自适应高度调温步进条（兼容 1920x968 与 1920x1080 零挤压）
                             ThermostatCurveStepperBar(
                                 tempC = climateState.driverTempC,
                                 subtitle = buildAmbientSubtitle(climateState, cockpitSnapshot),
@@ -235,17 +252,18 @@ fun XingruiQuickCapsuleOverlay(
                                 },
                                 onCenterTap = { onOpenClimateDrawer?.invoke() },
                                 tokens = tokens,
+                                heroFontSizeSp = 48,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(112.dp),
+                                    .weight(1f),
                             )
 
-                            // 底部 3 颗 20dp 同心圆角磁贴
+                            // 底部 3 颗清爽矢量图标磁贴
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(74.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    .height(58.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 LiquidBentoTile(
                                     active = true,
@@ -253,12 +271,17 @@ fun XingruiQuickCapsuleOverlay(
                                     tokens = tokens,
                                     modifier = Modifier.weight(1f).fillMaxHeight(),
                                 ) { fg, _ ->
-                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    Row(
+                                        modifier = Modifier.fillMaxSize(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                                    ) {
+                                        LvIcon(icon = R.drawable.ic_xr_fan, tint = fg, size = 18.dp)
                                         Text(
-                                            text = "❋ ${climateState.fanSpeed} 档",
+                                            text = "${climateState.fanSpeed} 档",
                                             color = fg,
-                                            fontSize = 23.sp,
-                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 18.sp,
+                                            fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,
                                         )
                                     }
@@ -271,12 +294,17 @@ fun XingruiQuickCapsuleOverlay(
                                     tokens = tokens,
                                     modifier = Modifier.weight(1f).fillMaxHeight(),
                                 ) { fg, _ ->
-                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    Row(
+                                        modifier = Modifier.fillMaxSize(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                                    ) {
+                                        LvIcon(icon = R.drawable.ic_xr_seat_vent, tint = fg, size = 18.dp)
                                         Text(
-                                            text = if (ventLv > 0) "通风 $ventLv" else "座椅通风",
+                                            text = if (ventLv > 0) "通风 $ventLv" else "通风",
                                             color = fg,
-                                            fontSize = 23.sp,
-                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 18.sp,
+                                            fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,
                                         )
                                     }
@@ -288,12 +316,17 @@ fun XingruiQuickCapsuleOverlay(
                                     tokens = tokens,
                                     modifier = Modifier.weight(1f).fillMaxHeight(),
                                 ) { fg, _ ->
-                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    Row(
+                                        modifier = Modifier.fillMaxSize(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                                    ) {
+                                        LvIcon(icon = R.drawable.ic_ms_crop_free, tint = fg, size = 18.dp)
                                         Text(
-                                            text = "360 环视",
+                                            text = "360",
                                             color = fg,
-                                            fontSize = 23.sp,
-                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 18.sp,
+                                            fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,
                                         )
                                     }
@@ -312,10 +345,10 @@ fun XingruiQuickCapsuleOverlay(
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(22.dp),
-                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                                .padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            val titles = listOf("续航与实时能耗", "四轮胎压与胎温", "正在播放与声场")
+                            val titles = listOf("续航", "胎压", "音乐")
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -324,8 +357,9 @@ fun XingruiQuickCapsuleOverlay(
                                 Text(
                                     text = titles[subWidgetIdx],
                                     color = tokens.inkPrimary,
-                                    fontSize = 26.sp,
+                                    fontSize = 23.sp,
                                     fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
                                     modifier = Modifier.clickable(onClick = onOpenWidgetsPage),
                                 )
                                 XingruiSegmentedBar(
@@ -422,18 +456,18 @@ internal object VehicleTelemetryDisplay {
     }
 
     fun evaluateBodyClosureLabel(climate: ClimateCockpitState, cockpit: CockpitUiSnapshot): String = when {
-        cockpit.anyDoorOrTrunkOpen -> "车门未关严"
-        !climate.allWindowsAndRoofClosed() -> "车窗透气留缝中"
-        cockpit.isEmulatorDemo || (cockpit.doorSignalObserved && climate.windowSignalObserved) -> "四门已关 · 车窗已关"
+        cockpit.anyDoorOrTrunkOpen -> "车门未关"
+        !climate.allWindowsAndRoofClosed() -> "车窗透气"
+        cockpit.isEmulatorDemo || (cockpit.doorSignalObserved && climate.windowSignalObserved) -> "门窗已关"
         climate.windowSignalObserved -> "车窗已关"
         cockpit.doorSignalObserved -> "四门已关"
-        else -> "车身状态待同步"
+        else -> "待同步"
     }
 
     fun evaluateWindowsTileState(climate: ClimateCockpitState, isDemo: Boolean): String = when {
-        !climate.allWindowsAndRoofClosed() -> "有窗未关"
-        isDemo || climate.windowSignalObserved -> "已关严"
-        else -> "点击全关"
+        !climate.allWindowsAndRoofClosed() -> "未全关"
+        isDemo || climate.windowSignalObserved -> "已关"
+        else -> "全关"
     }
 }
 
@@ -442,16 +476,16 @@ internal fun buildAmbientSubtitle(
     cockpit: CockpitUiSnapshot,
 ): String {
     val outTemp = climate.outsideTempC ?: cockpit.liveSignals.outsideTempC ?: if (cockpit.isEmulatorDemo) 26.0f else null
-    val acLabel = if (climate.acEnabled) "A/C 制冷" else "自然通风"
+    val acLabel = if (climate.acEnabled) "制冷" else "通风"
     return if (outTemp != null) {
-        String.format(Locale.US, "车外 %.1f°C · %s", outTemp, acLabel)
+        String.format(Locale.US, "外 %.0f° · %s", outTemp, acLabel)
     } else {
         acLabel
     }
 }
 
 /**
- * 内置 Siri 多色恒温贝塞尔曲线的调温步进条（供导航分屏小卡片与 2x2 小组件复用）。
+ * 清爽恒温调温步进条（Apple 蓝降温 / 暖红升温精致矢量圆键 + 极淡克制弧线，告别花哨大波浪）。
  */
 @Composable
 fun ThermostatCurveStepperBar(
@@ -462,44 +496,30 @@ fun ThermostatCurveStepperBar(
     onCenterTap: () -> Unit,
     tokens: XingruiTokens,
     modifier: Modifier = Modifier,
-    heroFontSizeSp: Int = 46,
+    heroFontSizeSp: Int = 42,
 ) {
     val norm = ((tempC - 15.5f) / 13.0f).coerceIn(0f, 1f)
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(18.dp))
             .background(tokens.subtleFill)
             .padding(horizontal = 18.dp),
     ) {
-        // 背景多色恒温气流曲线
+        // 极淡底纹曲线（克制低饱和，不抢主数字焦点）
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
-            val peakY = h * (0.72f - norm * 0.44f)
+            val peakY = h * (0.76f - norm * 0.36f)
             val curve = Path().apply {
-                moveTo(w * 0.04f, h * 0.76f)
-                cubicTo(
-                    w * 0.32f,
-                    h * 0.74f,
-                    w * 0.44f,
-                    peakY,
-                    w * 0.62f,
-                    peakY,
-                )
-                cubicTo(
-                    w * 0.78f,
-                    peakY,
-                    w * 0.88f,
-                    h * 0.56f,
-                    w * 0.96f,
-                    h * 0.58f,
-                )
+                moveTo(w * 0.08f, h * 0.78f)
+                cubicTo(w * 0.34f, h * 0.76f, w * 0.46f, peakY, w * 0.64f, peakY)
+                cubicTo(w * 0.80f, peakY, w * 0.88f, h * 0.62f, w * 0.92f, h * 0.64f)
             }
             drawPath(
                 path = curve,
-                brush = XingruiDesignTokens.SiriHorizontalBrush,
-                style = Stroke(width = 3.5.dp.toPx(), cap = StrokeCap.Round),
-                alpha = 0.72f,
+                brush = XingruiDesignTokens.AccentBlueHorizontalBrush,
+                style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round),
+                alpha = if (tokens.darkMode) 0.28f else 0.24f,
             )
         }
 
@@ -510,45 +530,48 @@ fun ThermostatCurveStepperBar(
         ) {
             Box(
                 modifier = Modifier
-                    .size(62.dp)
+                    .size(54.dp)
                     .clip(CircleShape)
-                    .background(tokens.cardBg.copy(alpha = 0.75f))
+                    .background(if (tokens.darkMode) Color(0x38FFFFFF) else Color(0xCCFFFFFF))
                     .clickable(onClick = onMinus),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(text = "⌄", color = tokens.inkPrimary, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                LvIcon(icon = R.drawable.ic_xr_chevron_down, tint = tokens.coolArrow, size = 22.dp)
             }
 
             Column(
                 modifier = Modifier.clickable(onClick = onCenterTap),
                 horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
                     text = String.format(Locale.US, "%.1f°", tempC),
                     color = tokens.inkPrimary,
                     fontSize = heroFontSizeSp.sp,
-                    fontWeight = FontWeight.ExtraBold,
+                    fontWeight = FontWeight.Bold,
                     style = TextStyle(fontFeatureSettings = XingruiDesignTokens.TabularFeature),
                     maxLines = 1,
                 )
-                Text(
-                    text = subtitle,
-                    color = tokens.inkSecondary,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                )
+                if (subtitle.isNotBlank()) {
+                    Text(
+                        text = subtitle,
+                        color = tokens.inkSecondary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
             }
 
             Box(
                 modifier = Modifier
-                    .size(62.dp)
+                    .size(54.dp)
                     .clip(CircleShape)
-                    .background(tokens.cardBg.copy(alpha = 0.75f))
+                    .background(if (tokens.darkMode) Color(0x38FFFFFF) else Color(0xCCFFFFFF))
                     .clickable(onClick = onPlus),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(text = "⌃", color = tokens.warmArrow, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                LvIcon(icon = R.drawable.ic_xr_chevron_up, tint = tokens.warmArrow, size = 22.dp)
             }
         }
     }
@@ -573,9 +596,9 @@ private fun SubWidgetRangeAndFuelBars(
         // 左侧 270° Siri 多色续航圆环卡
         Box(
             modifier = Modifier
-                .width(164.dp)
+                .width(142.dp)
                 .fillMaxHeight()
-                .clip(RoundedCornerShape(20.dp))
+                .clip(RoundedCornerShape(18.dp))
                 .background(tokens.subtleFill),
             contentAlignment = Alignment.Center,
         ) {
@@ -584,7 +607,7 @@ private fun SubWidgetRangeAndFuelBars(
                 subLabel = if (fuelPct != null) "km · $fuelPct%" else "km · 待同步",
                 progress = if (fuelPct != null) (fuelPct / 100f).coerceIn(0.12f, 1f) else 0.12f,
                 tokens = tokens,
-                ringSize = 132.dp,
+                ringSize = 118.dp,
             )
         }
 
@@ -602,7 +625,7 @@ private fun SubWidgetRangeAndFuelBars(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 MiniMetricGaugeTile(
-                    title = "机油",
+                    title = "水温",
                     status = oilDisp.statusText,
                     severity = oilDisp.severity,
                     value = oilDisp.valueText,
@@ -638,11 +661,11 @@ private fun SubWidgetRangeAndFuelBars(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("近 7 段行程油耗", color = tokens.inkSecondary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                    Text("油耗", color = tokens.inkSecondary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                     Text(
                         text = lastVal?.let { String.format(Locale.US, "%.1f L/100km", it) } ?: "— L/100km",
                         color = tokens.inkPrimary,
-                        fontSize = 18.sp,
+                        fontSize = 20.sp,
                         fontWeight = FontWeight.Bold,
                         style = TextStyle(fontFeatureSettings = XingruiDesignTokens.TabularFeature),
                     )
@@ -684,7 +707,7 @@ internal fun SiriRangeRingGauge(
                 style = Stroke(width = strokeW, cap = StrokeCap.Round),
             )
             drawArc(
-                brush = XingruiDesignTokens.SiriHorizontalBrush,
+                brush = XingruiDesignTokens.AccentBlueHorizontalBrush,
                 startAngle = 135f,
                 sweepAngle = 270f * progress.coerceIn(0.10f, 1f),
                 useCenter = false,
@@ -698,14 +721,14 @@ internal fun SiriRangeRingGauge(
                 text = rangeText,
                 color = tokens.inkPrimary,
                 fontSize = 34.sp,
-                fontWeight = FontWeight.ExtraBold,
+                fontWeight = FontWeight.Bold,
                 style = TextStyle(fontFeatureSettings = XingruiDesignTokens.TabularFeature),
             )
             Text(
                 text = subLabel,
                 color = tokens.inkSecondary,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
             )
         }
     }
@@ -724,12 +747,17 @@ private fun MiniMetricGaugeTile(
     val statusColor = when (severity) {
         2 -> tokens.dangerRed
         1 -> tokens.warningAmber
-        else -> tokens.inkSecondary
+        else -> tokens.accentBlue
+    }
+    val barColor = when (severity) {
+        2 -> tokens.dangerRed
+        1 -> tokens.warningAmber
+        else -> tokens.accentBlue.copy(alpha = 0.75f)
     }
     Column(
         modifier = modifier
             .fillMaxHeight()
-            .clip(RoundedCornerShape(18.dp))
+            .clip(RoundedCornerShape(16.dp))
             .background(tokens.subtleFill)
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.SpaceBetween,
@@ -738,29 +766,29 @@ private fun MiniMetricGaugeTile(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text(title, color = tokens.inkSecondary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-            Text(status, color = statusColor, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Text(title, color = tokens.inkSecondary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Text(status, color = statusColor, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
         }
         Text(
             text = value,
             color = tokens.inkPrimary,
             fontSize = 23.sp,
-            fontWeight = FontWeight.ExtraBold,
+            fontWeight = FontWeight.Bold,
             style = TextStyle(fontFeatureSettings = XingruiDesignTokens.TabularFeature),
         )
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(5.dp)
+                .height(4.dp)
                 .clip(RoundedCornerShape(99.dp))
-                .background(tokens.inkSecondary.copy(alpha = 0.16f)),
+                .background(tokens.inkSecondary.copy(alpha = 0.14f)),
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxHeight()
                     .fillMaxWidth(fillFraction.coerceIn(0.15f, 1f))
                     .clip(RoundedCornerShape(99.dp))
-                    .background(XingruiDesignTokens.SiriHorizontalBrush),
+                    .background(barColor),
             )
         }
     }
@@ -779,9 +807,9 @@ fun SegmentedFuelBarChart(
     if (values.isEmpty()) {
         Box(modifier = modifier, contentAlignment = Alignment.Center) {
             Text(
-                text = "待行驶后自动生成行程能耗柱图",
+                text = "行驶后显示趋势",
                 color = tokens.inkMuted,
-                fontSize = 17.sp,
+                fontSize = 18.sp,
                 fontWeight = FontWeight.SemiBold,
             )
         }
@@ -815,7 +843,7 @@ fun SegmentedFuelBarChart(
                     )
                     Spacer(Modifier.height(4.dp))
                 }
-                val barShape = RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp, bottomStart = 6.dp, bottomEnd = 6.dp)
+                val barShape = RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp, bottomStart = 4.dp, bottomEnd = 4.dp)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -823,7 +851,7 @@ fun SegmentedFuelBarChart(
                         .clip(barShape)
                         .then(
                             if (isLast) {
-                                Modifier.background(XingruiDesignTokens.SiriVerticalBrush)
+                                Modifier.background(XingruiDesignTokens.AccentBlueVerticalBrush)
                             } else {
                                 Modifier.background(tokens.inkSecondary.copy(alpha = 0.22f))
                             },
@@ -879,10 +907,15 @@ internal fun CompactTireCard(
         1 -> tokens.warningAmber
         else -> tokens.inkSecondary
     }
+    val barColor = when (disp.severity) {
+        2 -> tokens.dangerRed
+        1 -> tokens.warningAmber
+        else -> tokens.accentBlue.copy(alpha = 0.72f)
+    }
     Column(
         modifier = modifier
             .fillMaxHeight()
-            .clip(RoundedCornerShape(18.dp))
+            .clip(RoundedCornerShape(16.dp))
             .background(tokens.subtleFill)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.SpaceBetween,
@@ -891,32 +924,38 @@ internal fun CompactTireCard(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text(wheelName, color = tokens.inkSecondary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-            Text(disp.statusText, color = statusColor, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Text(wheelName, color = tokens.inkSecondary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Text(disp.statusText, color = statusColor, fontSize = 15.sp, fontWeight = FontWeight.Medium)
         }
         Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             Text(
                 text = disp.valueText,
                 color = tokens.inkPrimary,
                 fontSize = 28.sp,
-                fontWeight = FontWeight.ExtraBold,
+                fontWeight = FontWeight.Bold,
                 style = TextStyle(fontFeatureSettings = XingruiDesignTokens.TabularFeature),
             )
-            Text("bar", color = tokens.inkSecondary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                text = "bar",
+                color = tokens.inkSecondary,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.padding(bottom = 2.dp),
+            )
         }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(6.dp)
+                .height(4.dp)
                 .clip(RoundedCornerShape(99.dp))
-                .background(tokens.inkSecondary.copy(alpha = 0.16f)),
+                .background(tokens.inkSecondary.copy(alpha = 0.14f)),
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxHeight()
                     .fillMaxWidth(disp.fillFraction)
                     .clip(RoundedCornerShape(99.dp))
-                    .background(XingruiDesignTokens.SiriHorizontalBrush),
+                    .background(barColor),
             )
         }
     }
@@ -930,29 +969,33 @@ private fun SubWidgetLiveSpectrum(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .clip(RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(18.dp))
             .background(tokens.subtleFill)
-            .padding(20.dp),
+            .padding(18.dp),
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .size(64.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(XingruiDesignTokens.SiriVerticalBrush),
+                    .size(56.dp)
+                    .clip(RoundedCornerShape(15.dp))
+                    .background(
+                        Brush.linearGradient(
+                            listOf(Color(0xFFFF5E7E), Color(0xFFFA243C)),
+                        ),
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
-                Text("♪", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+                LvIcon(icon = R.drawable.ic_xr_music_note, tint = Color.White, size = 26.dp)
             }
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(
                     text = "CarPlay 无损音频直通",
                     color = tokens.inkPrimary,
-                    fontSize = 23.sp,
+                    fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -964,8 +1007,8 @@ private fun SubWidgetLiveSpectrum(
                         "原音直通 · 48kHz PCM"
                     },
                     color = tokens.inkSecondary,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Medium,
                     maxLines = 1,
                 )
             }
@@ -973,15 +1016,17 @@ private fun SubWidgetLiveSpectrum(
 
         LiveSiriAudioSpectrumBars(
             active = cockpit.isMediaAudioPlaying,
+            tokens = tokens,
+            barCount = 20,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(68.dp),
+                .height(60.dp),
         )
     }
 }
 
 /**
- * Siri 多色音频频谱柱：
+ * 柔和 Apple 冰川蓝均衡声场频谱柱：
  * 严守 E02 车机性能红线——active=false（未在放歌）时完全静态绘制（0 协程、0 动画帧、0 GPU 唤醒）；
  * 仅在真实 PCM 媒体流播放中（active=true）以 ~15fps 轻量步进相位，停播即刻挂起。
  */
@@ -989,7 +1034,8 @@ private fun SubWidgetLiveSpectrum(
 fun LiveSiriAudioSpectrumBars(
     active: Boolean,
     modifier: Modifier = Modifier,
-    barCount: Int = 24,
+    barCount: Int = 20,
+    tokens: XingruiTokens? = null,
 ) {
     var phase by remember { mutableFloatStateOf(0f) }
     if (active) {
@@ -1001,28 +1047,28 @@ fun LiveSiriAudioSpectrumBars(
         }
     }
 
+    val barTint = tokens?.accentBlue ?: Color(0xFF0A84FF)
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
-        val gap = (w / (barCount * 2.1f)).coerceAtLeast(3f)
+        val gap = (w / (barCount * 2.2f)).coerceAtLeast(3.5f)
         val barW = ((w - gap * (barCount - 1)) / barCount).coerceAtLeast(4f)
         val centerIdx = barCount / 2f
 
         for (i in 0 until barCount) {
             val dist = kotlin.math.abs(i - centerIdx) / centerIdx
-            val envelope = (1f - dist * 0.65f).coerceAtLeast(0.22f)
+            val envelope = (1f - dist * 0.62f).coerceAtLeast(0.24f)
             val wave = if (active) {
                 0.55f + 0.45f * sin(phase + i * 0.55f)
             } else {
                 0.38f + 0.16f * sin(i * 0.72f)
             }
-            val barH = (h * envelope * wave).coerceIn(h * 0.18f, h * 0.94f)
+            val barH = (h * envelope * wave).coerceIn(h * 0.18f, h * 0.92f)
             val left = i * (barW + gap)
             val top = (h - barH) / 2f
-            val colorIdx = ((i.toFloat() / barCount) * (XingruiDesignTokens.SiriGradientColors.size - 1)).toInt()
-                .coerceIn(0, XingruiDesignTokens.SiriGradientColors.lastIndex)
+            val alpha = (0.35f + 0.60f * envelope).coerceIn(0.30f, 0.95f)
             drawRoundRect(
-                color = XingruiDesignTokens.SiriGradientColors[colorIdx],
+                color = barTint.copy(alpha = alpha),
                 topLeft = Offset(left, top),
                 size = Size(barW, barH),
                 cornerRadius = androidx.compose.ui.geometry.CornerRadius(barW / 2f, barW / 2f),

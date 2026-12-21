@@ -41,7 +41,9 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.shilapi.xcertplay.host.R
 import com.shilapi.xcertplay.orchestration.PairedIphoneRegistry
+import com.shilapi.xcertplay.ui.components.LvIcon
 import com.shilapi.xcertplay.xingrui.LiquidGlassShell
 import com.shilapi.xcertplay.xingrui.ProvideXingruiDensity
 import com.shilapi.xcertplay.xingrui.XingruiDesignTokens
@@ -174,15 +176,15 @@ fun XingruiMockCarPlayStreamBackdrop(
             Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(18.dp),
-                horizontalArrangement = Arrangement.spacedBy(18.dp),
+                    .padding(XingruiDesignTokens.EdgePadDp),
+                horizontalArrangement = Arrangement.spacedBy(XingruiDesignTokens.EdgePadDp),
             ) {
-                // 1) 方案 B 112dp 同宽同框苹果原生 CarPlay Dock（图标紧贴时间下方顶齐，切页 0 跳动）
+                // 1) 同宽同框苹果原生 CarPlay Dock（104dp，切页 0 跳动）
                 LiquidGlassShell(
                     tokens = tokens,
                     backgroundColor = tokens.railBg,
                     modifier = Modifier
-                        .width(112.dp)
+                        .width(XingruiDesignTokens.RailWidthDp)
                         .fillMaxHeight(),
                 ) {
                     Column(
@@ -253,7 +255,7 @@ fun XingruiMockCarPlayStreamBackdrop(
                                     .clickable(onClick = onTapWidgetsIcon),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Text("♪", color = Color.White, fontSize = 32.sp, fontWeight = FontWeight.Bold)
+                                LvIcon(icon = R.drawable.ic_xr_music_note, tint = Color.White, size = 30.dp)
                             }
 
                             // 星瑞座舱 OEM 盾徽车标（点击触发 onHostUiRequested 切入星瑞原生座舱！）
@@ -302,12 +304,12 @@ fun XingruiMockCarPlayStreamBackdrop(
                     }
                 }
 
-                // 2) 中央清爽高明度/深板岩导航地图卡（当右侧展开小卡片时精确留出 604dp 右侧安全区）
+                // 2) 中央清爽高明度/深板岩导航地图卡（右侧展开 492dp+14dp=506dp 小卡片时 1:1 严丝合缝）
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .padding(end = if (splitCardsVisible) 604.dp else 0.dp)
+                        .padding(end = if (splitCardsVisible) 506.dp else 0.dp)
                         .clip(RoundedCornerShape(XingruiDesignTokens.RadiusShell))
                         .background(mapBg),
                 ) {

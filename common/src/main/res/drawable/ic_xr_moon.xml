@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 柔和弯月 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M20.2,14.5C18.9,15.1 17.5,15.4 16,15.4C11.4,15.4 7.6,11.6 7.6,7C7.6,5.5 7.9,4.1 8.5,2.8C5,4.2 2.6,7.6 2.6,11.6C2.6,16.8 6.8,21 12,21C16,21 19.4,18.5 20.2,14.5Z"
+        android:strokeWidth="1.9"
+        android:strokeColor="#FF000000"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 弧形前挡玻璃框 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M3.2,8.5C8.5,5.3 15.5,5.3 20.8,8.5L17.4,16.2C14,14.6 10,14.6 6.6,16.2L3.2,8.5Z"
+        android:strokeWidth="1.85"
+        android:strokeColor="#FF000000"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- 三道上升除雾波浪 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M8.5,19.2C7.8,17.8 9.2,16.3 8.5,14.6M12,19.2C11.3,17.8 12.7,16.3 12,14.6M15.5,19.2C14.8,17.8 16.2,16.3 15.5,14.6"
+        android:strokeWidth="1.7"
+        android:strokeColor="#FF000000"
+        android:strokeLineCap="round" />
+</vector>

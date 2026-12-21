@@ -23,6 +23,7 @@ object XingruiPreset {
     private const val KEY_CLARITY_V2_APPLIED = "preset_clarity_v2_applied"
     private const val KEY_HEVC_H264_V1_APPLIED = "preset_hevc_h264_v1_applied"
     private const val KEY_HIDE_TOP_BAR_V1_APPLIED = "preset_hide_top_bar_v1_applied"
+    private const val KEY_HIDE_BOTTOM_BAR_V2_APPLIED = "preset_hide_bottom_bar_v2_applied"
     private const val KEY_EDGE_GESTURE_V1_APPLIED = "preset_edge_gesture_v1_applied"
     private const val KEY_QUICK_CAPSULE_ENABLED = "quick_capsule_enabled"
     private const val KEY_APPEARANCE_MODE = "appearance_mode"
@@ -62,7 +63,7 @@ object XingruiPreset {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         if (!prefs.getBoolean(KEY_PRESET_APPLIED, false)) {
             AirPlayPersistence.saveMfiTarget(context, MfiTarget.LOCAL_FILES)
-            AirPlayPersistence.saveHideBottomBar(context, false)
+            AirPlayPersistence.saveHideBottomBar(context, true)
             AirPlayPersistence.saveHideTopBar(context, true)
             AirPlayPersistence.saveHevcEnabled(context, false)
             AirPlayPersistence.saveMoreGesturesToSettings(context, true)
@@ -77,6 +78,7 @@ object XingruiPreset {
                 .putBoolean(KEY_CLARITY_V2_APPLIED, true)
                 .putBoolean(KEY_HEVC_H264_V1_APPLIED, true)
                 .putBoolean(KEY_HIDE_TOP_BAR_V1_APPLIED, true)
+                .putBoolean(KEY_HIDE_BOTTOM_BAR_V2_APPLIED, true)
                 .putBoolean(KEY_EDGE_GESTURE_V1_APPLIED, true)
                 .apply()
         }
@@ -104,6 +106,10 @@ object XingruiPreset {
         if (!prefs.getBoolean(KEY_HIDE_TOP_BAR_V1_APPLIED, false)) {
             AirPlayPersistence.saveHideTopBar(context, true)
             prefs.edit().putBoolean(KEY_HIDE_TOP_BAR_V1_APPLIED, true).apply()
+        }
+        if (!prefs.getBoolean(KEY_HIDE_BOTTOM_BAR_V2_APPLIED, false)) {
+            AirPlayPersistence.saveHideBottomBar(context, true)
+            prefs.edit().putBoolean(KEY_HIDE_BOTTOM_BAR_V2_APPLIED, true).apply()
         }
         if (!prefs.getBoolean(KEY_EDGE_GESTURE_V1_APPLIED, false)) {
             AirPlayPersistence.saveMoreGesturesToSettings(context, true)

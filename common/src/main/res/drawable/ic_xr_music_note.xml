@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Apple Music 风格音符 -->
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M9.5,18.2C9.5,19.9 8,21 6.2,21C4.4,21 3,19.9 3,18.2C3,16.5 4.4,15.4 6.2,15.4C7,15.4 7.7,15.6 8.2,16V6.8C8.2,6 8.8,5.3 9.6,5.1L18.4,3.1C19.4,2.9 20.3,3.6 20.3,4.6V15.5C20.3,17.2 18.8,18.3 17,18.3C15.2,18.3 13.8,17.2 13.8,15.5C13.8,13.8 15.2,12.7 17,12.7C17.8,12.7 18.5,12.9 19,13.3V7.3L9.5,9.5V18.2Z" />
+</vector>

@@ -36,6 +36,8 @@ data class LiveVehicleSignalsSnapshot(
     val tireTempRrC: Int? = null,
     val outsideTempC: Float? = null,
     val fuelRemainingLiters: Float? = null,
+    val fuelPercentExact: Int? = null,
+    val oilTempFromVendor: Boolean = false,
 ) {
     fun formatDriveMode(): String = driveModeRaw?.let { "$it (0x${it.toUInt().toString(16)})" } ?: "—"
 
@@ -66,7 +68,7 @@ data class LiveVehicleSignalsSnapshot(
         }
 
     fun fuelPercent(tankCapacityLiters: Float = 50f): Int? =
-        fuelRemainingLiters?.takeIf { it >= 0f }?.let { liters ->
+        fuelPercentExact ?: fuelRemainingLiters?.takeIf { it >= 0f }?.let { liters ->
             ((liters / tankCapacityLiters.coerceAtLeast(10f)) * 100f).toInt().coerceIn(0, 100)
         }
 
@@ -94,14 +96,22 @@ data class LiveVehicleSignalsSnapshot(
         const val PROP_TIRE_TEMP_FR = 0x2140A461
         const val PROP_TIRE_TEMP_RL = 0x2140A462
         const val PROP_TIRE_TEMP_RR = 0x2140A463
-        const val PROP_ENGINE_OIL_TEMP = 0x11600304
-        const val PROP_OUTSIDE_TEMP = 0x11600703
-        const val PROP_FUEL_LEVEL = 0x11600307
+        const val PROP_ENGINE_OIL_TEMP = 0x11600304 // AOSP Toy Vehicle 恒定 101.0(st=3) 假桩，仅在 st==0 时接受
+        const val PROP_COOLANT_OIL_TEMP_VENDOR = 0x2140A379 // 实车真实水温/油温 raw - 40°C (003355=53°C -> 120902=70°C)
+        const val PROP_OUTSIDE_TEMP = 0x11600703 // 5 份实车探针恒定 25.0(st=3) 假桩，严禁放行 st=3
+        const val PROP_FUEL_LEVEL = 0x11600307 // 实车恒定 15000.0(st=3) 假桩，严禁放行 st=3
+        const val PROP_FUEL_PERCENT_VENDOR = 0x2140A569 // 实车真实油量百分比 (003355=17% -> 120902加满=97%, st=0)
+
+        const val XINGRUI_TANK_CAPACITY_LITERS = 50.0f
 
         const val AREA_TIRE_FL = 0x1
         const val AREA_TIRE_FR = 0x2
         const val AREA_TIRE_RL = 0x4
         const val AREA_TIRE_RR = 0x8
+
+        // 吉利 E02 VHAL 对已实锤鲜活厂商属性恒定标记 CarPropertyValue.STATUS_ERROR (3)，须按白名单+哨兵过滤放行
+        private const val VHAL_STATUS_AVAILABLE = 0
+        private const val VHAL_STATUS_ECARX_VENDOR_LIVE = 3
 
         val WATCHED_PROPERTIES: List<Int> = listOf(
             PROP_DRIVE_MODE_CANDIDATE,
@@ -111,54 +121,128 @@ data class LiveVehicleSignalsSnapshot(
             PROP_TIRE_TEMP_FR,
             PROP_TIRE_TEMP_RL,
             PROP_TIRE_TEMP_RR,
+            PROP_COOLANT_OIL_TEMP_VENDOR,
             PROP_ENGINE_OIL_TEMP,
             PROP_OUTSIDE_TEMP,
+            PROP_FUEL_PERCENT_VENDOR,
             PROP_FUEL_LEVEL,
         )
 
-        fun decodeBattery12vVolts(raw: Any?): Double? = (raw as? Number)?.toDouble()?.div(10.0)
+        /** 解码 12V 蓄电池电压（0x21408006: raw/10.0V），过滤 CAN 0/255 哨兵与非物理量程（仅放行 8.5V..16.5V）。 */
+        fun decodeBattery12vVolts(raw: Any?): Double? {
+            val rawInt = (raw as? Number)?.toInt() ?: return null
+            if (rawInt !in 85..165) return null
+            return rawInt / 10.0
+        }
 
-        fun decodeTireTempCelsius(raw: Any?): Int? = (raw as? Number)?.toInt()?.minus(40)
+        /** 解码四轮胎温（0x2140A460..463: raw - 40°C），严格过滤 raw=0(-40°C) 与 raw=255 CAN 未就绪哨兵，防止误报同轴温差。 */
+        fun decodeTireTempCelsius(raw: Any?): Int? {
+            val rawInt = (raw as? Number)?.toInt() ?: return null
+            if (rawInt !in 15..170) return null
+            return rawInt - 40
+        }
+
+        /** 解码星瑞厂商真实发动机水温/油温（0x2140A379: raw - 40°C），过滤 raw=0/255 哨兵（仅放行 -25°C..155°C）。 */
+        fun decodeVendorEngineTempCelsius(raw: Any?): Float? {
+            val rawInt = (raw as? Number)?.toInt() ?: return null
+            if (rawInt !in 15..195) return null
+            return (rawInt - 40).toFloat()
+        }
+
+        /** 判定给定 VHAL 属性的 status 是否可接受（彻底封堵 0x11600703/0x11600307/0x11600304 的 st=3 假桩值）。 */
+        fun isAcceptedPropertyStatus(propertyId: Int, status: Int): Boolean {
+            if (status == VHAL_STATUS_AVAILABLE) return true
+            if (status == VHAL_STATUS_ECARX_VENDOR_LIVE) {
+                return propertyId == PROP_BATTERY_12V_RAW ||
+                    propertyId == PROP_TIRE_TEMP_FL ||
+                    propertyId == PROP_TIRE_TEMP_FR ||
+                    propertyId == PROP_TIRE_TEMP_RL ||
+                    propertyId == PROP_TIRE_TEMP_RR ||
+                    propertyId == PROP_COOLANT_OIL_TEMP_VENDOR
+            }
+            return false
+        }
 
         fun applySample(
             current: LiveVehicleSignalsSnapshot,
             sample: RawPropertySample,
         ): LiveVehicleSignalsSnapshot {
-            // 未点火 ACC 态离线脏缓存 (status != 0) 不作为实时有效读数展示
-            if (sample.status != 0) return current
+            if (!isAcceptedPropertyStatus(sample.key.propertyId, sample.status)) return current
             val value = sample.value ?: return current
             return when (sample.key.propertyId) {
                 PROP_DRIVE_MODE_CANDIDATE ->
-                    (value as? Number)?.toInt()?.let { current.copy(driveModeRaw = it) } ?: current
+                    (value as? Number)?.toInt()?.let {
+                        if (it == current.driveModeRaw) current else current.copy(driveModeRaw = it)
+                    } ?: current
                 PROP_BATTERY_12V_RAW ->
-                    decodeBattery12vVolts(value)?.let { current.copy(batteryVoltageV = it) } ?: current
-                PROP_ENGINE_OIL_TEMP ->
-                    (value as? Number)?.toFloat()?.let { current.copy(oilTempC = it) } ?: current
+                    decodeBattery12vVolts(value)?.let {
+                        if (it == current.batteryVoltageV) current else current.copy(batteryVoltageV = it)
+                    } ?: current
+                PROP_COOLANT_OIL_TEMP_VENDOR ->
+                    decodeVendorEngineTempCelsius(value)?.let {
+                        if (it == current.oilTempC && current.oilTempFromVendor) {
+                            current
+                        } else {
+                            current.copy(oilTempC = it, oilTempFromVendor = true)
+                        }
+                    } ?: current
+                PROP_ENGINE_OIL_TEMP -> {
+                    // 仅当 st==0 真实可用且尚无 0x2140A379 实车读数时才采用
+                    if (current.oilTempFromVendor) return current
+                    (value as? Number)?.toFloat()?.takeIf { it in -30f..160f }?.let {
+                        if (it == current.oilTempC) current else current.copy(oilTempC = it)
+                    } ?: current
+                }
                 PROP_TIRE_PRESSURE -> {
-                    val kpa = (value as? Number)?.toFloat() ?: return current
+                    val kpa = (value as? Number)?.toFloat()?.takeIf { it in 50f..450f } ?: return current
                     when (sample.key.areaId) {
-                        AREA_TIRE_FL -> current.copy(tirePressureFlKpa = kpa)
-                        AREA_TIRE_FR -> current.copy(tirePressureFrKpa = kpa)
-                        AREA_TIRE_RL -> current.copy(tirePressureRlKpa = kpa)
-                        AREA_TIRE_RR -> current.copy(tirePressureRrKpa = kpa)
+                        AREA_TIRE_FL -> if (kpa == current.tirePressureFlKpa) current else current.copy(tirePressureFlKpa = kpa)
+                        AREA_TIRE_FR -> if (kpa == current.tirePressureFrKpa) current else current.copy(tirePressureFrKpa = kpa)
+                        AREA_TIRE_RL -> if (kpa == current.tirePressureRlKpa) current else current.copy(tirePressureRlKpa = kpa)
+                        AREA_TIRE_RR -> if (kpa == current.tirePressureRrKpa) current else current.copy(tirePressureRrKpa = kpa)
                         else -> current
                     }
                 }
                 PROP_TIRE_TEMP_FL ->
-                    decodeTireTempCelsius(value)?.let { current.copy(tireTempFlC = it) } ?: current
+                    decodeTireTempCelsius(value)?.let {
+                        if (it == current.tireTempFlC) current else current.copy(tireTempFlC = it)
+                    } ?: current
                 PROP_TIRE_TEMP_FR ->
-                    decodeTireTempCelsius(value)?.let { current.copy(tireTempFrC = it) } ?: current
+                    decodeTireTempCelsius(value)?.let {
+                        if (it == current.tireTempFrC) current else current.copy(tireTempFrC = it)
+                    } ?: current
                 PROP_TIRE_TEMP_RL ->
-                    decodeTireTempCelsius(value)?.let { current.copy(tireTempRlC = it) } ?: current
+                    decodeTireTempCelsius(value)?.let {
+                        if (it == current.tireTempRlC) current else current.copy(tireTempRlC = it)
+                    } ?: current
                 PROP_TIRE_TEMP_RR ->
-                    decodeTireTempCelsius(value)?.let { current.copy(tireTempRrC = it) } ?: current
+                    decodeTireTempCelsius(value)?.let {
+                        if (it == current.tireTempRrC) current else current.copy(tireTempRrC = it)
+                    } ?: current
                 PROP_OUTSIDE_TEMP ->
-                    (value as? Number)?.toFloat()?.takeIf { it in -45f..75f }
-                        ?.let { current.copy(outsideTempC = it) } ?: current
+                    // 仅 st==0 才放行（st==3 恒定 25.0 假桩已在 isAcceptedPropertyStatus 拦截）
+                    (value as? Number)?.toFloat()?.takeIf { it in -45f..75f }?.let {
+                        if (it == current.outsideTempC) current else current.copy(outsideTempC = it)
+                    } ?: current
+                PROP_FUEL_PERCENT_VENDOR -> {
+                    val pct = (value as? Number)?.toInt()?.takeIf { it in 0..100 } ?: return current
+                    val liters = (pct / 100f) * XINGRUI_TANK_CAPACITY_LITERS
+                    if (pct == current.fuelPercentExact && current.fuelRemainingLiters == liters) {
+                        current
+                    } else {
+                        current.copy(fuelPercentExact = pct, fuelRemainingLiters = liters)
+                    }
+                }
                 PROP_FUEL_LEVEL -> {
+                    // 仅 st==0 才放行（st==3 恒定 15000.0 假桩已拦截），且不覆盖已有的精确百分比换算值
+                    if (current.fuelPercentExact != null) return current
                     val rawFuel = (value as? Number)?.toFloat() ?: return current
                     val liters = if (rawFuel > 200f) rawFuel / 1000f else rawFuel
-                    if (liters in 0f..80f) current.copy(fuelRemainingLiters = liters) else current
+                    if (liters in 0f..80f && liters != current.fuelRemainingLiters) {
+                        current.copy(fuelRemainingLiters = liters)
+                    } else {
+                        current
+                    }
                 }
                 else -> current
             }
@@ -241,6 +325,7 @@ class LiveVehicleSignalsMonitor(
         val keys = listOf(
             PropertyKey(LiveVehicleSignalsSnapshot.PROP_DRIVE_MODE_CANDIDATE, 0),
             PropertyKey(LiveVehicleSignalsSnapshot.PROP_BATTERY_12V_RAW, 0),
+            PropertyKey(LiveVehicleSignalsSnapshot.PROP_COOLANT_OIL_TEMP_VENDOR, 0),
             PropertyKey(LiveVehicleSignalsSnapshot.PROP_ENGINE_OIL_TEMP, 0),
             PropertyKey(LiveVehicleSignalsSnapshot.PROP_TIRE_PRESSURE, LiveVehicleSignalsSnapshot.AREA_TIRE_FL),
             PropertyKey(LiveVehicleSignalsSnapshot.PROP_TIRE_PRESSURE, LiveVehicleSignalsSnapshot.AREA_TIRE_FR),
@@ -251,6 +336,7 @@ class LiveVehicleSignalsMonitor(
             PropertyKey(LiveVehicleSignalsSnapshot.PROP_TIRE_TEMP_RL, 0),
             PropertyKey(LiveVehicleSignalsSnapshot.PROP_TIRE_TEMP_RR, 0),
             PropertyKey(LiveVehicleSignalsSnapshot.PROP_OUTSIDE_TEMP, 0),
+            PropertyKey(LiveVehicleSignalsSnapshot.PROP_FUEL_PERCENT_VENDOR, 0),
             PropertyKey(LiveVehicleSignalsSnapshot.PROP_FUEL_LEVEL, 0),
         )
         var next = synchronized(lock) { snapshot.copy(connected = true, statusNote = "实时同步中") }

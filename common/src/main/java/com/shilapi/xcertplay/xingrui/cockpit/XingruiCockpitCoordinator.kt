@@ -7,14 +7,14 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.media.AudioManager
 import android.net.wifi.WifiManager
-import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
 import com.shilapi.xcertplay.media.AudioDspHook
+import com.shilapi.xcertplay.vehicle.AndroidCarPropertyBackend
 import com.shilapi.xcertplay.vehicle.VhalDeadbandFilter
+import com.shilapi.xcertplay.vehicle.profile.PropertyKey
 import com.shilapi.xcertplay.vehicle.profile.RawPropertySample
-import com.shilapi.xcertplay.xingrui.VehicleProbeExporter
 import com.shilapi.xcertplay.xingrui.audio.BoomDspConfig
 import com.shilapi.xcertplay.xingrui.audio.BoomDspEngine
 import com.shilapi.xcertplay.xingrui.audio.BoomPreset
@@ -30,6 +30,7 @@ import com.shilapi.xcertplay.xingrui.core.CarReturnCoordinator
 import com.shilapi.xcertplay.xingrui.core.VehiclePowerManager
 import com.shilapi.xcertplay.xingrui.dvr.AutoIncidentLocker
 import com.shilapi.xcertplay.xingrui.dvr.DvrLanStreamServer
+import com.shilapi.xcertplay.xingrui.dvr.DvrStorageResolver
 import com.shilapi.xcertplay.xingrui.probe.LiveVehicleSignalsSnapshot
 import com.shilapi.xcertplay.xingrui.trip.ActiveVehicleGuard
 import com.shilapi.xcertplay.xingrui.trip.MaintenanceLedger
@@ -235,9 +236,12 @@ object XingruiCockpitCoordinator {
     @Volatile private var dippedBeamOn: Boolean? = null
     @Volatile private var latestAmbientLux: Float? = null
     @Volatile private var dayNightEvaluated: Boolean = false
+    private val liveSignalsLock = Any()
     @Volatile private var liveSignalsAccum = LiveVehicleSignalsSnapshot()
     @Volatile private var doorSignalObservedFlag: Boolean = false
     @Volatile private var latestSettledTripAvgL100: Float? = null
+    @Volatile private var cachedDvrResolution: DvrStorageResolver.Resolution? = null
+    @Volatile private var cachedLockedIncidentCount: Int = 0
 
     // 通话流无轮询自动超时检测（收到 CarPlay telephony 帧时激活，停止 2.5s 自动恢复空调原风量）
     @Volatile private var telephonyStreamActive = false
@@ -380,18 +384,8 @@ object XingruiCockpitCoordinator {
             )
             vehicleGuard = guard
 
-            val dvrRoot = detectPreferredDvrRoot(ctx)
-            val locker = AutoIncidentLocker(
-                sourceDir = dvrRoot,
-                onEventLocked = {
-                    synchronized(lock) { refreshUiSnapshotLocked() }
-                },
-            )
-            incidentLocker = locker
-            Thread({ indexRecentDvrSegmentsQuietly(dvrRoot, locker) }, "xingrui-dvr-init-index").apply {
-                isDaemon = true
-                start()
-            }
+            // 异步探测记录仪全卷目录并初始化自动锁存（彻底移出主线程同步锁，避免冷启动卡 FAT32 U 盘 I/O）
+            refreshDvrStorageAsync(ctx)
 
             val dim = DimClusterBridge(ctx).also { it.bindReturnHook() }
             clusterBridge = dim
@@ -464,6 +458,7 @@ object XingruiCockpitCoordinator {
                 refreshActive5GhzCredentialsLocked(ctx)
                 refreshUiSnapshotLocked()
             }
+            refreshDvrStorageAsync(ctx)
         }
 
         override fun onEnterStrSleep(reason: String) {
@@ -628,36 +623,44 @@ object XingruiCockpitCoordinator {
     // ==================== 60fps 记录仪局域网秒看服务 ====================
 
     fun startOrGetDvrLanServer(context: Context): Result<String> = runCatching {
-        synchronized(lock) {
+        val appCtx = context.applicationContext
+        val resolved = DvrStorageResolver.resolveAsyncSafe(appCtx)
+        cachedDvrResolution = resolved
+        cachedLockedIncidentCount = resolved.lockedIncidentCount
+        val root = resolved.preferredRoot
+        var lockerToIndex: AutoIncidentLocker? = null
+        val url = synchronized(lock) {
             dvrServer?.let { existing ->
-                if (existing.isAlive) {
-                    val url = existing.galleryUrl()
-                    refreshActive5GhzCredentialsLocked(context.applicationContext)
-                    _uiState.value = _uiState.value.copy(dvrGalleryUrl = url)
-                    return@runCatching url
-                }
                 runCatching { existing.stop() }
                 dvrServer = null
             }
             val boundIp = LanApkPushServer.findPreferredLanIpv4()
                 ?: throw IllegalStateException("未检测到车机 Wi-Fi / 5GHz 热点局域网 IPv4，请先开启无线 CarPlay 或热点")
-            val root = detectPreferredDvrRoot(context.applicationContext)
-            incidentLocker?.let { indexRecentDvrSegmentsQuietly(root, it) }
+            ensureIncidentLockerForRootLocked(root)
+            lockerToIndex = incidentLocker
             val server = DvrLanStreamServer(
                 dvrRootDir = root,
                 boundHost = boundIp,
                 requestedPort = 0,
+                emptyDiagnosticHint = resolved.emptyPageHint,
             )
             server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
             dvrServer = server
-            val url = server.galleryUrl()
-            refreshActive5GhzCredentialsLocked(context.applicationContext)
+            val galleryUrl = server.galleryUrl()
+            refreshActive5GhzCredentialsLocked(appCtx)
             _uiState.value = _uiState.value.copy(
-                dvrGalleryUrl = url,
-                dvrRootSummary = "已挂载记录仪目录（${server.listSafeMediaFiles().size} 个媒体分段）",
+                dvrGalleryUrl = galleryUrl,
+                dvrRootSummary = resolved.summaryForUi,
+                lockedIncidentCount = resolved.lockedIncidentCount,
             )
-            url
+            galleryUrl
         }
+        // 严格置于全局 lock 之外执行分段索引遍历，杜绝慢速 FAT32 U 盘阻塞 VHAL 回调与 STRMODE <=100ms 断电红线
+        val locker = lockerToIndex
+        if (!strSleeping && locker != null && resolved.videoCount > 0) {
+            indexRecentDvrSegmentsQuietly(root, locker)
+        }
+        url
     }
 
     fun stopDvrLanServer() {
@@ -687,7 +690,12 @@ object XingruiCockpitCoordinator {
             val trail = parkingRecorder.snapshotPoints()
             val steps = parkingRecorder.buildWalkBackSteps()
             val timeText = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
-            val photos = captureLatestDvrSnapshotsAsFourWay(detectPreferredDvrRoot(context.applicationContext))
+            val dvrDir = cachedDvrResolution?.preferredRoot
+                ?: DvrStorageResolver.resolveAsyncSafe(context.applicationContext).also {
+                    cachedDvrResolution = it
+                    cachedLockedIncidentCount = it.lockedIncidentCount
+                }.preferredRoot
+            val photos = captureLatestDvrSnapshotsAsFourWay(dvrDir)
             val collageBytes = ParkingGuideExporter.ParkingEvidenceCollageComposer.composeJpeg(
                 garageLabel = garageLabel,
                 bayCode = bayCode,
@@ -779,11 +787,21 @@ object XingruiCockpitCoordinator {
         }
         Thread(
             {
-                val bus = runCatching { VhalEventBus(context.applicationContext) }.getOrNull() ?: return@Thread
+                val appCtx = context.applicationContext
+                val backend = runCatching { AndroidCarPropertyBackend(appCtx) }.getOrNull() ?: return@Thread
+                val bus = runCatching { VhalEventBus(backend) }.getOrNull() ?: run {
+                    runCatching { backend.close() }
+                    return@Thread
+                }
                 val started = runCatching { bus.start() }.getOrDefault(false)
                 if (!started) {
                     runCatching { bus.close() }
                     return@Thread
+                }
+                // 等待 CarService Binder 异步握手完成（上限 1.2s），随后同时完成事件订阅与首帧主动拉取
+                val deadline = System.currentTimeMillis() + 1_200L
+                while (!strSleeping && !backend.isConnected && System.currentTimeMillis() < deadline) {
+                    runCatching { Thread.sleep(50L) }
                 }
                 synchronized(lock) {
                     if (!initialized || strSleeping || VehiclePowerManager.currentState == VehiclePowerManager.PowerState.STR_SLEEP_SHUTDOWN) {
@@ -791,10 +809,10 @@ object XingruiCockpitCoordinator {
                         return@Thread
                     }
                     vhalBus = bus
+                    // 仅对真实高频运动信号启用 CONTINUOUS（移除假桩 0x11600304 避免无效唤醒）
                     val continuousProps = setOf(
                         VHAL_VEHICLE_SPEED,
                         VHAL_ENGINE_RPM,
-                        VHAL_ENGINE_OIL_TEMP,
                         VHAL_PERF_STEERING_ANGLE,
                     )
                     val watched = listOf(
@@ -802,6 +820,8 @@ object XingruiCockpitCoordinator {
                         VHAL_PERF_ODOMETER,
                         VHAL_PERF_STEERING_ANGLE,
                         VHAL_ENGINE_RPM,
+                        LiveVehicleSignalsSnapshot.PROP_COOLANT_OIL_TEMP_VENDOR,
+                        LiveVehicleSignalsSnapshot.PROP_FUEL_PERCENT_VENDOR,
                         VHAL_ENGINE_OIL_TEMP,
                         VHAL_FUEL_LEVEL,
                         VHAL_FUEL_DOOR_OPEN,
@@ -829,6 +849,30 @@ object XingruiCockpitCoordinator {
                         vhalSubscriptions += bus.subscribe(propId, mode) { sample ->
                             onVhalSampleReceived(sample)
                         }
+                    }
+                }
+                // 主动首读核心车况初值（解决 ONCHANGE 属性上车未再次跳变时小组件一直显示 — 的问题）
+                if (backend.isConnected && !strSleeping) {
+                    val initialKeys = listOf(
+                        PropertyKey(LiveVehicleSignalsSnapshot.PROP_FUEL_PERCENT_VENDOR, 0),
+                        PropertyKey(LiveVehicleSignalsSnapshot.PROP_COOLANT_OIL_TEMP_VENDOR, 0),
+                        PropertyKey(LiveVehicleSignalsSnapshot.PROP_BATTERY_12V_RAW, 0),
+                        PropertyKey(LiveVehicleSignalsSnapshot.PROP_TIRE_PRESSURE, LiveVehicleSignalsSnapshot.AREA_TIRE_FL),
+                        PropertyKey(LiveVehicleSignalsSnapshot.PROP_TIRE_PRESSURE, LiveVehicleSignalsSnapshot.AREA_TIRE_FR),
+                        PropertyKey(LiveVehicleSignalsSnapshot.PROP_TIRE_PRESSURE, LiveVehicleSignalsSnapshot.AREA_TIRE_RL),
+                        PropertyKey(LiveVehicleSignalsSnapshot.PROP_TIRE_PRESSURE, LiveVehicleSignalsSnapshot.AREA_TIRE_RR),
+                        PropertyKey(LiveVehicleSignalsSnapshot.PROP_TIRE_TEMP_FL, 0),
+                        PropertyKey(LiveVehicleSignalsSnapshot.PROP_TIRE_TEMP_FR, 0),
+                        PropertyKey(LiveVehicleSignalsSnapshot.PROP_TIRE_TEMP_RL, 0),
+                        PropertyKey(LiveVehicleSignalsSnapshot.PROP_TIRE_TEMP_RR, 0),
+                        PropertyKey(LiveVehicleSignalsSnapshot.PROP_DRIVE_MODE_CANDIDATE, 0),
+                        PropertyKey(VHAL_CURRENT_GEAR, 0),
+                        PropertyKey(VHAL_PERF_ODOMETER, 0),
+                    )
+                    for (key in initialKeys) {
+                        if (strSleeping) break
+                        val snap = runCatching { backend.readRaw(key) }.getOrNull() ?: continue
+                        onVhalSampleReceived(snap)
                     }
                 }
             },
@@ -1240,29 +1284,49 @@ object XingruiCockpitCoordinator {
     }
 
     private fun onVhalSampleReceived(sample: RawPropertySample) {
-        // 实车探针证实：未点火 ACC 通电时动力/燃油/胎温 VHAL 上报 status=3 (STATUS_ERROR 离线旧缓存)，必须拦截防误报
-        if (sample.status != XingruiVehicleActuator.VHAL_STATUS_AVAILABLE) return
+        val propId = sample.key.propertyId
+        // 严格按属性状态白名单放行（允许 0x21408006/0x2140A460..463/0x2140A379 的吉利 st=3，拦截 0x11600703/0x11600307/0x11600304 假桩）
+        if (!LiveVehicleSignalsSnapshot.isAcceptedPropertyStatus(propId, sample.status)) return
         val raw = sample.value ?: return
         val nowMs = System.currentTimeMillis()
-        // 同步更新全局实时车况快照（供导航分屏小卡片与 2x2 车况小组件零延迟消费）
-        liveSignalsAccum = LiveVehicleSignalsSnapshot.applySample(
-            liveSignalsAccum.copy(connected = true, statusNote = "实时同步中"),
-            sample,
-        )
-        when (sample.key.propertyId) {
+        val liveSignalsChanged = synchronized(liveSignalsLock) {
+            val prevSignals = liveSignalsAccum
+            val baseSignals = if (prevSignals.connected) {
+                prevSignals
+            } else {
+                prevSignals.copy(connected = true, statusNote = "实时同步中")
+            }
+            val nextSignals = LiveVehicleSignalsSnapshot.applySample(baseSignals, sample)
+            val changed = (nextSignals !== baseSignals) || !prevSignals.connected
+            if (changed) {
+                liveSignalsAccum = nextSignals
+            }
+            changed
+        }
+
+        when (propId) {
             VHAL_OUTSIDE_TEMP -> {
+                // 仅当 st==0 真实可用时才可到达此处
                 val outsideC = (raw as? Number)?.toFloat() ?: return
                 if (outsideC in -45f..75f) {
                     climateController?.onOutsideTempUpdated(outsideC)
-                    synchronized(lock) { refreshUiSnapshotLocked() }
                 }
             }
             VHAL_WINDSHIELD_WIPERS_STATE -> {
                 val wiperRaw = (raw as? Number)?.toInt() ?: 0
                 climateController?.onRainLevelChanged(mapVhalWiperStateToRainLevel(wiperRaw))
             }
-            LiveVehicleSignalsSnapshot.PROP_TIRE_PRESSURE -> {
-                synchronized(lock) { refreshUiSnapshotLocked() }
+            LiveVehicleSignalsSnapshot.PROP_FUEL_PERCENT_VENDOR -> {
+                val pct = (raw as? Number)?.toInt()?.takeIf { it in 0..100 } ?: return
+                latestFuelLiters = (pct / 100.0) * LiveVehicleSignalsSnapshot.XINGRUI_TANK_CAPACITY_LITERS.toDouble()
+                pushClusterTelemetryQuietly()
+            }
+            LiveVehicleSignalsSnapshot.PROP_COOLANT_OIL_TEMP_VENDOR -> {
+                val oil = LiveVehicleSignalsSnapshot.decodeVendorEngineTempCelsius(raw) ?: return
+                latestOilTempC = oil
+                climateController?.onEngineOilTempUpdated(oil)
+                pushClusterTelemetryQuietly()
+                synchronized(lock) { evaluateGuardAndPublishLocked(nowMs) }
             }
             LiveVehicleSignalsSnapshot.PROP_DRIVE_MODE_CANDIDATE -> {
                 val rawMode = (raw as? Number)?.toInt() ?: return
@@ -1429,36 +1493,59 @@ object XingruiCockpitCoordinator {
                 }
             }
             LiveVehicleSignalsSnapshot.PROP_BATTERY_12V_RAW -> {
-                latestBatteryRaw = (raw as? Number)?.toInt()
-                pushClusterTelemetryQuietly()
-                synchronized(lock) { evaluateGuardAndPublishLocked(nowMs) }
+                val validRaw = (raw as? Number)?.toInt()?.takeIf { it in 85..165 }
+                if (validRaw != null) {
+                    latestBatteryRaw = validRaw
+                    pushClusterTelemetryQuietly()
+                    synchronized(lock) { evaluateGuardAndPublishLocked(nowMs) }
+                }
             }
             LiveVehicleSignalsSnapshot.PROP_TIRE_TEMP_FL -> {
-                latestTireFlC = LiveVehicleSignalsSnapshot.decodeTireTempCelsius(raw)
-                synchronized(lock) { evaluateGuardAndPublishLocked(nowMs) }
+                val decoded = LiveVehicleSignalsSnapshot.decodeTireTempCelsius(raw)
+                if (decoded != null) {
+                    latestTireFlC = decoded
+                    synchronized(lock) { evaluateGuardAndPublishLocked(nowMs) }
+                }
             }
             LiveVehicleSignalsSnapshot.PROP_TIRE_TEMP_FR -> {
-                latestTireFrC = LiveVehicleSignalsSnapshot.decodeTireTempCelsius(raw)
-                synchronized(lock) { evaluateGuardAndPublishLocked(nowMs) }
+                val decoded = LiveVehicleSignalsSnapshot.decodeTireTempCelsius(raw)
+                if (decoded != null) {
+                    latestTireFrC = decoded
+                    synchronized(lock) { evaluateGuardAndPublishLocked(nowMs) }
+                }
             }
             LiveVehicleSignalsSnapshot.PROP_TIRE_TEMP_RL -> {
-                latestTireRlC = LiveVehicleSignalsSnapshot.decodeTireTempCelsius(raw)
-                synchronized(lock) { evaluateGuardAndPublishLocked(nowMs) }
+                val decoded = LiveVehicleSignalsSnapshot.decodeTireTempCelsius(raw)
+                if (decoded != null) {
+                    latestTireRlC = decoded
+                    synchronized(lock) { evaluateGuardAndPublishLocked(nowMs) }
+                }
             }
             LiveVehicleSignalsSnapshot.PROP_TIRE_TEMP_RR -> {
-                latestTireRrC = LiveVehicleSignalsSnapshot.decodeTireTempCelsius(raw)
-                synchronized(lock) { evaluateGuardAndPublishLocked(nowMs) }
+                val decoded = LiveVehicleSignalsSnapshot.decodeTireTempCelsius(raw)
+                if (decoded != null) {
+                    latestTireRrC = decoded
+                    synchronized(lock) { evaluateGuardAndPublishLocked(nowMs) }
+                }
             }
+        }
+        if (liveSignalsChanged) {
+            synchronized(lock) { refreshUiSnapshotLocked() }
         }
     }
 
     private fun triggerIncidentDynamicsWithSegmentRefresh(sample: AutoIncidentLocker.DrivingDynamicsSample) {
         val locker = incidentLocker ?: return
         val ctx = appContext
+        val cachedRoot = cachedDvrResolution?.preferredRoot
         if (ctx != null) {
             Thread(
                 {
-                    indexRecentDvrSegmentsQuietly(detectPreferredDvrRoot(ctx), locker)
+                    val root = cachedRoot ?: DvrStorageResolver.resolveAsyncSafe(ctx).also {
+                        cachedDvrResolution = it
+                        cachedLockedIncidentCount = it.lockedIncidentCount
+                    }.preferredRoot
+                    indexRecentDvrSegmentsQuietly(root, locker)
                     locker.onDynamicsSample(sample)
                 },
                 "xingrui-dvr-incident-check",
@@ -1709,12 +1796,7 @@ object XingruiCockpitCoordinator {
     private fun refreshUiSnapshotLocked() {
         val dsp = boomEngine
         val cur = _uiState.value
-        val lockedCount = runCatching {
-            val root = appContext?.let { detectPreferredDvrRoot(it) }
-            val dir = root?.let { File(it, AutoIncidentLocker.LOCKED_DIR_NAME) }
-            dir?.listFiles()?.count { it.isDirectory || it.isFile } ?: 0
-        }.getOrDefault(0)
-
+        val dvrRes = cachedDvrResolution
         val isDemo = com.shilapi.xcertplay.xingrui.debug.XingruiEmulatorDetector.isRunningOnDesktopEmulator() &&
             !liveSignalsAccum.connected
         val anyDoorOpen = driverDoorOpen || passengerDoorOpen || rearLeftDoorOpen || rearRightDoorOpen || trunkOpen
@@ -1733,8 +1815,9 @@ object XingruiCockpitCoordinator {
             reverseDuckEnabled = audioCoordinator?.reverseDuckEnabled ?: cur.reverseDuckEnabled,
             callFanReduceEnabled = audioCoordinator?.callFanReduceEnabled ?: cur.callFanReduceEnabled,
             dvrGalleryUrl = dvrServer?.takeIf { it.isAlive }?.galleryUrl(),
+            dvrRootSummary = dvrRes?.summaryForUi ?: cur.dvrRootSummary,
             parkingGuideUrl = parkingServer?.takeIf { it.isAlive }?.guideUrl(),
-            lockedIncidentCount = lockedCount,
+            lockedIncidentCount = cachedLockedIncidentCount,
             liveSignals = liveSignalsAccum,
             isEmulatorDemo = isDemo,
             isMediaAudioPlaying = mediaAudioActive,
@@ -1744,21 +1827,47 @@ object XingruiCockpitCoordinator {
         )
     }
 
-    private fun detectPreferredDvrRoot(context: Context): File {
-        val candidates = mutableListOf<File>()
-        VehicleProbeExporter.detectWritableUsbDir(context)?.let { usb ->
-            candidates += File(usb, "DCIM")
-            candidates += File(usb, "XingruiDVR")
+    private fun ensureIncidentLockerForRootLocked(dvrRoot: File) {
+        val current = incidentLocker
+        if (current != null && current.sourceDir == dvrRoot) return
+        runCatching { current?.close() }
+        incidentLocker = AutoIncidentLocker(
+            sourceDir = dvrRoot,
+            onEventLocked = {
+                val count = runCatching {
+                    File(dvrRoot, AutoIncidentLocker.LOCKED_DIR_NAME)
+                        .listFiles()?.count { !it.name.startsWith(".") && (it.isFile || it.isDirectory) } ?: 0
+                }.getOrDefault(cachedLockedIncidentCount + 1)
+                cachedLockedIncidentCount = count
+                synchronized(lock) { refreshUiSnapshotLocked() }
+            },
+        )
+    }
+
+    private fun refreshDvrStorageAsync(context: Context) {
+        val appCtx = context.applicationContext
+        Thread(
+            {
+                if (strSleeping) return@Thread
+                val resolved = runCatching { DvrStorageResolver.resolveAsyncSafe(appCtx) }.getOrNull() ?: return@Thread
+                cachedDvrResolution = resolved
+                cachedLockedIncidentCount = resolved.lockedIncidentCount
+                val locker: AutoIncidentLocker?
+                synchronized(lock) {
+                    if (strSleeping) return@Thread
+                    ensureIncidentLockerForRootLocked(resolved.preferredRoot)
+                    locker = incidentLocker
+                    refreshUiSnapshotLocked()
+                }
+                if (locker != null && resolved.videoCount > 0) {
+                    indexRecentDvrSegmentsQuietly(resolved.preferredRoot, locker)
+                }
+            },
+            "xingrui-dvr-async-resolve",
+        ).apply {
+            isDaemon = true
+            start()
         }
-        @Suppress("DEPRECATION")
-        val extRoot = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
-        if (extRoot != null) {
-            candidates += File(extRoot, "DCIM")
-            candidates += File(extRoot, "DVR")
-        }
-        val existingWithMedia = candidates.firstOrNull { it.exists() && it.isDirectory && it.canRead() }
-        if (existingWithMedia != null) return existingWithMedia
-        return File(context.filesDir, "xingrui_dvr").apply { mkdirs() }
     }
 
     private fun captureLatestDvrSnapshotsAsFourWay(dvrRoot: File): ParkingGuideExporter.FourWayEvidencePhotos {
