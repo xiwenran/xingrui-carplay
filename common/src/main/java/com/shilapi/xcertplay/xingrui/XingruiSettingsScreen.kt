@@ -102,6 +102,8 @@ data class XingruiSettingsState(
     val liveSignals: LiveVehicleSignalsSnapshot,
     val driveModeCaptureStatus: String,
     val driveModeSnapshotCount: Int,
+    val burstCaptureRunning: Boolean = false,
+    val burstCaptureStatus: String = "未抓取（点按钮后 10 秒内切去原车操作即可自动录下跳变与日志）",
     val latestCapturedKeyText: String,
     val memoryLogKb: Int,
     val exportStatusText: String,
@@ -146,6 +148,8 @@ data class XingruiSettingsActions(
     val onRefreshLiveSignals: () -> Unit,
     val onCaptureDriveModeStep: (String) -> Unit,
     val onClearDriveModeCapture: () -> Unit,
+    val onStartBurstCapture360: () -> Unit = {},
+    val onStartBurstCaptureDriveMode: () -> Unit = {},
     val onExportProbe: () -> Unit,
     val onOneClickRestoreExit: (pauseAutoStart: Boolean) -> Unit,
     val onOpenAdvancedUpstreamSettings: () -> Unit,
@@ -1096,7 +1100,15 @@ private fun SettingsCameraDvrPane(
     SettingsGroupCard(tokens = tokens) {
         IosInfoSummaryRow(
             title = "原车 360 全景环视说明",
-            summary = "25 款星瑞 360 由底层 mtkfastavm 硬件服务直驱（无独立 Android 应用），请直接使用方向盘 * 键、原车底栏或挂 R 档唤起。",
+            summary = "25 款星瑞 360 由底层 mtkfastavm 硬件服务直驱（挂 R 档、打低速转向灯或点原车底栏 360 自动弹起，不冲突）。",
+            tokens = tokens,
+        )
+        SettingsHairline(tokens)
+        IosSettingActionRow(
+            title = "10 秒抓取原厂 360 触发信号（免连电脑）",
+            statusText = state.burstCaptureStatus,
+            actionLabel = if (state.burstCaptureRunning) "抓取中…" else "开始 10 秒抓 360",
+            onClick = actions.onStartBurstCapture360,
             tokens = tokens,
         )
         SettingsHairline(tokens)
@@ -1251,7 +1263,7 @@ private fun SettingsSoftwareUpdatePane(
         }
     }
 
-    PaneSectionTitle("着车 4 档驾驶模式标定与硬件诊断", tokens)
+    PaneSectionTitle("10 秒实车信号抓手（360 / 驾驶模式）与硬件诊断", tokens)
     SettingsGroupCard(tokens = tokens) {
         Column(
             modifier = Modifier
@@ -1260,9 +1272,35 @@ private fun SettingsSoftwareUpdatePane(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                text = "着车态驾驶模式枚举采样（已采 ${state.driveModeSnapshotCount} 档）：${state.driveModeCaptureStatus}",
+                text = "10 秒四通道实时抓手：${state.burstCaptureStatus}",
                 color = tokens.inkPrimary,
-                fontSize = 21.sp,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                SmallPillButton(
+                    label = if (state.burstCaptureRunning) "抓取中…" else "10 秒抓 360 触发",
+                    onClick = actions.onStartBurstCapture360,
+                    tokens = tokens,
+                )
+                SmallPillButton(
+                    label = if (state.burstCaptureRunning) "抓取中…" else "10 秒抓驾驶模式 4 档",
+                    onClick = actions.onStartBurstCaptureDriveMode,
+                    tokens = tokens,
+                )
+            }
+        }
+        SettingsHairline(tokens)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp, vertical = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "着车态分步驾驶模式采样（已采 ${state.driveModeSnapshotCount} 档）：${state.driveModeCaptureStatus}",
+                color = tokens.inkPrimary,
+                fontSize = 20.sp,
                 fontWeight = FontWeight.SemiBold,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {

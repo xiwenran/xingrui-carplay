@@ -221,6 +221,7 @@ import com.shilapi.xcertplay.xingrui.core.VehiclePowerManager
 import com.shilapi.xcertplay.xingrui.probe.KeyEventProbeRecorder
 import com.shilapi.xcertplay.xingrui.probe.LiveVehicleSignalsMonitor
 import com.shilapi.xcertplay.xingrui.probe.LiveVehicleSignalsSnapshot
+import com.shilapi.xcertplay.xingrui.probe.SignalBurstRecorder
 import com.shilapi.xcertplay.xingrui.trip.DynamicIslandBanner
 import com.shilapi.xcertplay.xingrui.update.LanApkInstaller
 import com.shilapi.xcertplay.xingrui.update.LanApkPushController
@@ -680,6 +681,8 @@ class CarPlayHostActivity : ComponentActivity() {
     private var xingruiLanInstalling by mutableStateOf(false)
     private var xingruiDriveModeStatus by mutableStateOf("")
     private var xingruiDriveModeCount by mutableStateOf(0)
+    private var xingruiBurstRunning by mutableStateOf(false)
+    private var xingruiBurstStatus by mutableStateOf("未抓取（点按钮后 10 秒内切去原车操作，结束后点「导出报告」写入 U 盘）")
     private var xingruiLatestKeyText by mutableStateOf(KeyEventProbeRecorder.latestSummary())
     private var xingruiShowHomeExitDialog by mutableStateOf(false)
     private var xingruiExportStatus by mutableStateOf("")
@@ -4139,6 +4142,42 @@ class CarPlayHostActivity : ComponentActivity() {
         }
     }
 
+    private fun startSignalBurstCapture(mode: SignalBurstRecorder.TargetMode) {
+        if (xingruiBurstRunning || SignalBurstRecorder.isRunning()) {
+            Toast.makeText(this, "10 秒信号抓手正在运行中，请稍候完成", Toast.LENGTH_SHORT).show()
+            return
+        }
+        xingruiBurstRunning = true
+        xingruiBurstStatus = "抓取「${mode.label}」倒计时 10s：${mode.userGuide}"
+        Toast.makeText(this, "已开始 10 秒录制：${mode.userGuide}", Toast.LENGTH_LONG).show()
+        lifecycleScope.launch(Dispatchers.IO) {
+            val res = SignalBurstRecorder.runBurstCapture(
+                context = this@CarPlayHostActivity,
+                mode = mode,
+                onTickRemainingSec = { remSec ->
+                    runOnUiThread {
+                        if (remSec > 0) {
+                            xingruiBurstStatus = "抓取「${mode.label}」剩余 ${remSec}s：${mode.userGuide}"
+                        } else {
+                            xingruiBurstStatus = "正在汇总 10 秒跳变与系统日志…"
+                        }
+                    }
+                },
+            )
+            withContext(Dispatchers.Main) {
+                xingruiBurstRunning = false
+                res.onSuccess { report ->
+                    xingruiBurstStatus = report.shortSummary()
+                    Toast.makeText(this@CarPlayHostActivity, report.shortSummary(), Toast.LENGTH_LONG).show()
+                }.onFailure { err ->
+                    val msg = "抓取失败：${LogSanitizer.sanitize(err.message)}"
+                    xingruiBurstStatus = msg
+                    Toast.makeText(this@CarPlayHostActivity, msg, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
     private fun startDvrQrWithToast() {
         lifecycleScope.launch(Dispatchers.IO) {
             val res = XingruiCockpitCoordinator.startOrGetDvrLanServer(this@CarPlayHostActivity)
@@ -4293,6 +4332,8 @@ class CarPlayHostActivity : ComponentActivity() {
             liveSignals = xingruiLiveSignals,
             driveModeCaptureStatus = xingruiDriveModeStatus,
             driveModeSnapshotCount = xingruiDriveModeCount,
+            burstCaptureRunning = xingruiBurstRunning,
+            burstCaptureStatus = xingruiBurstStatus,
             latestCapturedKeyText = xingruiLatestKeyText,
             memoryLogKb = (sessionLog.bufferedBytes() + 1023) / 1024,
             exportStatusText = xingruiExportStatus,
@@ -4534,8 +4575,16 @@ class CarPlayHostActivity : ComponentActivity() {
             },
             onClearDriveModeCapture = {
                 VehicleProbeExporter.driveModeCaptureSession.clear()
+                SignalBurstRecorder.clearReports()
                 xingruiDriveModeCount = 0
                 xingruiDriveModeStatus = "已清空跳变快照"
+                xingruiBurstStatus = "已清空 10 秒抓手记录"
+            },
+            onStartBurstCapture360 = {
+                startSignalBurstCapture(SignalBurstRecorder.TargetMode.AVM_360)
+            },
+            onStartBurstCaptureDriveMode = {
+                startSignalBurstCapture(SignalBurstRecorder.TargetMode.DRIVE_MODE)
             },
             onExportProbe = {
                 if (needsStoragePermissions()) {

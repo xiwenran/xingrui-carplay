@@ -18,6 +18,7 @@ import com.shilapi.xcertplay.xingrui.core.LogSanitizer
 import com.shilapi.xcertplay.xingrui.probe.DriveModeCaptureSession
 import com.shilapi.xcertplay.xingrui.probe.E02HardwareProbe
 import com.shilapi.xcertplay.xingrui.probe.KeyEventProbeRecorder
+import com.shilapi.xcertplay.xingrui.probe.SignalBurstRecorder
 import com.shilapi.xcertplay.xingrui.vhal.SignalRegistry
 import java.io.File
 import java.io.FileOutputStream
@@ -515,6 +516,10 @@ object VehicleProbeExporter {
 
         appendLine("[8. 驾驶模式枚举 & 座椅/后视镜坐标跳变捕获]")
         appendLine(driveModeCaptureSession.formatReport())
+        appendLine()
+
+        appendLine("[8.5. 10 秒原厂 360 触发 & 驾驶模式四通道实时信号抓手]")
+        appendLine(SignalBurstRecorder.formatAllReports())
         appendLine()
 
         appendLine("[9. 方向盘 KeyEvent 与亿咖通方控广播捕手记录]")
