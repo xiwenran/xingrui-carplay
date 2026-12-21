@@ -46,4 +46,26 @@ class CarPlayViewAreasTest {
         assertEquals(10, areas.areas[0].safeArea?.left)
         assertEquals(10, areas.areas[1].safeArea?.top)
     }
+
+    @Test fun declaresSameResolutionSplitCardSafeAreaAlongsideFullscreenMap() {
+        val areas = CarPlayViewAreas.build(
+            currentWidth = 1920,
+            currentHeight = 968,
+            savedSizes = emptyList(),
+            scaleTenths = 10,
+            extraSplitRightInsetPx = 624,
+        ) { _, _ -> null }
+        assertEquals(2, areas.size)
+        assertEquals(0, areas.indexFor(1920, 968))
+        assertEquals(1, areas.splitViewAreaIndex)
+        assertEquals(0, areas.areas[0].safeArea?.right ?: 0)
+        assertEquals(624, areas.areas[1].safeArea?.right)
+        assertEquals(1920, areas.areas[1].widthPixels)
+        assertEquals(968, areas.areas[1].heightPixels)
+        // 同分辨率双 safeArea 下，indicesFor 同时包含全屏 0 与分屏 1，preferredIndexFor 按 preferSplit 精确分流
+        assertEquals(listOf(0, 1), areas.indicesFor(1920, 968))
+        assertEquals(0, areas.preferredIndexFor(1920, 968, preferSplit = false))
+        assertEquals(1, areas.preferredIndexFor(1920, 968, preferSplit = true))
+        assertNull(areas.preferredIndexFor(1280, 720, preferSplit = true))
+    }
 }

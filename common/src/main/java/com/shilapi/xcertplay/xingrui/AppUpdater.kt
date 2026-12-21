@@ -24,9 +24,8 @@ import java.security.MessageDigest
 import java.util.Locale
 
 /**
- * 纯标准库国内高速加速 + SHA-256 双保险免 U 盘自更新器（零新增依赖）：
- * 1) 优先直连官方 GitHub API / CDN（3.5s 连接/读取快速超时），国内车机 4G 超时或网络失败后按序回退
- *    受控 HTTPS:443 Release 加速镜像白名单（ghfast.top / mirror.ghproxy.com）；
+ * 纯标准库官方 GitHub HTTPS:443 + SHA-256 双保险免 U 盘自更新器（零新增依赖）：
+ * 1) 严格锁定官方 GitHub API / CDN HTTPS:443 白名单，彻底禁用任何第三方代理镜像（无直连条件改走车机 5GHz 局域网秒推升级）；
  * 2) 禁止 URL 内嵌凭据、非 443 端口、明文 HTTP、路径穿越与 IP 字面量，连接前强制 DNS 解析真实公网 IP 防 SSRF，
  *    手动跟随 HTTP 重定向并逐跳复验白名单与公网 IP；
  * 3) 强制获取 64 位 SHA-256 摘要，下载落盘（fsync）后 100% 常量时间比对 SHA-256 并核验 APK 包名一致，
@@ -42,21 +41,17 @@ object AppUpdater {
     private const val MAX_CHECKSUM_TEXT_BYTES = 256 * 1024
     private const val MIN_APK_BYTES = 100 * 1024L
 
-    internal const val DIRECT_CONNECT_TIMEOUT_MS = 3_500
-    internal const val DIRECT_READ_TIMEOUT_MS = 3_500
-    internal const val MIRROR_CONNECT_TIMEOUT_MS = 6_000
-    internal const val MIRROR_TEXT_READ_TIMEOUT_MS = 10_000
-    internal const val MIRROR_DOWNLOAD_READ_TIMEOUT_MS = 30_000
+    internal const val DIRECT_CONNECT_TIMEOUT_MS = 10_000
+    internal const val DIRECT_READ_TIMEOUT_MS = 12_000
+    internal const val DIRECT_DOWNLOAD_READ_TIMEOUT_MS = 30_000
 
     private val ALLOWED_CDN_HOSTS = setOf(
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com",
     )
 
-    internal val ALLOWED_MIRROR_HOSTS = listOf(
-        "ghfast.top",
-        "mirror.ghproxy.com",
-    )
+    // 严格遵守 AGENTS.md 安全红线 4：在线更新仅走官方 GitHub https:443 域名白名单，彻底禁用任何第三方代理镜像
+    internal val ALLOWED_MIRROR_HOSTS: List<String> = emptyList()
 
     private val HEX_64_REGEX = Regex("^[0-9a-f]{64}$")
     private val BODY_SHA256_REGEX = Regex("(?i)(?:sha-?256|checksum)\\s*[:=]?\\s*([0-9a-f]{64})")
@@ -358,7 +353,7 @@ object AppUpdater {
     }
 
     /**
-     * 构造「官方直连（3.5s 快速超时） -> 受控 HTTPS:443 加速镜像白名单」按序回退候选链。
+     * 构造官方 GitHub HTTPS:443 唯一信任根直连候选（严格禁用第三方代理镜像，无公网直连环境改走车机 5GHz 局域网秒推升级）。
      */
     internal fun buildCandidateUrls(
         officialUrl: String,
@@ -366,38 +361,14 @@ object AppUpdater {
     ): List<FetchCandidate> {
         check(isAllowedUpdateUrl(officialUrl)) { "仅允许官方 GitHub 仓库更新地址" }
         val normalized = officialUrl.trim()
-        val list = ArrayList<FetchCandidate>(1 + ALLOWED_MIRROR_HOSTS.size)
-        list.add(
+        return listOf(
             FetchCandidate(
                 url = normalized,
                 isMirror = false,
                 connectTimeoutMs = DIRECT_CONNECT_TIMEOUT_MS,
-                readTimeoutMs = DIRECT_READ_TIMEOUT_MS,
+                readTimeoutMs = if (forBinaryDownload) DIRECT_DOWNLOAD_READ_TIMEOUT_MS else DIRECT_READ_TIMEOUT_MS,
             ),
         )
-        val uri = URI(normalized)
-        val host = uri.host?.lowercase(Locale.US)
-        if (host == "github.com" || host == "api.github.com") {
-            val mirrorReadTimeout = if (forBinaryDownload) {
-                MIRROR_DOWNLOAD_READ_TIMEOUT_MS
-            } else {
-                MIRROR_TEXT_READ_TIMEOUT_MS
-            }
-            for (mirrorHost in ALLOWED_MIRROR_HOSTS) {
-                val mirrorUrl = "https://$mirrorHost/$normalized"
-                if (isAllowedMirrorUrl(mirrorUrl)) {
-                    list.add(
-                        FetchCandidate(
-                            url = mirrorUrl,
-                            isMirror = true,
-                            connectTimeoutMs = MIRROR_CONNECT_TIMEOUT_MS,
-                            readTimeoutMs = mirrorReadTimeout,
-                        ),
-                    )
-                }
-            }
-        }
-        return list
     }
 
     internal fun fetchOfficialTrustedText(
@@ -725,19 +696,9 @@ object AppUpdater {
     }
 
     /**
-     * 严格校验受控 HTTPS:443 国内加速镜像白名单 URL：
-     * 1) 外层必须是 https:443、无内嵌凭据、无路径穿越、主机名属于 ALLOWED_MIRROR_HOSTS；
-     * 2) 路径内嵌目标地址必须且仅能指向本仓库官方 GitHub 地址（再次通过 isAllowedUpdateUrl 校验）。
+     * 第三方代理镜像一律拦截（仅允许官方 GitHub https:443 白名单）。
      */
-    internal fun isAllowedMirrorUrl(rawUrl: String): Boolean {
-        val uri = parseSafeHttps443Uri(rawUrl) ?: return false
-        val host = uri.host?.lowercase(Locale.US) ?: return false
-        if (host !in ALLOWED_MIRROR_HOSTS) return false
-        val rawPath = uri.rawPath ?: return false
-        if (!rawPath.startsWith("/https://")) return false
-        val embeddedTarget = rawPath.removePrefix("/") + (uri.rawQuery?.let { "?$it" } ?: "")
-        return isAllowedUpdateUrl(embeddedTarget)
-    }
+    internal fun isAllowedMirrorUrl(@Suppress("UNUSED_PARAMETER") rawUrl: String): Boolean = false
 
     internal fun isAllowedFetchUrl(rawUrl: String, allowMirrors: Boolean): Boolean {
         return isAllowedUpdateUrl(rawUrl) || (allowMirrors && isAllowedMirrorUrl(rawUrl))

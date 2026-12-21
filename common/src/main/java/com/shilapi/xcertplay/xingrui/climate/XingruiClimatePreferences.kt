@@ -59,6 +59,11 @@ class SharedPreferencesClimateStore(context: Context) : ClimatePreferencesStore 
                 KEY_NIGHT_EYE_SHIELD_DIM_PERCENT,
                 ClimatePreferences.DEFAULT_NIGHT_SHIELD_DIM_PERCENT,
             ),
+            autoBrightnessEnabled = sharedPrefs.getBoolean(KEY_AUTO_BRIGHTNESS_ENABLED, true),
+            screenBrightnessPercent = sharedPrefs.getInt(
+                KEY_SCREEN_BRIGHTNESS_PERCENT,
+                ClimatePreferences.DEFAULT_SCREEN_BRIGHTNESS_PERCENT,
+            ),
         ).normalized()
     }
 
@@ -79,6 +84,8 @@ class SharedPreferencesClimateStore(context: Context) : ClimatePreferencesStore 
             .putBoolean(KEY_HOMETOWN_ODOR_LOCK_RECIRC, norm.hometownOdorLockRecircInPark)
             .putBoolean(KEY_NIGHT_EYE_SHIELD_ENABLED, norm.nightEyeShieldEnabled)
             .putInt(KEY_NIGHT_EYE_SHIELD_DIM_PERCENT, norm.nightEyeShieldDimPercent)
+            .putBoolean(KEY_AUTO_BRIGHTNESS_ENABLED, norm.autoBrightnessEnabled)
+            .putInt(KEY_SCREEN_BRIGHTNESS_PERCENT, norm.screenBrightnessPercent)
             .apply()
     }
 
@@ -98,5 +105,7 @@ class SharedPreferencesClimateStore(context: Context) : ClimatePreferencesStore 
         private const val KEY_HOMETOWN_ODOR_LOCK_RECIRC = "hometown_odor_lock_recirc"
         private const val KEY_NIGHT_EYE_SHIELD_ENABLED = "night_eye_shield_enabled"
         private const val KEY_NIGHT_EYE_SHIELD_DIM_PERCENT = "night_eye_shield_dim_percent"
+        private const val KEY_AUTO_BRIGHTNESS_ENABLED = "auto_brightness_enabled"
+        private const val KEY_SCREEN_BRIGHTNESS_PERCENT = "screen_brightness_percent"
     }
 }

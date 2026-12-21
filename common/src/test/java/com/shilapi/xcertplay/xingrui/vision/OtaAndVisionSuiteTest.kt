@@ -20,23 +20,19 @@ import kotlin.math.tan
 
 class OtaAndVisionSuiteTest {
 
-    // ==================== 1. 国内高速加速镜像回退 + SHA-256 拦截 + SSRF 防护 ====================
+    // ==================== 1. 官方 GitHub HTTPS:443 唯一白名单 + 禁用第三方镜像 + SHA-256 拦截 + SSRF 防护 ====================
 
     @Test
-    fun appUpdaterDirectTimeoutFallsBackToOrderedMirrorAllowlist() {
+    fun appUpdaterEnforcesOfficialGithubDirectOnlyWithoutThirdPartyMirrors() {
         val officialApi = "https://api.github.com/repos/xiwenran/xingrui-carplay/releases/latest"
         val candidates = AppUpdater.buildCandidateUrls(officialApi, forBinaryDownload = false)
 
-        assertEquals(3, candidates.size)
+        assertEquals(1, candidates.size)
         assertEquals(officialApi, candidates[0].url)
         assertFalse(candidates[0].isMirror)
-        assertEquals(3_500, candidates[0].connectTimeoutMs)
-        assertEquals(3_500, candidates[0].readTimeoutMs)
-
-        assertEquals("https://ghfast.top/$officialApi", candidates[1].url)
-        assertTrue(candidates[1].isMirror)
-        assertEquals("https://mirror.ghproxy.com/$officialApi", candidates[2].url)
-        assertTrue(candidates[2].isMirror)
+        assertEquals(10_000, candidates[0].connectTimeoutMs)
+        assertEquals(12_000, candidates[0].readTimeoutMs)
+        assertTrue(AppUpdater.ALLOWED_MIRROR_HOSTS.isEmpty())
 
         val attempts = mutableListOf<String>()
         val body = AppUpdater.fetchTextWithMirrorFallback(
@@ -44,21 +40,11 @@ class OtaAndVisionSuiteTest {
             accept = "application/vnd.github+json",
         ) { candidate ->
             attempts.add(candidate.url)
-            if (attempts.size < 3) {
-                throw SocketTimeoutException("connect timed out after 3500ms")
-            }
-            "{\"tag_name\":\"v0.2.0\"}"
+            "{\"tag_name\":\"v0.2.1\"}"
         }
 
-        assertEquals("{\"tag_name\":\"v0.2.0\"}", body)
-        assertEquals(
-            listOf(
-                officialApi,
-                "https://ghfast.top/$officialApi",
-                "https://mirror.ghproxy.com/$officialApi",
-            ),
-            attempts,
-        )
+        assertEquals("{\"tag_name\":\"v0.2.1\"}", body)
+        assertEquals(listOf(officialApi), attempts)
     }
 
     @Test
@@ -68,21 +54,12 @@ class OtaAndVisionSuiteTest {
         val mirror2 = "https://mirror.ghproxy.com/$officialApk"
         val cdnTarget = "https://objects.githubusercontent.com/github-production-release-asset/999"
 
-        // 官方白名单仍拒绝镜像，镜像白名单仅放行受控镜像+本仓库路径
+        // 仅放行官方 GitHub 域名白名单，所有第三方代理镜像（ghfast.top / mirror.ghproxy.com / gh-proxy.com）一律拒绝
         assertTrue(AppUpdater.isAllowedUpdateUrl(officialApk))
         assertFalse(AppUpdater.isAllowedUpdateUrl(mirror1))
-        assertTrue(AppUpdater.isAllowedMirrorUrl(mirror1))
-        assertTrue(AppUpdater.isAllowedMirrorUrl(mirror2))
-
-        // 禁止任意镜像与跨仓代理、非 443、明文 HTTP、内嵌凭据、路径穿越
+        assertFalse(AppUpdater.isAllowedMirrorUrl(mirror1))
+        assertFalse(AppUpdater.isAllowedMirrorUrl(mirror2))
         assertFalse(AppUpdater.isAllowedMirrorUrl("https://gh-proxy.com/$officialApk"))
-        assertFalse(AppUpdater.isAllowedMirrorUrl("https://ghfast.top/https://github.com/evil/repo/releases/download/v1/a.apk"))
-        assertFalse(AppUpdater.isAllowedMirrorUrl("https://ghfast.top:8443/$officialApk"))
-        assertFalse(AppUpdater.isAllowedMirrorUrl("http://ghfast.top/$officialApk"))
-        val credMirrorUrl = "https://" + "usr:pwd" + "@" + "ghfast.top/$officialApk"
-        assertFalse(AppUpdater.isAllowedMirrorUrl(credMirrorUrl))
-        assertFalse(AppUpdater.isAllowedMirrorUrl("https://ghfast.top/https://github.com/xiwenran/xingrui-carplay/../evil/a.apk"))
-        assertFalse(AppUpdater.isAllowedMirrorUrl("https://ghfast.top/https://github.com/xiwenran/xingrui-carplay/%2e%2e/evil/a.apk"))
         assertFalse(AppUpdater.isAllowedUpdateUrl("https://github.com/xiwenran/xingrui-carplay/%2E%2E/evil/releases/download/v1/a.apk"))
         assertFalse(AppUpdater.isAllowedUpdateUrl("https://github.com/xiwenran/xingrui-carplay/releases%2f..%2fevil/a.apk"))
 
@@ -91,11 +68,11 @@ class OtaAndVisionSuiteTest {
         val loopbackResolver: (String) -> Array<InetAddress> = { arrayOf(InetAddress.getByName("127.0.0.1")) }
         val ulaResolver: (String) -> Array<InetAddress> = { arrayOf(InetAddress.getByName("fc00::1")) }
 
-        // 合法两跳：受控镜像 -> 官方 CDN（均解析为公网 IP）
+        // 合法两跳：官方 GitHub -> 官方 CDN（均解析为公网 IP）
         var hopCount = 0
         val finalUrl = AppUpdater.resolveValidatedRedirectChain(
-            initialUrl = mirror1,
-            allowMirrors = true,
+            initialUrl = officialApk,
+            allowMirrors = false,
             resolver = publicResolver,
         ) {
             hopCount++
@@ -107,11 +84,22 @@ class OtaAndVisionSuiteTest {
         }
         assertEquals(cdnTarget, finalUrl)
 
-        // 重定向到非白名单域名必须拦截
+        // 起始地址为第三方镜像必须拦截
         assertThrowsSecurity {
             AppUpdater.resolveValidatedRedirectChain(
                 initialUrl = mirror1,
                 allowMirrors = true,
+                resolver = publicResolver,
+            ) {
+                AppUpdater.RedirectHopOutcome(statusCode = 200)
+            }
+        }
+
+        // 重定向到非白名单域名必须拦截
+        assertThrowsSecurity {
+            AppUpdater.resolveValidatedRedirectChain(
+                initialUrl = officialApk,
+                allowMirrors = false,
                 resolver = publicResolver,
             ) {
                 AppUpdater.RedirectHopOutcome(statusCode = 302, location = "https://evil.example.com/pwn.apk")
@@ -136,8 +124,8 @@ class OtaAndVisionSuiteTest {
         listOf(privateResolver, loopbackResolver, ulaResolver).forEach { badResolver ->
             assertThrowsSecurity {
                 AppUpdater.resolveValidatedRedirectChain(
-                    initialUrl = mirror1,
-                    allowMirrors = true,
+                    initialUrl = officialApk,
+                    allowMirrors = false,
                     resolver = badResolver,
                 ) {
                     AppUpdater.RedirectHopOutcome(statusCode = 200)
@@ -194,8 +182,7 @@ class OtaAndVisionSuiteTest {
             assertFalse("包名失配后临时文件必须被立即销毁", tempFile.exists())
             assertFalse(finalFile.exists())
 
-            // 3) 官方直连超时 -> 镜像 1 成功且 SHA-256 与包名全匹配 -> 原子落盘 finalFile
-            var tries = 0
+            // 3) 官方直连成功且 SHA-256 与包名全匹配 -> 原子落盘 finalFile
             val used = AppUpdater.downloadAndVerifyApkWithFallback(
                 officialUrl = officialApk,
                 expectedSha256 = goodSha,
@@ -203,17 +190,13 @@ class OtaAndVisionSuiteTest {
                 tempFile = tempFile,
                 finalFile = finalFile,
                 downloader = { _, target ->
-                    tries++
-                    if (tries == 1) {
-                        throw SocketTimeoutException("direct 4G timeout")
-                    }
                     target.writeBytes(payload)
                     goodSha
                 },
                 packageNameInspector = { "com.xili.xingrui.carplay" },
             )
-            assertTrue(used.isMirror)
-            assertTrue(used.url.startsWith("https://ghfast.top/"))
+            assertFalse(used.isMirror)
+            assertEquals(officialApk, used.url)
             assertFalse(tempFile.exists())
             assertTrue(finalFile.isFile)
             assertEquals(payload.size.toLong(), finalFile.length())

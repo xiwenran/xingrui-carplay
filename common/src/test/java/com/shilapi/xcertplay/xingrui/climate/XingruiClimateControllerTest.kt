@@ -360,4 +360,104 @@ class XingruiClimateControllerTest {
         controller.onRainLevelChanged(2)
         assertTrue(controller.state.value.mirrorHeatEnabled)
     }
+
+    @Test
+    fun outsideTempDrivesAutoSeatWhenCabinSensorMissingAndDefogRestoresVentCombo() {
+        var now = 10_000L
+        val transport = RecordingTransport()
+        val actuator = XingruiVehicleActuator(transport, nowMillis = { now })
+        val store = InMemoryClimatePreferencesStore(ClimatePreferences(autoSeatComfortOnStart = true))
+        val controller = XingruiClimateController(actuator, store, nowMillis = { now })
+
+        // 1) 实车无舱温传感器时，车外低温 (4.5°C < 8°C) 自动触发主驾加热 2 档
+        controller.onOutsideTempUpdated(4.5f)
+        assertEquals(4.5f, controller.state.value.outsideTempC ?: 0f, 0.01f)
+        assertEquals(2, controller.state.value.driverSeatHeatLevel)
+
+        // 2) 出风口多选叠加：默认吹面(1) + 叠加吹脚(2) => 面+脚(3)
+        now += 400L
+        assertTrue(controller.toggleFanDirectionBit(2).isApplied)
+        assertEquals(XingruiVehicleActuator.FanDirection.FACE_FOOT, controller.state.value.fanDirection)
+
+        // 3) 开启前挡除雾 -> 切吹窗(4)+A/C；再次点击关闭除雾 -> 精准恢复原组合 面+脚(3)
+        now += 400L
+        controller.toggleFrontDefog()
+        assertEquals(DefogPreset.SILENT_FAST_DEFOG, controller.state.value.activeDefogPreset)
+        assertEquals(XingruiVehicleActuator.FanDirection.WINDSHIELD, controller.state.value.fanDirection)
+        assertTrue(controller.state.value.acEnabled)
+
+        now += 400L
+        controller.toggleFrontDefog()
+        assertEquals(DefogPreset.NONE, controller.state.value.activeDefogPreset)
+        assertEquals(XingruiVehicleActuator.FanDirection.FACE_FOOT, controller.state.value.fanDirection)
+        assertFalse(controller.state.value.acEnabled)
+
+        // 4) 自动亮度与近光灯夜间环境联动
+        controller.onAmbientNightEnvironmentChanged(isNight = true, suggestedBrightnessPercent = 34)
+        assertTrue(controller.state.value.isNightEnvironment)
+        assertEquals(34, controller.state.value.screenBrightnessPercent)
+    }
+
+    @Test
+    fun frontDefogThrottleProtectsSavedComboAndWiperHighBitAutoDoesNotMisclassify() {
+        var now = 20_000L
+        val transport = RecordingTransport()
+        val actuator = XingruiVehicleActuator(transport, nowMillis = { now })
+        val store = InMemoryClimatePreferencesStore(ClimatePreferences())
+        val controller = XingruiClimateController(actuator, store, nowMillis = { now })
+
+        // 1) 设出风组合为 吹面+吹脚(3)，300ms 后开启前挡除雾 -> 暂存 FACE_FOOT
+        assertTrue(controller.toggleFanDirectionBit(2).isApplied)
+        assertEquals(XingruiVehicleActuator.FanDirection.FACE_FOOT, controller.state.value.fanDirection)
+
+        now += 400L
+        controller.toggleFrontDefog()
+        assertEquals(DefogPreset.SILENT_FAST_DEFOG, controller.state.value.activeDefogPreset)
+
+        // 2) 仅过 100ms（仍在 300ms 硬件冷却期内）连按关闭除雾：不得吞掉暂存的原组合，仍保持 SILENT_FAST_DEFOG
+        now += 100L
+        controller.toggleFrontDefog()
+        assertEquals(DefogPreset.SILENT_FAST_DEFOG, controller.state.value.activeDefogPreset)
+
+        // 3) 满 300ms 冷却期后再次点击关闭：完整恢复原 FACE_FOOT 组合！
+        now += 300L
+        controller.toggleFrontDefog()
+        assertEquals(DefogPreset.NONE, controller.state.value.activeDefogPreset)
+        assertEquals(XingruiVehicleActuator.FanDirection.FACE_FOOT, controller.state.value.fanDirection)
+
+        // 4) E02 前雨刮 553713920 高位枚举白名单核验：AUTO(553713921) 与 VHAL MIST(1) 必须为 0，绝不误判为中大雨！
+        val coord = com.shilapi.xcertplay.xingrui.cockpit.XingruiCockpitCoordinator
+        assertEquals(553713920, coord.ADAPT_FUNC_FRONT_WIPER)
+        assertEquals(0, coord.mapAdaptFrontWiperToRainLevel(0))
+        assertEquals(0, coord.mapAdaptFrontWiperToRainLevel(553713921)) // AUTO 待机
+        assertEquals(0, coord.mapAdaptFrontWiperToRainLevel(255))
+        assertEquals(0, coord.mapAdaptFrontWiperToRainLevel(999999999))
+        assertEquals(1, coord.mapAdaptFrontWiperToRainLevel(553713922)) // 低速
+        assertEquals(2, coord.mapAdaptFrontWiperToRainLevel(553713923)) // 高速
+        assertEquals(2, coord.mapAdaptFrontWiperToRainLevel(553713924)) // 快速
+        assertEquals(0, coord.mapVhalWiperStateToRainLevel(0))
+        assertEquals(0, coord.mapVhalWiperStateToRainLevel(1)) // MIST 单次点动
+        assertEquals(1, coord.mapVhalWiperStateToRainLevel(2))
+        assertEquals(2, coord.mapVhalWiperStateToRainLevel(3))
+        assertEquals(0, coord.mapVhalWiperStateToRainLevel(553713921))
+
+        // 5) 环境光低光边界穿越（32 lux -> 21 lux，差值 11 < 12 但跨过 25 lux 夜间阈值）必须放行
+        assertTrue(coord.shouldAcceptAmbientLuxUpdate(32f, 21f))
+        assertTrue(coord.shouldAcceptAmbientLuxUpdate(105f, 114f))
+        assertFalse(coord.shouldAcceptAmbientLuxUpdate(300f, 308f))
+
+        // 6) 真车无信号（isDemo=false）零假数据与异常态警示词核验
+        val disp = com.shilapi.xcertplay.xingrui.VehicleTelemetryDisplay
+        val nullTire = disp.evaluateTire(null, null, 242f, 35, isDemo = false)
+        assertEquals("—", nullTire.valueText)
+        assertEquals("待同步", nullTire.statusText)
+        val hotTire = disp.evaluateTire(240f, 78, 240f, 35, isDemo = false)
+        assertEquals("78°C 过热", hotTire.statusText)
+        assertEquals(2, hotTire.severity)
+        val lowBatt = disp.evaluateBattery(11.3f, isDemo = false)
+        assertEquals("低压", lowBatt.statusText)
+        assertEquals(2, lowBatt.severity)
+        val coldOil = disp.evaluateOil(36f, isDemo = false)
+        assertEquals("冷车", coldOil.statusText)
+    }
 }

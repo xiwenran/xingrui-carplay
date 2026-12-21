@@ -22,7 +22,7 @@ import java.util.Locale
  */
 data class LiveVehicleSignalsSnapshot(
     val connected: Boolean = false,
-    val statusNote: String = "未连接 VHAL",
+    val statusNote: String = "待连接车身信号",
     val driveModeRaw: Int? = null,
     val batteryVoltageV: Double? = null,
     val oilTempC: Float? = null,
@@ -34,8 +34,19 @@ data class LiveVehicleSignalsSnapshot(
     val tireTempFrC: Int? = null,
     val tireTempRlC: Int? = null,
     val tireTempRrC: Int? = null,
+    val outsideTempC: Float? = null,
+    val fuelRemainingLiters: Float? = null,
 ) {
     fun formatDriveMode(): String = driveModeRaw?.let { "$it (0x${it.toUInt().toString(16)})" } ?: "—"
+
+    fun formatDriveModeUi(): String = when (driveModeRaw) {
+        1 -> "经济"
+        2 -> "舒适"
+        3 -> "运动"
+        4 -> "智能"
+        null -> "未启动"
+        else -> "模式 $driveModeRaw"
+    }
 
     fun formatBatteryVoltage(): String =
         batteryVoltageV?.let { String.format(Locale.US, "%.1f V", it) } ?: "—"
@@ -43,12 +54,36 @@ data class LiveVehicleSignalsSnapshot(
     fun formatOilTemp(): String =
         oilTempC?.let { String.format(Locale.US, "%.1f °C", it) } ?: "—"
 
+    fun formatOilTempUi(): String =
+        oilTempC?.let { String.format(Locale.US, "%.0f °C", it) } ?: "—"
+
+    fun formatOutsideTempUi(): String =
+        outsideTempC?.let { String.format(Locale.US, "%.1f°C", it) } ?: "—"
+
+    fun estimatedRangeKm(avgLitersPer100Km: Float = 6.9f): Int? =
+        fuelRemainingLiters?.takeIf { it > 0f }?.let { liters ->
+            ((liters / avgLitersPer100Km.coerceAtLeast(3.5f)) * 100f).toInt().coerceIn(0, 999)
+        }
+
+    fun fuelPercent(tankCapacityLiters: Float = 50f): Int? =
+        fuelRemainingLiters?.takeIf { it >= 0f }?.let { liters ->
+            ((liters / tankCapacityLiters.coerceAtLeast(10f)) * 100f).toInt().coerceIn(0, 100)
+        }
+
     fun formatTireWheel(label: String, pressureKpa: Float?, tempC: Int?): String {
         val p = pressureKpa?.let {
             String.format(Locale.US, "%.0f kPa (%.2f bar)", it, it / 100f)
         } ?: "—"
         val t = tempC?.let { "$it °C" } ?: "—"
         return "$label：$p · $t"
+    }
+
+    fun formatTireWheelUi(label: String, pressureKpa: Float?, tempC: Int?): String {
+        val p = pressureKpa?.let {
+            String.format(Locale.US, "%.2f bar", it / 100f)
+        } ?: "—"
+        val t = tempC?.let { "$it °C" } ?: "—"
+        return "$label  $p · $t"
     }
 
     companion object {
@@ -60,6 +95,8 @@ data class LiveVehicleSignalsSnapshot(
         const val PROP_TIRE_TEMP_RL = 0x2140A462
         const val PROP_TIRE_TEMP_RR = 0x2140A463
         const val PROP_ENGINE_OIL_TEMP = 0x11600304
+        const val PROP_OUTSIDE_TEMP = 0x11600703
+        const val PROP_FUEL_LEVEL = 0x11600307
 
         const val AREA_TIRE_FL = 0x1
         const val AREA_TIRE_FR = 0x2
@@ -75,6 +112,8 @@ data class LiveVehicleSignalsSnapshot(
             PROP_TIRE_TEMP_RL,
             PROP_TIRE_TEMP_RR,
             PROP_ENGINE_OIL_TEMP,
+            PROP_OUTSIDE_TEMP,
+            PROP_FUEL_LEVEL,
         )
 
         fun decodeBattery12vVolts(raw: Any?): Double? = (raw as? Number)?.toDouble()?.div(10.0)
@@ -85,6 +124,8 @@ data class LiveVehicleSignalsSnapshot(
             current: LiveVehicleSignalsSnapshot,
             sample: RawPropertySample,
         ): LiveVehicleSignalsSnapshot {
+            // 未点火 ACC 态离线脏缓存 (status != 0) 不作为实时有效读数展示
+            if (sample.status != 0) return current
             val value = sample.value ?: return current
             return when (sample.key.propertyId) {
                 PROP_DRIVE_MODE_CANDIDATE ->
@@ -111,6 +152,14 @@ data class LiveVehicleSignalsSnapshot(
                     decodeTireTempCelsius(value)?.let { current.copy(tireTempRlC = it) } ?: current
                 PROP_TIRE_TEMP_RR ->
                     decodeTireTempCelsius(value)?.let { current.copy(tireTempRrC = it) } ?: current
+                PROP_OUTSIDE_TEMP ->
+                    (value as? Number)?.toFloat()?.takeIf { it in -45f..75f }
+                        ?.let { current.copy(outsideTempC = it) } ?: current
+                PROP_FUEL_LEVEL -> {
+                    val rawFuel = (value as? Number)?.toFloat() ?: return current
+                    val liters = if (rawFuel > 200f) rawFuel / 1000f else rawFuel
+                    if (liters in 0f..80f) current.copy(fuelRemainingLiters = liters) else current
+                }
                 else -> current
             }
         }
@@ -141,7 +190,7 @@ class LiveVehicleSignalsMonitor(
             updateSnapshot {
                 it.copy(
                     connected = false,
-                    statusNote = "VHAL 不可用（${backend.availabilityReason ?: "非车机环境"}）",
+                    statusNote = "非车机环境",
                 )
             }
             return
@@ -155,7 +204,7 @@ class LiveVehicleSignalsMonitor(
             updateSnapshot {
                 it.copy(
                     connected = false,
-                    statusNote = "VHAL 连接超时（${backend.availabilityReason ?: "等待中"}）",
+                    statusNote = "车身连接等待中",
                 )
             }
             return
@@ -174,7 +223,7 @@ class LiveVehicleSignalsMonitor(
                         if (!closed) {
                             updateSnapshot { cur ->
                                 LiveVehicleSignalsSnapshot.applySample(
-                                    cur.copy(connected = true, statusNote = "实时回调监听中"),
+                                    cur.copy(connected = true, statusNote = "实时同步中"),
                                     sample,
                                 )
                             }
@@ -201,8 +250,10 @@ class LiveVehicleSignalsMonitor(
             PropertyKey(LiveVehicleSignalsSnapshot.PROP_TIRE_TEMP_FR, 0),
             PropertyKey(LiveVehicleSignalsSnapshot.PROP_TIRE_TEMP_RL, 0),
             PropertyKey(LiveVehicleSignalsSnapshot.PROP_TIRE_TEMP_RR, 0),
+            PropertyKey(LiveVehicleSignalsSnapshot.PROP_OUTSIDE_TEMP, 0),
+            PropertyKey(LiveVehicleSignalsSnapshot.PROP_FUEL_LEVEL, 0),
         )
-        var next = synchronized(lock) { snapshot.copy(connected = true, statusNote = "实时回调监听中") }
+        var next = synchronized(lock) { snapshot.copy(connected = true, statusNote = "实时同步中") }
         for (key in keys) {
             if (closed) return
             val sample = runCatching { backend.readRaw(key) }.getOrNull() ?: continue

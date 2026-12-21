@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.SoundPool
 import android.util.Log
+import com.shilapi.xcertplay.host.R
 import com.shilapi.xcertplay.xingrui.core.LogSanitizer
 import java.io.Closeable
 import java.io.File
@@ -27,6 +28,7 @@ import kotlin.math.sin
 class VoiceAlertPlayer private constructor(
     private val cacheDir: File,
     private val backend: SoundPoolBackend,
+    private val packagedRawProvider: (AlertType) -> ByteArray? = { null },
     private val clockNanos: () -> Long = { System.nanoTime() },
 ) : Closeable {
 
@@ -35,24 +37,35 @@ class VoiceAlertPlayer private constructor(
         val minIntervalMs: Long,
         val defaultVolume: Float,
         val priority: Int,
+        val rawResId: Int? = null,
     ) {
         DOOR_OR_WINDOW_OPEN(
-            fileName = "alert_door_window_v1.wav",
+            fileName = "alert_door_window_v2.wav",
             minIntervalMs = 1_500L,
-            defaultVolume = 0.92f,
+            defaultVolume = 0.94f,
             priority = 2,
+            rawResId = R.raw.voice_alert_door_window,
         ),
         TIRE_OVERHEAT(
-            fileName = "alert_tire_overheat_v1.wav",
+            fileName = "alert_tire_overheat_v2.wav",
             minIntervalMs = 2_000L,
             defaultVolume = 1.0f,
             priority = 3,
+            rawResId = R.raw.voice_alert_tire_overheat,
+        ),
+        COLD_OIL_PROTECT(
+            fileName = "alert_cold_oil_v2.wav",
+            minIntervalMs = 5_000L,
+            defaultVolume = 0.90f,
+            priority = 2,
+            rawResId = R.raw.voice_alert_cold_oil,
         ),
         RADAR_RED_ZONE(
-            fileName = "alert_radar_red_v1.wav",
+            fileName = "alert_radar_red_v2.wav",
             minIntervalMs = 180L,
             defaultVolume = 0.88f,
             priority = 3,
+            rawResId = null,
         ),
     }
 
@@ -90,7 +103,8 @@ class VoiceAlertPlayer private constructor(
         for (type in AlertType.entries) {
             val targetFile = File(alertDir, type.fileName)
             if (!targetFile.isFile || targetFile.length() < WAV_HEADER_BYTES + 16) {
-                val wavBytes = AlertWaveSynthesizer.synthesizeWav(type)
+                val wavBytes = packagedRawProvider(type)?.takeIf { it.size > WAV_HEADER_BYTES + 16 }
+                    ?: AlertWaveSynthesizer.synthesizeWav(type)
                 writeFileAtomically(targetFile, wavBytes)
             }
             generatedFiles[type] = targetFile
@@ -165,9 +179,59 @@ class VoiceAlertPlayer private constructor(
     private fun elapsedMs(startNs: Long): Double =
         ((clockNanos() - startNs).coerceAtLeast(0L)) / 1_000_000.0
 
-    /** Android 真机 SoundPool 后端实现（常驻低延迟 SONIFICATION 通道）。 */
+    /**
+     * SoundPool 异步加载完成回调预注册竞态保护器：
+     * 防止 Android SoundPool 在 load() 返回 sampleId 之前于后台解码线程抢先回调 OnLoadCompleteListener 导致回调丢失。
+     */
+    internal class EarlyCallbackRegistry {
+        private val lock = Any()
+        private val pendingCallbacks = HashMap<Int, (Int) -> Unit>()
+        private val earlyCompletedIds = HashSet<Int>()
+
+        fun onLoadComplete(sampleId: Int, status: Int) {
+            if (status == 0) {
+                val cb = synchronized(lock) {
+                    val registered = pendingCallbacks.remove(sampleId)
+                    if (registered == null) {
+                        earlyCompletedIds.add(sampleId)
+                    }
+                    registered
+                }
+                cb?.invoke(sampleId)
+            } else {
+                synchronized(lock) {
+                    pendingCallbacks.remove(sampleId)
+                    earlyCompletedIds.remove(sampleId)
+                }
+            }
+        }
+
+        fun registerCallback(sampleId: Int, onReady: (Int) -> Unit) {
+            if (sampleId <= 0) return
+            val fireNow = synchronized(lock) {
+                if (earlyCompletedIds.remove(sampleId)) {
+                    true
+                } else {
+                    pendingCallbacks[sampleId] = onReady
+                    false
+                }
+            }
+            if (fireNow) {
+                onReady(sampleId)
+            }
+        }
+
+        fun clear() {
+            synchronized(lock) {
+                pendingCallbacks.clear()
+                earlyCompletedIds.clear()
+            }
+        }
+    }
+
+    /** Android 真机 SoundPool 后端实现（常驻低延迟 SONIFICATION 通道，带预注册竞态锁保护）。 */
     private class AndroidSoundPoolBackend : SoundPoolBackend {
-        private val readyCallbacks = ConcurrentHashMap<Int, (Int) -> Unit>()
+        private val callbackRegistry = EarlyCallbackRegistry()
         private val soundPool: SoundPool = SoundPool.Builder()
             .setMaxStreams(MAX_STREAMS)
             .setAudioAttributes(
@@ -179,10 +243,8 @@ class VoiceAlertPlayer private constructor(
             .build()
             .apply {
                 setOnLoadCompleteListener { _, sampleId, status ->
-                    if (status == 0) {
-                        readyCallbacks.remove(sampleId)?.invoke(sampleId)
-                    } else {
-                        readyCallbacks.remove(sampleId)
+                    callbackRegistry.onLoadComplete(sampleId, status)
+                    if (status != 0) {
                         runCatching { Log.w(TAG, "SoundPool load failed sampleId=$sampleId status=$status") }
                     }
                 }
@@ -194,9 +256,7 @@ class VoiceAlertPlayer private constructor(
                     runCatching { Log.e(TAG, "SoundPool load error: ${LogSanitizer.sanitize(err.message)}") }
                 }
                 .getOrDefault(0)
-            if (id > 0) {
-                readyCallbacks[id] = onReady
-            }
+            callbackRegistry.registerCallback(id, onReady)
             return id
         }
 
@@ -204,7 +264,7 @@ class VoiceAlertPlayer private constructor(
             soundPool.play(soundId, leftVolume, rightVolume, priority, 0, 1.0f)
 
         override fun release() {
-            readyCallbacks.clear()
+            callbackRegistry.clear()
             soundPool.release()
         }
     }
@@ -217,17 +277,24 @@ class VoiceAlertPlayer private constructor(
         const val WAV_HEADER_BYTES = 44
         const val INSTANT_LATENCY_BUDGET_MS = 30.0
 
-        fun create(context: Context): VoiceAlertPlayer =
-            VoiceAlertPlayer(
-                cacheDir = context.applicationContext.cacheDir,
+        fun create(context: Context): VoiceAlertPlayer {
+            val appCtx = context.applicationContext
+            return VoiceAlertPlayer(
+                cacheDir = appCtx.cacheDir,
                 backend = AndroidSoundPoolBackend(),
+                packagedRawProvider = { type ->
+                    val resId = type.rawResId
+                    if (resId == null) null
+                    else runCatching { appCtx.resources.openRawResource(resId).use { it.readBytes() } }.getOrNull()
+                },
             )
+        }
 
         internal fun createForTest(
             cacheDir: File,
             backend: SoundPoolBackend,
             clockNanos: () -> Long = { System.nanoTime() },
-        ): VoiceAlertPlayer = VoiceAlertPlayer(cacheDir, backend, clockNanos)
+        ): VoiceAlertPlayer = VoiceAlertPlayer(cacheDir, backend, { null }, clockNanos)
 
         internal fun writeFileAtomically(target: File, bytes: ByteArray) {
             val parent = target.parentFile ?: throw IllegalArgumentException("Missing parent dir")
@@ -280,6 +347,15 @@ object AlertWaveSynthesizer {
             addAppleChordTone(buf, startSec = 0.28, durationSec = 0.14, f1 = 987.77, f2 = 1318.51, amp = 0.55)
             addFormantVoiceSyllable(buf, startSec = 0.43, durationSec = 0.11, f0Start = 290.0, f0End = 240.0, amp = 0.40)
             normalizeToPcm16(buf, peakTarget = 0.90)
+        }
+        // 冷车低油温高转护车：柔和双音提醒 + 共振峰语音段（共 480ms）
+        VoiceAlertPlayer.AlertType.COLD_OIL_PROTECT -> {
+            val totalSamples = (SAMPLE_RATE * 0.48).toInt()
+            val buf = DoubleArray(totalSamples)
+            addAppleChordTone(buf, startSec = 0.00, durationSec = 0.15, f1 = 440.0, f2 = 554.37, amp = 0.45)
+            addAppleChordTone(buf, startSec = 0.14, durationSec = 0.16, f1 = 554.37, f2 = 659.25, amp = 0.46)
+            addFormantVoiceSyllable(buf, startSec = 0.31, durationSec = 0.14, f0Start = 235.0, f0End = 210.0, amp = 0.36)
+            normalizeToPcm16(buf, peakTarget = 0.82)
         }
         // 雷达红区：超短促 110ms 高频双音警示滴音（极快起音，无拖尾）
         VoiceAlertPlayer.AlertType.RADAR_RED_ZONE -> {

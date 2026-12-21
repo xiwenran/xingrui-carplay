@@ -58,8 +58,10 @@ class XingruiClimateController(
     private var oxygenRefreshEndsAtMs: Long? = null
     private var userOverrodeRecircInCruise = false
 
-    // 通话自动降风噪成对状态快照
+    // 通话自动降风噪成对状态快照 & 前挡除雾恢复快照
     private var preCallFanSpeed: Int? = null
+    private var savedDirectionBeforeDefog: XingruiVehicleActuator.FanDirection? = null
+    private var savedAcBeforeDefog: Boolean? = null
 
     private enum class AutoSeatKind { VENT, HEAT }
 
@@ -77,6 +79,8 @@ class XingruiClimateController(
         autoSeatComfortOnStart = p.autoSeatComfortOnStart,
         autoPassengerSeatOffWhenEmpty = p.autoPassengerSeatOffWhenEmpty,
         autoRecircStrategyEnabled = p.autoRecircStrategyEnabled,
+        autoBrightnessEnabled = p.autoBrightnessEnabled,
+        screenBrightnessPercent = p.screenBrightnessPercent,
         nightEyeShieldEnabled = p.nightEyeShieldEnabled,
         nightEyeShieldDimPercent = p.nightEyeShieldDimPercent,
     )
@@ -93,6 +97,8 @@ class XingruiClimateController(
         onToggleDualZoneSync = { setDualZoneSync(it) },
         onSetFanSpeed = { setFanSpeed(it) },
         onSetFanDirection = { setFanDirection(it) },
+        onToggleFanDirectionBit = { toggleFanDirectionBit(it) },
+        onToggleFrontDefog = { toggleFrontDefog() },
         onToggleAc = { setAcEnabled(it) },
         onSetRecirculation = { setRecirculationManual(it) },
         onToggleHometownOdorLock = { setHometownOdorLockRecircInPark(it) },
@@ -118,6 +124,10 @@ class XingruiClimateController(
         onToggleMirrorFold = { setMirrorFolded(it) },
         onToggleNightEyeShield = { setNightEyeShieldEnabled(it) },
         onSetNightEyeShieldDimPercent = { setNightEyeShieldDimPercent(it) },
+        onToggleAutoBrightness = { setAutoBrightnessEnabled(it) },
+        onSetScreenBrightnessPercent = { setScreenBrightnessPercent(it) },
+        onToggleAutoSeatComfort = { setAutoSeatComfortOnStart(it) },
+        onToggleAutoRecircStrategy = { setAutoRecircStrategyEnabled(it) },
     )
 
     // ==================== 1. 驾驶模式四档快切与点火自动恢复 ====================
@@ -311,6 +321,52 @@ class XingruiClimateController(
             res
         }
 
+    /** 出风口 3-bit 位掩码真实多选叠加（1=吹面, 2=吹脚, 4=吹窗），全关时保底保留吹面。 */
+    fun toggleFanDirectionBit(maskBit: Int): XingruiVehicleActuator.ActuatorResult = synchronized(lock) {
+        val bit = maskBit and 0x7
+        if (bit == 0) return@synchronized XingruiVehicleActuator.ActuatorResult.Rejected("invalid fan bit")
+        val curMask = _state.value.fanDirection.e02Code and 0x7
+        val toggled = curMask xor bit
+        val effectiveMask = if (toggled in 1..7) toggled else XingruiVehicleActuator.FanDirection.FACE.e02Code
+        setFanDirection(XingruiVehicleActuator.FanDirection.fromE02Code(effectiveMask))
+    }
+
+    /** 前挡除雾开关：开启时暂存当前出风组合与 A/C 状态，关闭时自动恢复原组合（带 300ms 节流防吞保护）。 */
+    fun toggleFrontDefog() = synchronized(lock) {
+        val cur = _state.value
+        if (cur.activeDefogPreset == DefogPreset.SILENT_FAST_DEFOG) {
+            val restoreDir = savedDirectionBeforeDefog ?: XingruiVehicleActuator.FanDirection.FACE
+            val restoreAc = savedAcBeforeDefog ?: cur.acEnabled
+            val dirRes = actuator.setFanDirection(restoreDir)
+            if (dirRes is XingruiVehicleActuator.ActuatorResult.Throttled) {
+                updateStateLocked { it.copy(lastStatusBanner = "操作过快，请稍候再关闭前挡除雾") }
+                return@synchronized
+            }
+            val acRes = actuator.setAcEnabled(restoreAc)
+            val effectiveDir = if (dirRes.isApplied) restoreDir else cur.fanDirection
+            val effectiveAc = if (acRes.isApplied) restoreAc else cur.acEnabled
+            savedDirectionBeforeDefog = null
+            savedAcBeforeDefog = null
+            updateStateLocked {
+                it.copy(
+                    fanDirection = effectiveDir,
+                    acEnabled = effectiveAc,
+                    activeDefogPreset = DefogPreset.NONE,
+                    lastStatusBanner = "已关闭前挡除雾，恢复原出风组合（${effectiveDir.label}）",
+                )
+            }
+        } else {
+            val prevSavedDir = savedDirectionBeforeDefog
+            val prevSavedAc = savedAcBeforeDefog
+            savedDirectionBeforeDefog = cur.fanDirection
+            savedAcBeforeDefog = cur.acEnabled
+            if (!activateSilentFastDefogInternalLocked()) {
+                savedDirectionBeforeDefog = prevSavedDir
+                savedAcBeforeDefog = prevSavedAc
+            }
+        }
+    }
+
     fun setAcEnabled(enabled: Boolean): XingruiVehicleActuator.ActuatorResult = synchronized(lock) {
         val res = actuator.setAcEnabled(enabled)
         if (res is XingruiVehicleActuator.ActuatorResult.Applied) {
@@ -326,12 +382,14 @@ class XingruiClimateController(
         }
         val res = actuator.setSeatVentilation(XingruiVehicleActuator.SeatZone.DRIVER, clamped)
         if (res is XingruiVehicleActuator.ActuatorResult.Applied) {
+            val applied = ((res.clampedValue as? Int)?.let { kotlin.math.abs(it) } ?: clamped)
+                .coerceIn(XingruiVehicleActuator.SEAT_LEVEL_MIN, XingruiVehicleActuator.SEAT_LEVEL_MAX)
             driverSeatAutoAppliedKind = null
             if (passengerSeatAutoAppliedKind == null) seatStepDownAtMs = null
             updateStateLocked {
                 it.copy(
-                    driverSeatVentLevel = clamped,
-                    driverSeatHeatLevel = if (clamped > 0) 0 else it.driverSeatHeatLevel,
+                    driverSeatVentLevel = applied,
+                    driverSeatHeatLevel = if (applied > 0) 0 else it.driverSeatHeatLevel,
                 )
             }
         }
@@ -345,12 +403,14 @@ class XingruiClimateController(
         }
         val res = actuator.setSeatHeating(XingruiVehicleActuator.SeatZone.DRIVER, clamped)
         if (res is XingruiVehicleActuator.ActuatorResult.Applied) {
+            val applied = ((res.clampedValue as? Int)?.let { kotlin.math.abs(it) } ?: clamped)
+                .coerceIn(XingruiVehicleActuator.SEAT_LEVEL_MIN, XingruiVehicleActuator.SEAT_LEVEL_MAX)
             driverSeatAutoAppliedKind = null
             if (passengerSeatAutoAppliedKind == null) seatStepDownAtMs = null
             updateStateLocked {
                 it.copy(
-                    driverSeatHeatLevel = clamped,
-                    driverSeatVentLevel = if (clamped > 0) 0 else it.driverSeatVentLevel,
+                    driverSeatHeatLevel = applied,
+                    driverSeatVentLevel = if (applied > 0) 0 else it.driverSeatVentLevel,
                 )
             }
         }
@@ -364,13 +424,15 @@ class XingruiClimateController(
         }
         val res = actuator.setSeatVentilation(XingruiVehicleActuator.SeatZone.PASSENGER, clamped)
         if (res is XingruiVehicleActuator.ActuatorResult.Applied) {
+            val applied = ((res.clampedValue as? Int)?.let { kotlin.math.abs(it) } ?: clamped)
+                .coerceIn(XingruiVehicleActuator.SEAT_LEVEL_MIN, XingruiVehicleActuator.SEAT_LEVEL_MAX)
             passengerSeatAutoAppliedKind = null
             passengerSuspendedVentLevel = 0
             if (driverSeatAutoAppliedKind == null) seatStepDownAtMs = null
             updateStateLocked {
                 it.copy(
-                    passengerSeatVentLevel = clamped,
-                    passengerSeatHeatLevel = if (clamped > 0) 0 else it.passengerSeatHeatLevel,
+                    passengerSeatVentLevel = applied,
+                    passengerSeatHeatLevel = if (applied > 0) 0 else it.passengerSeatHeatLevel,
                 )
             }
         }
@@ -384,17 +446,39 @@ class XingruiClimateController(
         }
         val res = actuator.setSeatHeating(XingruiVehicleActuator.SeatZone.PASSENGER, clamped)
         if (res is XingruiVehicleActuator.ActuatorResult.Applied) {
+            val applied = ((res.clampedValue as? Int)?.let { kotlin.math.abs(it) } ?: clamped)
+                .coerceIn(XingruiVehicleActuator.SEAT_LEVEL_MIN, XingruiVehicleActuator.SEAT_LEVEL_MAX)
             passengerSeatAutoAppliedKind = null
             passengerSuspendedHeatLevel = 0
             if (driverSeatAutoAppliedKind == null) seatStepDownAtMs = null
             updateStateLocked {
                 it.copy(
-                    passengerSeatHeatLevel = clamped,
-                    passengerSeatVentLevel = if (clamped > 0) 0 else it.passengerSeatVentLevel,
+                    passengerSeatHeatLevel = applied,
+                    passengerSeatVentLevel = if (applied > 0) 0 else it.passengerSeatVentLevel,
                 )
             }
         }
         res
+    }
+
+    fun setAutoSeatComfortOnStart(enabled: Boolean) = synchronized(lock) {
+        updatePrefsLocked { it.copy(autoSeatComfortOnStart = enabled) }
+        updateStateLocked { it.copy(autoSeatComfortOnStart = enabled) }
+    }
+
+    fun setAutoRecircStrategyEnabled(enabled: Boolean) = synchronized(lock) {
+        updatePrefsLocked { it.copy(autoRecircStrategyEnabled = enabled) }
+        updateStateLocked { it.copy(autoRecircStrategyEnabled = enabled) }
+    }
+
+    /**
+     * 车外温度回调（VHAL 0x11600703，实车 003355 探针证实实时有效；当实车 sensorMgr=false 缺少舱温 1051648 时自动作为启动座椅舒适温度源）。
+     */
+    fun onOutsideTempUpdated(outsideTempC: Float) = synchronized(lock) {
+        updateStateLocked { it.copy(outsideTempC = outsideTempC) }
+        if (_state.value.cabinTempC == null) {
+            evaluateAutoSeatByAmbientTempLocked(outsideTempC, sourceLabel = "外温")
+        }
     }
 
     /**
@@ -403,11 +487,15 @@ class XingruiClimateController(
      */
     fun onCabinTempUpdated(cabinTempC: Float) = synchronized(lock) {
         updateStateLocked { it.copy(cabinTempC = cabinTempC) }
-        if (startAutoSeatAppliedThisCycle || !prefs.autoSeatComfortOnStart) return@synchronized
+        evaluateAutoSeatByAmbientTempLocked(cabinTempC, sourceLabel = "座舱")
+    }
+
+    private fun evaluateAutoSeatByAmbientTempLocked(ambientTempC: Float, sourceLabel: String) {
+        if (startAutoSeatAppliedThisCycle || !prefs.autoSeatComfortOnStart) return
         startAutoSeatAppliedThisCycle = true
         val now = nowMillis()
         when {
-            cabinTempC > HOT_CABIN_THRESHOLD_C -> {
+            ambientTempC > HOT_CABIN_THRESHOLD_C -> {
                 val drvRes = actuator.setSeatVentilation(XingruiVehicleActuator.SeatZone.DRIVER, 2)
                 if (drvRes.isApplied) {
                     driverSeatAutoAppliedKind = AutoSeatKind.VENT
@@ -426,12 +514,12 @@ class XingruiClimateController(
                             driverSeatHeatLevel = 0,
                             passengerSeatVentLevel = paxVent,
                             passengerSeatHeatLevel = if (paxVent > 0) 0 else it.passengerSeatHeatLevel,
-                            lastStatusBanner = "座舱 ${formatOneDecimal(cabinTempC)}°C，已自动开启座椅通风 2 档（15 分钟后降 1 档）",
+                            lastStatusBanner = "$sourceLabel ${formatOneDecimal(ambientTempC)}°C，已自动开启座椅通风 2 档（15 分钟后降 1 档）",
                         )
                     }
                 }
             }
-            cabinTempC < COLD_CABIN_THRESHOLD_C -> {
+            ambientTempC < COLD_CABIN_THRESHOLD_C -> {
                 val drvRes = actuator.setSeatHeating(XingruiVehicleActuator.SeatZone.DRIVER, 2)
                 if (drvRes.isApplied) {
                     driverSeatAutoAppliedKind = AutoSeatKind.HEAT
@@ -450,7 +538,7 @@ class XingruiClimateController(
                             driverSeatVentLevel = 0,
                             passengerSeatHeatLevel = paxHeat,
                             passengerSeatVentLevel = if (paxHeat > 0) 0 else it.passengerSeatVentLevel,
-                            lastStatusBanner = "座舱 ${formatOneDecimal(cabinTempC)}°C，已自动开启座椅加热 2 档（15 分钟后降 1 档）",
+                            lastStatusBanner = "$sourceLabel ${formatOneDecimal(ambientTempC)}°C，已自动开启座椅加热 2 档（15 分钟后降 1 档）",
                         )
                     }
                 }
@@ -555,8 +643,19 @@ class XingruiClimateController(
      * 「静音速除雾」单键：24.0℃ + A/C 开 (0x15200505) + 外循环 + 吹窗(4) + 2 档柔风。
      */
     fun activateSilentFastDefog() = synchronized(lock) {
+        activateSilentFastDefogInternalLocked()
+        Unit
+    }
+
+    private fun activateSilentFastDefogInternalLocked(): Boolean {
         warmDefogSwitchAtMs = null
-        applySilentDefogHardwareLocked()
+        val dirRes = applySilentDefogHardwareLocked()
+        if (dirRes is XingruiVehicleActuator.ActuatorResult.Throttled &&
+            _state.value.fanDirection != XingruiVehicleActuator.FanDirection.WINDSHIELD
+        ) {
+            updateStateLocked { it.copy(lastStatusBanner = "出风切换冷却中，请稍候再试") }
+            return false
+        }
         updateStateLocked {
             it.copy(
                 hvacPowerOn = true,
@@ -572,6 +671,7 @@ class XingruiClimateController(
                 lastStatusBanner = "已开启「静音速除雾」：24.0°C · A/C · 外循环 · 吹窗 2 档",
             )
         }
+        return true
     }
 
     /**
@@ -662,18 +762,24 @@ class XingruiClimateController(
         }
     }
 
-    private fun applySilentDefogHardwareLocked() {
+    private fun applySilentDefogHardwareLocked(): XingruiVehicleActuator.ActuatorResult {
         val zone = if (_state.value.dualZoneSync) {
             XingruiVehicleActuator.HvacTempZone.FRONT_SYNC
         } else {
             XingruiVehicleActuator.HvacTempZone.DRIVER
         }
+        val dirRes = actuator.setFanDirection(XingruiVehicleActuator.FanDirection.WINDSHIELD)
+        if (dirRes is XingruiVehicleActuator.ActuatorResult.Throttled &&
+            _state.value.fanDirection != XingruiVehicleActuator.FanDirection.WINDSHIELD
+        ) {
+            return dirRes
+        }
         actuator.setHvacPower(true)
         actuator.setHvacTemperature(zone, SILENT_DEFOG_TEMP_C)
         actuator.setAcEnabled(true)
         actuator.setRecirculation(XingruiVehicleActuator.RecirculationMode.OUTER)
-        actuator.setFanDirection(XingruiVehicleActuator.FanDirection.WINDSHIELD)
         actuator.setFanSpeed(DEFOG_GENTLE_FAN_SPEED)
+        return dirRes
     }
 
     private fun applyWarmGlassDefogHardwareLocked() {
@@ -918,6 +1024,7 @@ class XingruiClimateController(
                     XingruiVehicleActuator.WindowZone.REAR_LEFT -> cur.copy(windowRlPercent = clamped)
                     XingruiVehicleActuator.WindowZone.REAR_RIGHT -> cur.copy(windowRrPercent = clamped)
                     XingruiVehicleActuator.WindowZone.ALL_FOUR -> cur.copy(
+                        windowSignalObserved = true,
                         windowFlPercent = clamped,
                         windowFrPercent = clamped,
                         windowRlPercent = clamped,
@@ -1016,8 +1123,10 @@ class XingruiClimateController(
         sunroof: Int? = null,
         sunshade: Int? = null,
     ) = synchronized(lock) {
+        val anyValid = fl != null || fr != null || rl != null || rr != null || sunroof != null || sunshade != null
         updateStateLocked { cur ->
             cur.copy(
+                windowSignalObserved = cur.windowSignalObserved || anyValid,
                 windowFlPercent = fl?.coerceIn(0, 100) ?: cur.windowFlPercent,
                 windowFrPercent = fr?.coerceIn(0, 100) ?: cur.windowFrPercent,
                 windowRlPercent = rl?.coerceIn(0, 100) ?: cur.windowRlPercent,
@@ -1028,7 +1137,51 @@ class XingruiClimateController(
         }
     }
 
-    // ==================== 7. 深夜高速极暗柔光护眼蒙层 ====================
+    // ==================== 7. 自动亮度、深浅环境感知（近光灯 554832896 + 光照探针）与极暗柔光蒙层 ====================
+
+    fun setAutoBrightnessEnabled(enabled: Boolean) = synchronized(lock) {
+        updatePrefsLocked { it.copy(autoBrightnessEnabled = enabled) }
+        updateStateLocked {
+            it.copy(
+                autoBrightnessEnabled = enabled,
+                lastStatusBanner = if (enabled) "已开启自动亮度与日夜联动" else "已切换手动屏幕亮度",
+            )
+        }
+    }
+
+    fun setScreenBrightnessPercent(percent: Int) = synchronized(lock) {
+        val clamped = percent.coerceIn(
+            ClimatePreferences.MIN_SCREEN_BRIGHTNESS_PERCENT,
+            ClimatePreferences.MAX_SCREEN_BRIGHTNESS_PERCENT,
+        )
+        updatePrefsLocked { it.copy(screenBrightnessPercent = clamped, autoBrightnessEnabled = false) }
+        updateStateLocked {
+            it.copy(
+                screenBrightnessPercent = clamped,
+                autoBrightnessEnabled = false,
+            )
+        }
+    }
+
+    fun onAmbientNightEnvironmentChanged(
+        isNight: Boolean,
+        suggestedBrightnessPercent: Int? = null,
+    ) = synchronized(lock) {
+        val nextBright = if (prefs.autoBrightnessEnabled) {
+            (suggestedBrightnessPercent ?: if (isNight) 38 else 82).coerceIn(
+                ClimatePreferences.MIN_SCREEN_BRIGHTNESS_PERCENT,
+                ClimatePreferences.MAX_SCREEN_BRIGHTNESS_PERCENT,
+            )
+        } else {
+            _state.value.screenBrightnessPercent
+        }
+        updateStateLocked {
+            it.copy(
+                isNightEnvironment = isNight,
+                screenBrightnessPercent = nextBright,
+            )
+        }
+    }
 
     fun setNightEyeShieldEnabled(enabled: Boolean) = synchronized(lock) {
         updatePrefsLocked { it.copy(nightEyeShieldEnabled = enabled) }

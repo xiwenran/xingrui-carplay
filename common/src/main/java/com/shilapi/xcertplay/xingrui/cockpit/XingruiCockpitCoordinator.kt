@@ -1,6 +1,10 @@
 package com.shilapi.xcertplay.xingrui.cockpit
 
 import android.content.Context
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.media.AudioManager
 import android.net.wifi.WifiManager
 import android.os.Environment
@@ -123,10 +127,10 @@ data class CockpitUiSnapshot(
     val activeAlert: ActiveVehicleGuard.GuardAlert? = null,
     val hasActiveRadarAlert: Boolean = false,
     val isInReverseGear: Boolean = false,
-    val latestTripRingSummary: String = "尚未产生驻车结算单次行程",
-    val latestDailyReportSummary: String = "跨 24 点 · 停满 2h 自动封账日报待生成",
-    val fuelCalibrationSummary: String = "自校准系数 ×1.00（50L 油箱双轨核对）",
-    val maintenanceSummary: String = "每 10,000 km / 12 个月机油保养倒数",
+    val latestTripRingSummary: String = "暂无行程记录",
+    val latestDailyReportSummary: String = "待生成",
+    val fuelCalibrationSummary: String = "默认 1.00",
+    val maintenanceSummary: String = "剩余 10,000 km",
     val currentOdometerKm: Double = 0.0,
     val dvrGalleryUrl: String? = null,
     val dvrRootSummary: String = "待开启 60fps 局域网秒看通道",
@@ -135,6 +139,17 @@ data class CockpitUiSnapshot(
     val parkingGuideStatus: String = "挂 P 档或点击一键生成地库四向留证离线寻车码",
     val active5GhzWifiSsid: String? = null,
     val active5GhzWifiPassphrase: String? = null,
+    val liveSignals: LiveVehicleSignalsSnapshot = LiveVehicleSignalsSnapshot(),
+    val isEmulatorDemo: Boolean = false,
+    val isMediaAudioPlaying: Boolean = false,
+    val isNightEnvironment: Boolean = false,
+    val ambientLux: Float? = null,
+    val doorSignalObserved: Boolean = false,
+    val anyDoorOrTrunkOpen: Boolean = false,
+    val latestTripAvgFuelL100: Float? = null,
+    val todayAvgFuelL100: Float? = null,
+    val longTermAvgFuelL100: Float? = null,
+    val recentSegmentFuelBarsL100: List<Float> = emptyList(),
 )
 
 /**
@@ -166,6 +181,7 @@ object XingruiCockpitCoordinator {
     private const val VHAL_ABS_ACTIVE = 0x1120040A
     private const val VHAL_TRACTION_ACTIVE = 0x1120040B
     private const val VHAL_OUTSIDE_TEMP = 0x11600703
+    private const val VHAL_WINDSHIELD_WIPERS_STATE = 0x11400E07
     private const val VHAL_DOOR_POS = 0x16400B00
     private const val VHAL_WINDOW_POS = 0x13400BC0
 
@@ -174,9 +190,25 @@ object XingruiCockpitCoordinator {
     private const val ADAPT_SENSOR_RAIN = 1052160
     private const val ADAPT_FUNC_WINDOW_POS = 322964416
     private const val ADAPT_FUNC_DOOR_STATE = 588267520
+    private const val ADAPT_FUNC_DIPPED_BEAM = 554832896 // 0x21121400 近光灯 (003355 SUPPORTED)
+    internal const val ADAPT_FUNC_FRONT_WIPER = 553713920 // e02-database-catalog #30 前雨刮器挡位
+    internal const val ADAPT_WIPER_OFF = 0
+    internal const val ADAPT_WIPER_AUTO = 553713921 // 自动(AUTO)待机：严禁误判为下雨关窗
+    internal const val ADAPT_WIPER_LOW = 553713922
+    internal const val ADAPT_WIPER_HIGH = 553713923
+    internal const val ADAPT_WIPER_FAST = 553713924
+
+    // Android VHAL WINDSHIELD_WIPERS_STATE (0x11400E07) 标准主动连续刮刷白名单（排除 0=OFF 与 1=MIST 点动喷水）
+    internal const val VHAL_WIPER_LOW_OR_INTERMITTENT = 2
+    internal const val VHAL_WIPER_HIGH = 3
+    internal const val VHAL_WIPER_FAST = 4
+
+    internal val DEMO_SEGMENT_FUEL_BARS = listOf(7.6f, 7.1f, 6.9f, 7.4f, 6.5f, 6.8f, 6.4f)
 
     private val lock = Any()
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainHandler: Handler by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        Handler(Looper.getMainLooper())
+    }
 
     private var appContext: Context? = null
     private var initialized = false
@@ -199,6 +231,13 @@ object XingruiCockpitCoordinator {
     private var vhalBus: VhalEventBus? = null
     private val vhalSubscriptions = mutableListOf<Closeable>()
     private var adaptTelemetryCloseable: Closeable? = null
+    private var lightSensorCloseable: Closeable? = null
+    @Volatile private var dippedBeamOn: Boolean? = null
+    @Volatile private var latestAmbientLux: Float? = null
+    @Volatile private var dayNightEvaluated: Boolean = false
+    @Volatile private var liveSignalsAccum = LiveVehicleSignalsSnapshot()
+    @Volatile private var doorSignalObservedFlag: Boolean = false
+    @Volatile private var latestSettledTripAvgL100: Float? = null
 
     // 通话流无轮询自动超时检测（收到 CarPlay telephony 帧时激活，停止 2.5s 自动恢复空调原风量）
     @Volatile private var telephonyStreamActive = false
@@ -206,6 +245,20 @@ object XingruiCockpitCoordinator {
         if (telephonyStreamActive) {
             telephonyStreamActive = false
             notifyCallActiveChanged(false)
+        }
+    }
+
+    // 媒体流零分配播放态跟踪（供频谱组件仅在真实放歌时按低帧率运行，静止/暂停期 0 动画帧、0 GPU 唤醒）
+    @Volatile private var mediaAudioActive = false
+    @Volatile private var lastMediaKeepAliveScheduledMs = 0L
+    private val endMediaAudioRunnable = Runnable {
+        if (mediaAudioActive) {
+            mediaAudioActive = false
+            synchronized(lock) {
+                if (_uiState.value.isMediaAudioPlaying) {
+                    _uiState.value = _uiState.value.copy(isMediaAudioPlaying = false)
+                }
+            }
         }
     }
 
@@ -351,6 +404,7 @@ object XingruiCockpitCoordinator {
 
             startVhalTelemetrySubscriptionsAsync(ctx)
             startAdaptTelemetryListenersAsync(ctx)
+            startLightSensorListenerLocked(ctx)
 
             refreshActive5GhzCredentialsLocked(ctx)
             refreshTripAndMaintenanceSummariesLocked(settledOnBoot = powerOnRes?.settledDailyReport)
@@ -373,7 +427,28 @@ object XingruiCockpitCoordinator {
                 return@register
             }
             if (BoomDspEngine.shouldProcessStream(audioType, channels)) {
+                if (byteCount > 0 && !strSleeping) {
+                    val now = android.os.SystemClock.uptimeMillis()
+                    if (!mediaAudioActive || now - lastMediaKeepAliveScheduledMs >= 400L) {
+                        lastMediaKeepAliveScheduledMs = now
+                        val becameActive = !mediaAudioActive
+                        mediaAudioActive = true
+                        mainHandler.removeCallbacks(endMediaAudioRunnable)
+                        mainHandler.postDelayed(endMediaAudioRunnable, 1_500L)
+                        if (becameActive) {
+                            mainHandler.post(publishMediaPlayingRunnable)
+                        }
+                    }
+                }
                 dsp.processPcm16StereoInPlace(data, offset, byteCount, sampleRate, audioType)
+            }
+        }
+    }
+
+    private val publishMediaPlayingRunnable = Runnable {
+        synchronized(lock) {
+            if (mediaAudioActive && !_uiState.value.isMediaAudioPlaying) {
+                _uiState.value = _uiState.value.copy(isMediaAudioPlaying = true)
             }
         }
     }
@@ -402,6 +477,7 @@ object XingruiCockpitCoordinator {
                 val settled = runCatching { tripEngine?.onPowerOn(System.currentTimeMillis())?.settledDailyReport }.getOrNull()
                 startVhalTelemetrySubscriptionsAsync(ctx)
                 startAdaptTelemetryListenersAsync(ctx)
+                startLightSensorListenerLocked(ctx)
                 Thread(
                     {
                         val ok = runCatching { climateController?.start() == true }.getOrDefault(false)
@@ -437,7 +513,13 @@ object XingruiCockpitCoordinator {
             if (strSleeping) return
             strSleeping = true
             mainHandler.removeCallbacks(endTelephonyCallRunnable)
+            mainHandler.removeCallbacks(endMediaAudioRunnable)
+            mainHandler.removeCallbacks(publishMediaPlayingRunnable)
             telephonyStreamActive = false
+            mediaAudioActive = false
+            if (_uiState.value.isMediaAudioPlaying) {
+                _uiState.value = _uiState.value.copy(isMediaAudioPlaying = false)
+            }
             runCatching { avmSessionController.releaseHandleSynchronously() }
             runCatching { stopDvrLanServerLocked() }
             runCatching { stopParkingGuideServerLocked() }
@@ -447,6 +529,7 @@ object XingruiCockpitCoordinator {
             runCatching { clusterBridge?.releaseAndRestoreOriginalCluster() }
             stopVhalTelemetrySubscriptionsLocked()
             stopAdaptTelemetryListenersLocked()
+            stopLightSensorListenerLocked()
             refreshTripAndMaintenanceSummariesLocked(settledOnBoot = null)
             refreshUiSnapshotLocked()
         }
@@ -726,10 +809,12 @@ object XingruiCockpitCoordinator {
                         VHAL_ABS_ACTIVE,
                         VHAL_TRACTION_ACTIVE,
                         VHAL_OUTSIDE_TEMP,
+                        VHAL_WINDSHIELD_WIPERS_STATE,
                         VHAL_DOOR_POS,
                         VHAL_WINDOW_POS,
                         LiveVehicleSignalsSnapshot.PROP_DRIVE_MODE_CANDIDATE,
                         LiveVehicleSignalsSnapshot.PROP_BATTERY_12V_RAW,
+                        LiveVehicleSignalsSnapshot.PROP_TIRE_PRESSURE,
                         LiveVehicleSignalsSnapshot.PROP_TIRE_TEMP_FL,
                         LiveVehicleSignalsSnapshot.PROP_TIRE_TEMP_FR,
                         LiveVehicleSignalsSnapshot.PROP_TIRE_TEMP_RL,
@@ -911,6 +996,8 @@ object XingruiCockpitCoordinator {
                                     XingruiClimateController.ADAPT_SEAT_OCCUPANCY_PRIMARY,
                                     ADAPT_FUNC_WINDOW_POS,
                                     ADAPT_FUNC_DOOR_STATE,
+                                    ADAPT_FUNC_DIPPED_BEAM,
+                                    ADAPT_FUNC_FRONT_WIPER,
                                 )
                                 ids.forEach { fid ->
                                     runCatching {
@@ -952,6 +1039,115 @@ object XingruiCockpitCoordinator {
         runCatching { old?.close() }
     }
 
+    private fun startLightSensorListenerLocked(context: Context) {
+        if (lightSensorCloseable != null) return
+        runCatching {
+            val sm = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
+            val light = sm.getDefaultSensor(Sensor.TYPE_LIGHT) ?: return
+            val listener = object : SensorEventListener {
+                override fun onSensorChanged(event: SensorEvent?) {
+                    val lux = event?.values?.firstOrNull() ?: return
+                    if (!shouldAcceptAmbientLuxUpdate(latestAmbientLux, lux)) return
+                    latestAmbientLux = lux
+                    synchronized(lock) { evaluateDayNightAndBrightnessLocked() }
+                }
+
+                override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+            }
+            if (sm.registerListener(listener, light, SensorManager.SENSOR_DELAY_NORMAL)) {
+                lightSensorCloseable = Closeable { runCatching { sm.unregisterListener(listener) } }
+            }
+        }
+        evaluateDayNightAndBrightnessLocked()
+    }
+
+    private fun stopLightSensorListenerLocked() {
+        val old = lightSensorCloseable
+        lightSensorCloseable = null
+        runCatching { old?.close() }
+    }
+
+    private fun evaluateDayNightAndBrightnessLocked() {
+        val beam = dippedBeamOn
+        val lux = latestAmbientLux
+        val curNight = _uiState.value.isNightEnvironment
+        // 三级日夜融合：1) 近光灯 554832896 主判据；2) TYPE_LIGHT 迟滞 (<25 lux 夜 / >110 lux 昼)；3) 本地时钟 18:30..06:30 兜底
+        val resolvedNight = when {
+            beam == true -> true
+            lux != null -> when {
+                lux < 25f -> true
+                lux > 110f -> false
+                else -> curNight
+            }
+            beam == false -> false
+            else -> {
+                val cal = java.util.Calendar.getInstance()
+                val mins = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + cal.get(java.util.Calendar.MINUTE)
+                mins >= (18 * 60 + 30) || mins < (6 * 60 + 30)
+            }
+        }
+        val suggestedBrightness = when {
+            lux != null -> when {
+                lux < 15f -> 28
+                lux < 80f -> 45
+                lux < 400f -> 68
+                lux < 1500f -> 82
+                else -> 94
+            }
+            resolvedNight -> 36
+            else -> 80
+        }
+        dayNightEvaluated = true
+        climateController?.onAmbientNightEnvironmentChanged(resolvedNight, suggestedBrightness)
+        _uiState.value = _uiState.value.copy(
+            isNightEnvironment = resolvedNight,
+            ambientLux = lux,
+        )
+    }
+
+    /**
+     * 供 AppearanceMode.SYSTEM（「自动切换」）解析当前是否应使用深色外观：
+     * 车机 Flyme Auto 的 Android Configuration.uiMode 常驻深色，若用 systemUiNight || isNightEnvironment 会导致白天永不切浅色；
+     * 因此一旦完成三级环境日夜融合评估，直接以 isNightEnvironment 为唯一日夜真源。
+     */
+    fun resolveAutomaticNightMode(systemUiNight: Boolean): Boolean =
+        if (dayNightEvaluated) _uiState.value.isNightEnvironment else systemUiNight
+
+    internal fun shouldAcceptAmbientLuxUpdate(prevLux: Float?, newLux: Float): Boolean {
+        if (newLux.isNaN() || newLux < 0f) return false
+        if (prevLux == null) return true
+        val crossedBoundary =
+            (prevLux >= 15f && newLux < 15f) || (prevLux < 15f && newLux >= 15f) ||
+                (prevLux >= 25f && newLux < 25f) || (prevLux < 25f && newLux >= 25f) ||
+                (prevLux >= 80f && newLux < 80f) || (prevLux < 80f && newLux >= 80f) ||
+                (prevLux <= 110f && newLux > 110f) || (prevLux > 110f && newLux <= 110f) ||
+                (prevLux >= 400f && newLux < 400f) || (prevLux < 400f && newLux >= 400f) ||
+                (prevLux >= 1500f && newLux < 1500f) || (prevLux < 1500f && newLux >= 1500f)
+        if (crossedBoundary) return true
+        val minDelta = maxOf(2.5f, prevLux * 0.12f)
+        return kotlin.math.abs(newLux - prevLux) >= minDelta
+    }
+
+    /**
+     * E02 前雨刮器挡位（553713920）严格白名单映射：
+     * 0=关, 553713921=AUTO 待机（晴天拨杆常驻此挡，严禁触发关窗/加热！）, 553713922=低速, 553713923=高速, 553713924=快速。
+     */
+    internal fun mapAdaptFrontWiperToRainLevel(rawValue: Int): Int = when (rawValue) {
+        ADAPT_WIPER_LOW -> 1
+        ADAPT_WIPER_HIGH, ADAPT_WIPER_FAST -> 2
+        else -> 0
+    }
+
+    /**
+     * 标准 VHAL WINDSHIELD_WIPERS_STATE (0x11400E07) 严格白名单映射：
+     * 排除 0=OFF、1=MIST（点动单次喷水擦窗）以及任何未知高位枚举。
+     */
+    internal fun mapVhalWiperStateToRainLevel(rawValue: Int): Int = when (rawValue) {
+        VHAL_WIPER_LOW_OR_INTERMITTENT -> 1
+        VHAL_WIPER_HIGH, VHAL_WIPER_FAST -> 2
+        else -> 0
+    }
+
     private fun readAdaptSensorFloat(sensorObj: Any, sensorId: Int): Float? = runCatching {
         val m = sensorObj.javaClass.methods.firstOrNull {
             it.name == "getSensorLatestValue" && it.parameterCount == 1
@@ -989,6 +1185,8 @@ object XingruiCockpitCoordinator {
         listOf(1, 4, 16, 64).forEach { z ->
             readZone(ADAPT_FUNC_DOOR_STATE, z)?.let { handleAdaptFunctionChanged(ADAPT_FUNC_DOOR_STATE, z, it) }
         }
+        readZone(ADAPT_FUNC_DIPPED_BEAM, 0)?.let { handleAdaptFunctionChanged(ADAPT_FUNC_DIPPED_BEAM, 0, it) }
+        readZone(ADAPT_FUNC_FRONT_WIPER, 0)?.let { handleAdaptFunctionChanged(ADAPT_FUNC_FRONT_WIPER, 0, it) }
     }
 
     private fun handleAdaptFunctionChanged(funcId: Int, zone: Int, value: Int) {
@@ -1015,6 +1213,7 @@ object XingruiCockpitCoordinator {
             }
             ADAPT_FUNC_DOOR_STATE -> {
                 // E02 588267520: 1=开, 2=关
+                doorSignalObservedFlag = true
                 val isOpen = (value == 1)
                 when (zone) {
                     1 -> driverDoorOpen = isOpen
@@ -1022,7 +1221,20 @@ object XingruiCockpitCoordinator {
                     16 -> rearLeftDoorOpen = isOpen
                     64 -> rearRightDoorOpen = isOpen
                 }
-                synchronized(lock) { evaluateGuardAndPublishLocked(System.currentTimeMillis()) }
+                synchronized(lock) {
+                    evaluateGuardAndPublishLocked(System.currentTimeMillis())
+                    refreshUiSnapshotLocked()
+                }
+            }
+            ADAPT_FUNC_DIPPED_BEAM -> {
+                // 003355 实车验证 SUPPORTED 近光灯信号：点亮(>0 且 != 255)即进入夜间/隧道态
+                val beamActive = (value > 0 && value != 255)
+                dippedBeamOn = beamActive
+                synchronized(lock) { evaluateDayNightAndBrightnessLocked() }
+            }
+            ADAPT_FUNC_FRONT_WIPER -> {
+                // 仅显式匹配 553713922(低速) 与 553713923/553713924(高速/快速)，严格排除 553713921(AUTO待机)
+                climateController?.onRainLevelChanged(mapAdaptFrontWiperToRainLevel(value))
             }
         }
     }
@@ -1032,7 +1244,26 @@ object XingruiCockpitCoordinator {
         if (sample.status != XingruiVehicleActuator.VHAL_STATUS_AVAILABLE) return
         val raw = sample.value ?: return
         val nowMs = System.currentTimeMillis()
+        // 同步更新全局实时车况快照（供导航分屏小卡片与 2x2 车况小组件零延迟消费）
+        liveSignalsAccum = LiveVehicleSignalsSnapshot.applySample(
+            liveSignalsAccum.copy(connected = true, statusNote = "实时同步中"),
+            sample,
+        )
         when (sample.key.propertyId) {
+            VHAL_OUTSIDE_TEMP -> {
+                val outsideC = (raw as? Number)?.toFloat() ?: return
+                if (outsideC in -45f..75f) {
+                    climateController?.onOutsideTempUpdated(outsideC)
+                    synchronized(lock) { refreshUiSnapshotLocked() }
+                }
+            }
+            VHAL_WINDSHIELD_WIPERS_STATE -> {
+                val wiperRaw = (raw as? Number)?.toInt() ?: 0
+                climateController?.onRainLevelChanged(mapVhalWiperStateToRainLevel(wiperRaw))
+            }
+            LiveVehicleSignalsSnapshot.PROP_TIRE_PRESSURE -> {
+                synchronized(lock) { refreshUiSnapshotLocked() }
+            }
             LiveVehicleSignalsSnapshot.PROP_DRIVE_MODE_CANDIDATE -> {
                 val rawMode = (raw as? Number)?.toInt() ?: return
                 val mapped = XingruiVehicleActuator.DriveModeCalibration.DEFAULT.modeForRawValue(rawMode)
@@ -1131,6 +1362,7 @@ object XingruiCockpitCoordinator {
             }
             VHAL_DOOR_POS -> {
                 val pos = (raw as? Number)?.toInt() ?: return
+                doorSignalObservedFlag = true
                 val open = pos > 0
                 when (sample.key.areaId) {
                     0x1 -> driverDoorOpen = open
@@ -1139,7 +1371,10 @@ object XingruiCockpitCoordinator {
                     0x40 -> rearRightDoorOpen = open
                     0x10000000 -> trunkOpen = open
                 }
-                synchronized(lock) { evaluateGuardAndPublishLocked(nowMs) }
+                synchronized(lock) {
+                    evaluateGuardAndPublishLocked(nowMs)
+                    refreshUiSnapshotLocked()
+                }
             }
             VHAL_WINDOW_POS -> {
                 val pct = (raw as? Number)?.toInt()?.coerceIn(0, 100) ?: return
@@ -1333,8 +1568,14 @@ object XingruiCockpitCoordinator {
         )
         val top = alerts.firstOrNull()
         if (top != null) {
-            if (top.kind == ActiveVehicleGuard.AlertKind.TIRE_OVERHEAT) {
-                voiceAlertPlayer?.play(VoiceAlertPlayer.AlertType.TIRE_OVERHEAT)
+            when (top.kind) {
+                ActiveVehicleGuard.AlertKind.TIRE_OVERHEAT ->
+                    voiceAlertPlayer?.play(VoiceAlertPlayer.AlertType.TIRE_OVERHEAT)
+                ActiveVehicleGuard.AlertKind.COLD_OIL_HIGH_RPM ->
+                    if (top.severity != ActiveVehicleGuard.AlertSeverity.INFO) {
+                        voiceAlertPlayer?.play(VoiceAlertPlayer.AlertType.COLD_OIL_PROTECT)
+                    }
+                else -> Unit
             }
             _uiState.value = _uiState.value.copy(activeAlert = top)
         } else if (settledTripForBanner != null && settledTripForBanner.distanceKm >= 0.2) {
@@ -1366,6 +1607,7 @@ object XingruiCockpitCoordinator {
         var ringText = _uiState.value.latestTripRingSummary
         if (justFinishedTrip != null && engine != null) {
             val card = engine.buildRingCard(justFinishedTrip)
+            card.litersPer100Km?.toFloat()?.let { latestSettledTripAvgL100 = it }
             val l100 = card.litersPer100Km?.let { String.format(Locale.US, "%.1f L/100km", it) } ?: "短途怠速计入"
             ringText = String.format(
                 Locale.US,
@@ -1378,7 +1620,8 @@ object XingruiCockpitCoordinator {
             )
         }
 
-        val latestReport = settledOnBoot ?: engine?.recentDailyReports()?.firstOrNull()
+        val recentReports = engine?.recentDailyReports().orEmpty()
+        val latestReport = settledOnBoot ?: recentReports.firstOrNull()
         val dailyText = if (latestReport != null) {
             val l100 = latestReport.avgLitersPer100Km?.let { String.format(Locale.US, "%.1f L/100km", it) } ?: "—"
             val nightTag = if (latestReport.crossedMidnight) " [跨 0 点不断篇]" else ""
@@ -1411,12 +1654,38 @@ object XingruiCockpitCoordinator {
         val maintText = ledger?.evaluate(odo, System.currentTimeMillis())?.summaryText
             ?: _uiState.value.maintenanceSummary
 
+        val realReportBars = recentReports
+            .mapNotNull { it.avgLitersPer100Km?.toFloat() }
+            .filter { it in 2.0f..30.0f }
+            .take(7)
+            .reversed()
+            .toMutableList()
+        latestSettledTripAvgL100?.takeIf { it in 2.0f..30.0f }?.let { tripAvg ->
+            if (realReportBars.isEmpty() || kotlin.math.abs(realReportBars.last() - tripAvg) >= 0.05f) {
+                if (realReportBars.size >= 7) realReportBars.removeAt(0)
+                realReportBars += tripAvg
+            }
+        }
+        val isDemo = com.shilapi.xcertplay.xingrui.debug.XingruiEmulatorDetector.isRunningOnDesktopEmulator() &&
+            !liveSignalsAccum.connected
+        val resolvedBars = if (realReportBars.isNotEmpty()) {
+            realReportBars.toList()
+        } else if (isDemo) {
+            DEMO_SEGMENT_FUEL_BARS
+        } else {
+            emptyList()
+        }
+
         _uiState.value = _uiState.value.copy(
             latestTripRingSummary = ringText,
             latestDailyReportSummary = dailyText,
             fuelCalibrationSummary = calText,
             maintenanceSummary = maintText,
             currentOdometerKm = odo,
+            latestTripAvgFuelL100 = latestSettledTripAvgL100,
+            todayAvgFuelL100 = latestReport?.avgLitersPer100Km?.toFloat(),
+            longTermAvgFuelL100 = cal?.longTermLitersPer100Km?.toFloat(),
+            recentSegmentFuelBarsL100 = resolvedBars,
         )
     }
 
@@ -1446,6 +1715,17 @@ object XingruiCockpitCoordinator {
             dir?.listFiles()?.count { it.isDirectory || it.isFile } ?: 0
         }.getOrDefault(0)
 
+        val isDemo = com.shilapi.xcertplay.xingrui.debug.XingruiEmulatorDetector.isRunningOnDesktopEmulator() &&
+            !liveSignalsAccum.connected
+        val anyDoorOpen = driverDoorOpen || passengerDoorOpen || rearLeftDoorOpen || rearRightDoorOpen || trunkOpen
+        val effectiveBars = if (cur.recentSegmentFuelBarsL100.isEmpty() && isDemo) {
+            DEMO_SEGMENT_FUEL_BARS
+        } else if (!isDemo && cur.recentSegmentFuelBarsL100 == DEMO_SEGMENT_FUEL_BARS) {
+            emptyList()
+        } else {
+            cur.recentSegmentFuelBarsL100
+        }
+
         _uiState.value = cur.copy(
             boomConfig = dsp?.currentConfig ?: cur.boomConfig,
             boomNativeLoaded = dsp?.isUsingNative ?: false,
@@ -1455,6 +1735,12 @@ object XingruiCockpitCoordinator {
             dvrGalleryUrl = dvrServer?.takeIf { it.isAlive }?.galleryUrl(),
             parkingGuideUrl = parkingServer?.takeIf { it.isAlive }?.guideUrl(),
             lockedIncidentCount = lockedCount,
+            liveSignals = liveSignalsAccum,
+            isEmulatorDemo = isDemo,
+            isMediaAudioPlaying = mediaAudioActive,
+            doorSignalObserved = doorSignalObservedFlag,
+            anyDoorOrTrunkOpen = anyDoorOpen,
+            recentSegmentFuelBarsL100 = effectiveBars,
         )
     }
 

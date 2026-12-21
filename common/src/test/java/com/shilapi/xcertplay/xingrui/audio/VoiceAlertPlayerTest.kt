@@ -131,4 +131,25 @@ class VoiceAlertPlayerTest {
             cacheDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun earlyCallbackRegistryDeliversReadyEvenWhenLoadCompletesBeforeRegistration() {
+        val reg = VoiceAlertPlayer.EarlyCallbackRegistry()
+        val delivered = mutableListOf<Int>()
+
+        // 场景 A：后台解码线程在 registerCallback 前已率先回调 status=0
+        reg.onLoadComplete(sampleId = 7, status = 0)
+        reg.registerCallback(sampleId = 7) { delivered += it }
+        assertEquals(listOf(7), delivered)
+
+        // 场景 B：常规先注册后回调
+        reg.registerCallback(sampleId = 8) { delivered += it }
+        reg.onLoadComplete(sampleId = 8, status = 0)
+        assertEquals(listOf(7, 8), delivered)
+
+        // 场景 C：失败 status != 0 不误触发
+        reg.onLoadComplete(sampleId = 9, status = -1)
+        reg.registerCallback(sampleId = 9) { delivered += it }
+        assertEquals(listOf(7, 8), delivered)
+    }
 }

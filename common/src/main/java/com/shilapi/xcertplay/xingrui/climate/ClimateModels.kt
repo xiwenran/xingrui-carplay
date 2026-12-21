@@ -55,11 +55,17 @@ data class ClimatePreferences(
     val hometownOdorLockRecircInPark: Boolean = false,
     val nightEyeShieldEnabled: Boolean = false,
     val nightEyeShieldDimPercent: Int = DEFAULT_NIGHT_SHIELD_DIM_PERCENT,
+    val autoBrightnessEnabled: Boolean = true,
+    val screenBrightnessPercent: Int = DEFAULT_SCREEN_BRIGHTNESS_PERCENT,
 ) {
     fun normalized(): ClimatePreferences = copy(
         nightEyeShieldDimPercent = nightEyeShieldDimPercent.coerceIn(
             MIN_NIGHT_SHIELD_DIM_PERCENT,
             MAX_NIGHT_SHIELD_DIM_PERCENT,
+        ),
+        screenBrightnessPercent = screenBrightnessPercent.coerceIn(
+            MIN_SCREEN_BRIGHTNESS_PERCENT,
+            MAX_SCREEN_BRIGHTNESS_PERCENT,
         ),
     )
 
@@ -67,6 +73,9 @@ data class ClimatePreferences(
         const val MIN_NIGHT_SHIELD_DIM_PERCENT = 15
         const val MAX_NIGHT_SHIELD_DIM_PERCENT = 65
         const val DEFAULT_NIGHT_SHIELD_DIM_PERCENT = 35
+        const val MIN_SCREEN_BRIGHTNESS_PERCENT = 10
+        const val MAX_SCREEN_BRIGHTNESS_PERCENT = 100
+        const val DEFAULT_SCREEN_BRIGHTNESS_PERCENT = 75
     }
 }
 
@@ -93,6 +102,7 @@ data class ClimateCockpitState(
     val passengerSeatHeatLevel: Int = 0,
     val passengerOccupied: Boolean? = null,
     val cabinTempC: Float? = null,
+    val outsideTempC: Float? = null,
     val engineOilTempC: Float? = null,
     // 双静音除雾、雨雾护航与后视镜烘干
     val activeDefogPreset: DefogPreset = DefogPreset.NONE,
@@ -113,6 +123,7 @@ data class ClimateCockpitState(
     val autoPassengerSeatOffWhenEmpty: Boolean = true,
     val autoRecircStrategyEnabled: Boolean = true,
     // 四窗、天窗、遮阳帘、儿童锁与后视镜折叠
+    val windowSignalObserved: Boolean = false,
     val windowFlPercent: Int = 0,
     val windowFrPercent: Int = 0,
     val windowRlPercent: Int = 0,
@@ -122,7 +133,10 @@ data class ClimateCockpitState(
     val sunshadePercent: Int = 0,
     val rearChildWindowLocked: Boolean = false,
     val mirrorFolded: Boolean = false,
-    // 深夜高速极暗护眼蒙层
+    // 自动亮度、深浅环境感知与深夜极暗柔光蒙层
+    val autoBrightnessEnabled: Boolean = true,
+    val screenBrightnessPercent: Int = ClimatePreferences.DEFAULT_SCREEN_BRIGHTNESS_PERCENT,
+    val isNightEnvironment: Boolean = false,
     val nightEyeShieldEnabled: Boolean = false,
     val nightEyeShieldDimPercent: Int = ClimatePreferences.DEFAULT_NIGHT_SHIELD_DIM_PERCENT,
     // 最近一次执行反馈提示
@@ -131,6 +145,18 @@ data class ClimateCockpitState(
     /** 供边缘微胶囊展示的精简摘要，例如 "24.0° · 风2 · 舒适"。 */
     fun formatCapsuleSummary(): String =
         "${XingruiVehicleActuator.formatTemp(driverTempC).removeSuffix("C")} · 风$fanSpeed · ${driveMode.label}"
+
+    fun hasWindshieldVent(): Boolean = (fanDirection.e02Code and 4) != 0
+    fun hasFaceVent(): Boolean = (fanDirection.e02Code and 1) != 0
+    fun hasFootVent(): Boolean = (fanDirection.e02Code and 2) != 0
+
+    fun allWindowsAndRoofClosed(): Boolean =
+        windowFlPercent == 0 &&
+            windowFrPercent == 0 &&
+            windowRlPercent == 0 &&
+            windowRrPercent == 0 &&
+            sunroofPercent == 0 &&
+            !sunroofTilted
 }
 
 /** 抽屉 UI 回调集合（解耦 Compose 视图与 Controller，方便预览与宿主装配）。 */
@@ -143,6 +169,8 @@ data class ClimateDrawerActions(
     val onToggleDualZoneSync: (Boolean) -> Unit = {},
     val onSetFanSpeed: (Int) -> Unit = {},
     val onSetFanDirection: (XingruiVehicleActuator.FanDirection) -> Unit = {},
+    val onToggleFanDirectionBit: (Int) -> Unit = {},
+    val onToggleFrontDefog: () -> Unit = {},
     val onToggleAc: (Boolean) -> Unit = {},
     val onSetRecirculation: (XingruiVehicleActuator.RecirculationMode) -> Unit = {},
     val onToggleHometownOdorLock: (Boolean) -> Unit = {},
@@ -168,4 +196,8 @@ data class ClimateDrawerActions(
     val onToggleMirrorFold: (Boolean) -> Unit = {},
     val onToggleNightEyeShield: (Boolean) -> Unit = {},
     val onSetNightEyeShieldDimPercent: (Int) -> Unit = {},
+    val onToggleAutoBrightness: (Boolean) -> Unit = {},
+    val onSetScreenBrightnessPercent: (Int) -> Unit = {},
+    val onToggleAutoSeatComfort: (Boolean) -> Unit = {},
+    val onToggleAutoRecircStrategy: (Boolean) -> Unit = {},
 )

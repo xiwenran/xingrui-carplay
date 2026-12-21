@@ -3,7 +3,6 @@ package com.shilapi.xcertplay.xingrui.debug
 import android.os.Build
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -11,16 +10,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,24 +30,31 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.shilapi.xcertplay.orchestration.PairedIphoneRegistry
+import com.shilapi.xcertplay.xingrui.LiquidGlassShell
 import com.shilapi.xcertplay.xingrui.ProvideXingruiDensity
+import com.shilapi.xcertplay.xingrui.XingruiDesignTokens
+import com.shilapi.xcertplay.xingrui.XingruiGeelyShieldLogo
+import com.shilapi.xcertplay.xingrui.XingruiLiquidAmbientBackdrop
+import com.shilapi.xcertplay.xingrui.climate.ClimateCockpitState
 import com.shilapi.xcertplay.xingrui.cockpit.XingruiCockpitCoordinator
 import com.shilapi.xcertplay.xingrui.trip.ActiveVehicleGuard
 import java.util.Locale
 
 /**
  * 严格的桌面虚拟车机环境识别器：
- * 双重硬锁确保在 25 款吉利星瑞真车（`IHU623G` / `ecarx` / `mtk`）上 100% 返回 `false`，物理级零渲染。
+ * 双重硬锁确保在 25 款吉利星瑞真车（`IHU623G` / `ecarx` / `mtk`）上 100% 返回 `false`，物理级零挂载。
  */
 object XingruiEmulatorDetector {
     fun isRunningOnDesktopEmulator(): Boolean {
@@ -61,7 +64,6 @@ object XingruiEmulatorDetector {
         val fingerprint = Build.FINGERPRINT.orEmpty().lowercase(Locale.US)
         val model = Build.MODEL.orEmpty().lowercase(Locale.US)
 
-        // 真车硬排除（吉利 / 亿咖通 E02 IHU623G）
         if (device.contains("ihu") || product.contains("ihu") || hardware.contains("mt6") || hardware.contains("mt8")) {
             return false
         }
@@ -76,203 +78,384 @@ object XingruiEmulatorDetector {
 }
 
 /**
- * 桌面虚拟车机专用「模拟 CarPlay 分屏投屏底板（高德导航 + Apple Music + 左侧苹果 Dock）」：
- * 让车主无需真机 iPhone 无线握手，即可在 Mac 1920x1080 窗口中 1:1 体验投屏态下的：
- * - 右侧边缘滑动/点击车控拉手；
- * - 投屏中点设置「不断连」叠加体验；
- * - 挂 R 挡 2800mm 轴距阿克曼倒车轨迹线叠加；
- * - 橙色四角雷达渐变呼吸光弧 + 顶部苹果灵动岛护车胶囊。
+ * 25 款星瑞 Flyme Auto 原车 `112 px` 底部空调导航栏 1:1 仿真条（供电脑虚拟车机对比 1920x968 与 1920x1080）。
  */
 @Composable
-fun XingruiMockCarPlayStreamBackdrop(modifier: Modifier = Modifier) {
+fun XingruiMockFlymeBottomBar(
+    climateState: ClimateCockpitState,
+    onOpenClimateDrawer: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     ProvideXingruiDensity {
         Row(
             modifier = modifier
-                .fillMaxSize()
-                .background(Color(0xFF0C1018))
-                .windowInsetsPadding(WindowInsets.safeDrawing)
-                .padding(14.dp),
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                .fillMaxWidth()
+                .height(112.dp)
+                .background(Color(0xFF0E1016))
+                .padding(horizontal = 42.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            // 左侧 CarPlay 原生风格 Dock 栏
-            Column(
-                modifier = Modifier
-                    .width(74.dp)
-                    .fillMaxHeight()
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(Color(0xD91A1F2B))
-                    .border(0.8.dp, Color(0x2EFFFFFF), RoundedCornerShape(24.dp))
-                    .padding(vertical = 16.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.SpaceBetween,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(32.dp),
             ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                Text("⊞", color = Color(0xFFD0D5DD), fontSize = 26.sp)
+                Text(
+                    text = "车辆",
+                    color = Color(0xFFD0D5DD),
+                    fontSize = 21.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable(onClick = onOpenClimateDrawer),
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(42.dp),
+                modifier = Modifier.clickable(onClick = onOpenClimateDrawer),
+            ) {
+                Text(
+                    text = "‹   ${String.format(Locale.US, "%.1f°", climateState.driverTempC)}   ›",
+                    color = Color(0xFFF5F5F7),
+                    fontSize = 25.sp,
+                    fontWeight = FontWeight.Bold,
+                    style = TextStyle(fontFeatureSettings = XingruiDesignTokens.TabularFeature),
+                )
+                Text(
+                    text = "风量 ${climateState.fanSpeed}",
+                    color = Color(0xFFB8C0CC),
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "‹   ${String.format(Locale.US, "%.1f°", climateState.passengerTempC)}   ›",
+                    color = Color(0xFFF5F5F7),
+                    fontSize = 25.sp,
+                    fontWeight = FontWeight.Bold,
+                    style = TextStyle(fontFeatureSettings = XingruiDesignTokens.TabularFeature),
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(32.dp),
+            ) {
+                Text("360", color = Color(0xFFD0D5DD), fontSize = 21.sp, fontWeight = FontWeight.Bold)
+                Text("电话", color = Color(0xFFD0D5DD), fontSize = 21.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+/**
+ * 1:1 匹配方案 B 定稿原型的 iOS 27 CarPlay 投屏导航仿真画面（仅在桌面虚拟车机无真实 iPhone 视频流时展示）：
+ * - 左侧 112dp 宽、28dp 圆角苹果原生 CarPlay Dock（3 颗图标紧贴 09:41 5G 下方顶齐，第 3 颗为星瑞盾徽车标，点按切入原生座舱！）；
+ * - 右侧地图画布（随 splitCardsVisible 自动伸缩宽度，模拟真实 iPhone updateViewArea 收缩 safeArea 效果）。
+ */
+@Composable
+fun XingruiMockCarPlayStreamBackdrop(
+    darkMode: Boolean,
+    splitCardsVisible: Boolean = true,
+    onTapOemCarIcon: () -> Unit = {},
+    onTapWidgetsIcon: () -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    ProvideXingruiDensity {
+        val tokens = remember(darkMode) { XingruiDesignTokens.forMode(darkMode) }
+        val mapBg = if (darkMode) Color(0xFF1F2437) else Color(0xFFEDF1F8)
+        val mapWater = if (darkMode) Color(0xFF263352) else Color(0xFFD7E6FB)
+        val gridLine = if (darkMode) Color(0x18FFFFFF) else Color(0x1214161F)
+        val routeColor = if (darkMode) Color(0xFF5E9EFF) else Color(0xFF1F273B)
+
+        Box(modifier = modifier.fillMaxSize()) {
+            XingruiLiquidAmbientBackdrop(tokens = tokens)
+
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(18.dp),
+                horizontalArrangement = Arrangement.spacedBy(18.dp),
+            ) {
+                // 1) 方案 B 112dp 同宽同框苹果原生 CarPlay Dock（图标紧贴时间下方顶齐，切页 0 跳动）
+                LiquidGlassShell(
+                    tokens = tokens,
+                    backgroundColor = tokens.railBg,
+                    modifier = Modifier
+                        .width(112.dp)
+                        .fillMaxHeight(),
                 ) {
-                    Text("09:41", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                    Text("5G · 满格", color = Color(0x99EBEBF5), fontSize = 11.sp)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(top = 22.dp, bottom = 16.dp, start = 8.dp, end = 8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(
+                            text = "09:41",
+                            color = tokens.inkPrimary,
+                            fontSize = 25.sp,
+                            fontWeight = FontWeight.Bold,
+                            style = TextStyle(fontFeatureSettings = XingruiDesignTokens.TabularFeature),
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "▂▄▆█ 5G",
+                            color = tokens.inkSecondary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+
+                        Spacer(Modifier.height(26.dp))
+
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                        ) {
+                            // 地图图标（当前选中）
+                            Box(
+                                modifier = Modifier
+                                    .size(68.dp)
+                                    .shadow(8.dp, RoundedCornerShape(18.dp))
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(
+                                        Brush.linearGradient(
+                                            colors = listOf(Color(0xFF5AC8FA), Color(0xFF007AFF)),
+                                        ),
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Canvas(Modifier.size(32.dp)) {
+                                    val w = size.width
+                                    val h = size.height
+                                    val p = Path().apply {
+                                        moveTo(w * 0.5f, h * 0.14f)
+                                        lineTo(w * 0.84f, h * 0.84f)
+                                        lineTo(w * 0.5f, h * 0.68f)
+                                        lineTo(w * 0.16f, h * 0.84f)
+                                        close()
+                                    }
+                                    drawPath(p, color = Color.White)
+                                }
+                            }
+
+                            // 音频图标 -> 预览小组件
+                            Box(
+                                modifier = Modifier
+                                    .size(68.dp)
+                                    .shadow(6.dp, RoundedCornerShape(18.dp))
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(
+                                        Brush.linearGradient(
+                                            colors = listOf(Color(0xFFFF6482), Color(0xFFFA243C)),
+                                        ),
+                                    )
+                                    .clickable(onClick = onTapWidgetsIcon),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text("♪", color = Color.White, fontSize = 32.sp, fontWeight = FontWeight.Bold)
+                            }
+
+                            // 星瑞座舱 OEM 盾徽车标（点击触发 onHostUiRequested 切入星瑞原生座舱！）
+                            Box(
+                                modifier = Modifier
+                                    .size(68.dp)
+                                    .shadow(6.dp, RoundedCornerShape(18.dp))
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(
+                                        Brush.linearGradient(
+                                            colors = listOf(Color(0xFF3C4257), Color(0xFF1D202C)),
+                                        ),
+                                    )
+                                    .clickable(onClick = onTapOemCarIcon),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                XingruiGeelyShieldLogo(size = 38.dp, tint = Color.White)
+                            }
+                        }
+
+                        Spacer(Modifier.weight(1f))
+
+                        // 底部苹果九宫格键
+                        Box(
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(CircleShape)
+                                .background(tokens.subtleFill)
+                                .clickable(onClick = onTapWidgetsIcon),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Canvas(Modifier.size(22.dp)) {
+                                val r = 2.6.dp.toPx()
+                                val step = size.minDimension / 2f
+                                for (row in 0..2) {
+                                    for (col in 0..2) {
+                                        drawCircle(
+                                            color = tokens.inkPrimary,
+                                            radius = r,
+                                            center = Offset(col * step, row * step),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    MockDockAppIcon("高德", Color(0xFF0A84FF))
-                    MockDockAppIcon("音乐", Color(0xFFFF2D55))
-                    MockDockAppIcon("电话", Color(0xFF30D158))
-                }
-
+                // 2) 中央清爽高明度/深板岩导航地图卡（当右侧展开小卡片时精确留出 604dp 右侧安全区）
                 Box(
                     modifier = Modifier
-                        .size(34.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0x26FFFFFF)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text("■■", color = Color.White, fontSize = 11.sp)
-                }
-            }
-
-            // 中间高德地图导航大卡片
-            Box(
-                modifier = Modifier
-                    .weight(1.45f)
-                    .fillMaxHeight()
-                    .clip(RoundedCornerShape(26.dp))
-                    .background(
-                        Brush.linearGradient(
-                            colors = listOf(Color(0xFF132033), Color(0xFF0E1826), Color(0xFF152538)),
-                        ),
-                    )
-                    .border(0.8.dp, Color(0x26FFFFFF), RoundedCornerShape(26.dp)),
-            ) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val w = size.width
-                    val h = size.height
-                    // 模拟高德暗色道路网格与蓝色导航主路线
-                    drawLine(Color(0x1FFFFFFF), Offset(0f, h * 0.65f), Offset(w, h * 0.35f), strokeWidth = 18f)
-                    drawLine(Color(0x1AFFFFFF), Offset(w * 0.28f, 0f), Offset(w * 0.58f, h), strokeWidth = 14f)
-                    val route = Path().apply {
-                        moveTo(w * 0.48f, h * 0.92f)
-                        quadraticTo(w * 0.50f, h * 0.52f, w * 0.72f, h * 0.28f)
-                    }
-                    drawPath(route, color = Color(0xFF0A84FF), style = Stroke(width = 16f, cap = StrokeCap.Round))
-                    drawCircle(color = Color(0xFF5AC8FA), radius = 14f, center = Offset(w * 0.50f, h * 0.78f))
-                }
-
-                // 左上角高德转向引导卡
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(18.dp)
-                        .width(260.dp)
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(Color(0xE6161C28))
-                        .border(0.8.dp, Color(0x385AC8FA), RoundedCornerShape(20.dp))
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text("280 米后 右转", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                    Text("进入 星瑞大道 · 预计 12 分钟到达", color = Color(0xB3EBEBF5), fontSize = 13.sp)
-                }
-
-                // 左下角巡航车速标
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(18.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0xD9161C28))
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.Bottom,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text("58", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-                    Text("km/h · 模拟 CarPlay 投屏中", color = Color(0x99EBEBF5), fontSize = 12.sp)
-                }
-            }
-
-            // 右侧音乐与行程分屏卡
-            Column(
-                modifier = Modifier
-                    .weight(0.85f)
-                    .fillMaxHeight(),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                Column(
-                    modifier = Modifier
                         .weight(1f)
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(26.dp))
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(Color(0xFF231B32), Color(0xFF151824)),
-                            ),
-                        )
-                        .border(0.8.dp, Color(0x26FFFFFF), RoundedCornerShape(26.dp))
-                        .padding(20.dp),
-                    verticalArrangement = Arrangement.SpaceBetween,
+                        .fillMaxHeight()
+                        .padding(end = if (splitCardsVisible) 604.dp else 0.dp)
+                        .clip(RoundedCornerShape(XingruiDesignTokens.RadiusShell))
+                        .background(mapBg),
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("正在播放 · Boom 3D NEON 已激活", color = Color(0xFF5AC8FA), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        Text("晴天 (车载无损空间声场)", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                        Text("周杰伦 · 叶惠美", color = Color(0xB3EBEBF5), fontSize = 14.sp)
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                    ) {
-                        Text("⏮", color = Color.White, fontSize = 22.sp)
-                        Text("⏸", color = Color.White, fontSize = 24.sp)
-                        Text("⏭", color = Color.White, fontSize = 22.sp)
-                    }
-                }
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val w = size.width
+                        val h = size.height
 
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(24.dp))
-                        .background(Color(0xD9171C26))
-                        .border(0.8.dp, Color(0x26FFFFFF), RoundedCornerShape(24.dp))
-                        .padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text("提示：试试点右侧边缘「车控」拉手或向左滑", color = Color(0xFF5AC8FA), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    Text("投屏态下打开设置调音效/看油耗将保持连接不断开", color = Color(0xB3EBEBF5), fontSize = 12.sp)
+                        // 横向柔和河道带
+                        val river = Path().apply {
+                            moveTo(0f, h * 0.36f)
+                            cubicTo(w * 0.35f, h * 0.30f, w * 0.65f, h * 0.38f, w, h * 0.32f)
+                            lineTo(w, h * 0.46f)
+                            cubicTo(w * 0.65f, h * 0.52f, w * 0.35f, h * 0.44f, 0f, h * 0.50f)
+                            close()
+                        }
+                        drawPath(river, color = mapWater)
+
+                        // 城市街区清爽网格
+                        for (i in 1..4) {
+                            val x = w * (i / 5f)
+                            drawLine(gridLine, Offset(x, 0f), Offset(x, h), strokeWidth = 2f)
+                        }
+                        for (j in 1..4) {
+                            val y = h * (j / 5f)
+                            drawLine(gridLine, Offset(0f, y), Offset(w, y), strokeWidth = 2f)
+                        }
+
+                        // 主导航流线道路
+                        val route = Path().apply {
+                            moveTo(w * 0.42f, h)
+                            cubicTo(w * 0.47f, h * 0.62f, w * 0.52f, h * 0.32f, w, h * 0.14f)
+                        }
+                        drawPath(
+                            route,
+                            color = routeColor.copy(alpha = 0.25f),
+                            style = Stroke(width = 34f, cap = StrokeCap.Round),
+                        )
+                        drawPath(
+                            route,
+                            color = routeColor,
+                            style = Stroke(width = 20f, cap = StrokeCap.Round),
+                        )
+
+                        // 导航光标圆盘
+                        val carPos = Offset(w * 0.465f, h * 0.74f)
+                        drawCircle(color = Color.White, radius = 24f, center = carPos)
+                        val arrow = Path().apply {
+                            moveTo(carPos.x, carPos.y - 11f)
+                            lineTo(carPos.x + 9f, carPos.y + 9f)
+                            lineTo(carPos.x, carPos.y + 4f)
+                            lineTo(carPos.x - 9f, carPos.y + 9f)
+                            close()
+                        }
+                        drawPath(arrow, color = Color(0xFF14161F))
+                    }
+
+                    // 左上角转向引导大卡
+                    LiquidGlassShell(
+                        tokens = tokens,
+                        cornerRadius = 24.dp,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(20.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 24.dp, vertical = 18.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(18.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(62.dp)
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(tokens.activePillBg),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text("↱", color = tokens.activePillText, fontSize = 34.sp, fontWeight = FontWeight.ExtraBold)
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "380 米右转",
+                                    color = tokens.inkPrimary,
+                                    fontSize = 34.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                )
+                                Text(
+                                    text = "进入世纪大道辅路",
+                                    color = tokens.inkSecondary,
+                                    fontSize = 21.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+
+                    // 左下角剩余时间胶囊
+                    LiquidGlassShell(
+                        tokens = tokens,
+                        cornerRadius = 22.dp,
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(20.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .height(66.dp)
+                                .padding(horizontal = 26.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        ) {
+                            Text(
+                                text = "18 分钟",
+                                color = tokens.inkPrimary,
+                                fontSize = 28.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                            )
+                            Text(
+                                text = "12.4 公里 · 09:59 到达",
+                                color = tokens.inkSecondary,
+                                fontSize = 22.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-@Composable
-private fun MockDockAppIcon(label: String, color: Color) {
-    Box(
-        modifier = Modifier
-            .size(46.dp)
-            .clip(RoundedCornerShape(13.dp))
-            .background(color),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(label, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-    }
-}
-
 /**
- * 仅在 Mac 电脑虚拟车机窗口底部显示的「星瑞实况模拟调试台」（可一键折叠）。
+ * 桌面虚拟车机轻量联调胶囊（默认折叠为右上/右下小圆点，绝不遮挡正式 UI 截图与交互验收）。
  */
 @Composable
 fun XingruiEmulatorMockBar(
     mockStreaming: Boolean,
     onToggleMockStreaming: () -> Unit,
+    mockFlymeBottomBar: Boolean,
+    onToggleMockFlymeBottomBar: () -> Unit,
+    darkMode: Boolean,
+    onToggleAppearance: () -> Unit,
     drawerOpen: Boolean,
     onToggleDrawer: () -> Unit,
     onRefreshPairedPhones: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     ProvideXingruiDensity {
-        var collapsed by remember { mutableStateOf(false) }
+        var collapsed by remember { mutableStateOf(true) }
         var reverseStep by remember { mutableIntStateOf(0) }
         var radarStep by remember { mutableIntStateOf(0) }
         var alertStep by remember { mutableIntStateOf(0) }
@@ -280,55 +463,46 @@ fun XingruiEmulatorMockBar(
 
         Row(
             modifier = modifier
-                .windowInsetsPadding(WindowInsets.safeDrawing)
-                .padding(start = 14.dp, bottom = 10.dp, end = 14.dp)
+                .padding(start = 152.dp, top = 4.dp, end = 22.dp)
                 .clip(RoundedCornerShape(999.dp))
-                .background(Color(0xE6101520))
-                .border(1.dp, Color(0x665AC8FA), RoundedCornerShape(999.dp))
+                .background(if (collapsed) Color(0x38181B26) else Color(0xEB181B26))
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 7.dp),
+                .padding(horizontal = 8.dp, vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(999.dp))
-                    .background(Color(0x330A84FF))
                     .clickable { collapsed = !collapsed }
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Box(
                     modifier = Modifier
                         .size(7.dp)
                         .clip(CircleShape)
-                        .background(Color(0xFF30D158)),
+                        .background(XingruiDesignTokens.BrandGreen),
                 )
                 Text(
-                    text = if (collapsed) "展开 Mac 联调台" else "Mac 虚拟车机联调台",
-                    color = Color(0xFF5AC8FA),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
+                    text = if (collapsed) "联调" else "收起联调",
+                    color = Color(0xFFF5F5F7),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
                 )
             }
 
             if (!collapsed) {
-                MockChip(
-                    label = if (mockStreaming) "退出模拟投屏" else "1.模拟CarPlay投屏",
-                    active = mockStreaming,
-                    onClick = onToggleMockStreaming,
-                )
-                MockChip(
-                    label = if (drawerOpen) "收起车控抽屉" else "2.舒适车控抽屉",
-                    active = drawerOpen,
-                    onClick = onToggleDrawer,
-                )
+                MockChip(if (mockStreaming) "切座舱页" else "切投屏导航", mockStreaming, onToggleMockStreaming)
+                MockChip(if (darkMode) "切浅色" else "切深色", false, onToggleAppearance)
+                MockChip(if (mockFlymeBottomBar) "全屏 1080" else "底栏 968", mockFlymeBottomBar, onToggleMockFlymeBottomBar)
+                MockChip("快捷浮卡", drawerOpen, onToggleDrawer)
                 MockChip(
                     label = when (reverseStep) {
-                        1 -> "3.R挡轨迹(右打轮)"
-                        2 -> "3.R挡轨迹(左打轮)"
-                        else -> "3.模拟R挡倒车线"
+                        1 -> "倒车线：右"
+                        2 -> "倒车线：左"
+                        else -> "倒车线"
                     },
                     active = reverseStep > 0,
                     onClick = {
@@ -342,9 +516,9 @@ fun XingruiEmulatorMockBar(
                 )
                 MockChip(
                     label = when (radarStep) {
-                        1 -> "4.雷达黄橙(62cm)"
-                        2 -> "4.雷达红危(26cm)"
-                        else -> "4.四角雷达光弧"
+                        1 -> "雷达中距"
+                        2 -> "雷达红区"
+                        else -> "四角雷达"
                     },
                     active = radarStep > 0,
                     onClick = {
@@ -354,9 +528,9 @@ fun XingruiEmulatorMockBar(
                 )
                 MockChip(
                     label = when (alertStep) {
-                        1 -> "5.灵动岛:P档未关窗"
-                        2 -> "5.灵动岛:胎温过热"
-                        else -> "5.灵动岛护车预警"
+                        1 -> "未关窗提醒"
+                        2 -> "胎温提醒"
+                        else -> "护车提醒"
                     },
                     active = alertStep > 0,
                     onClick = {
@@ -366,17 +540,17 @@ fun XingruiEmulatorMockBar(
                             1 -> ActiveVehicleGuard.GuardAlert(
                                 kind = ActiveVehicleGuard.AlertKind.UNCLOSED_DOOR_OR_WINDOW,
                                 severity = ActiveVehicleGuard.AlertSeverity.CRITICAL,
-                                title = "P 档驻车提醒：副驾窗与天窗尚未关严",
-                                detail = "离车前可点右侧按钮一键升齐四窗与天窗防进水防盗",
+                                title = "副驾窗与天窗尚未关严",
+                                detail = "离车前可点击右侧按钮升齐全部车窗",
                                 timestampMs = now,
                                 showCloseAllWindowsAction = true,
                                 unclosedItems = listOf("副驾窗", "全景天窗"),
                             )
                             2 -> ActiveVehicleGuard.GuardAlert(
                                 kind = ActiveVehicleGuard.AlertKind.TIRE_OVERHEAT,
-                                severity = ActiveVehicleGuard.AlertSeverity.CRITICAL,
-                                title = "左前轮胎温偏高 (82°C)",
-                                detail = "建议减速驶入就近服务区降温检查胎压",
+                                severity = ActiveVehicleGuard.AlertSeverity.WARNING,
+                                title = "左前轮胎温偏高（82°C）",
+                                detail = "建议适当减速并留意胎压变化",
                                 timestampMs = now,
                                 showCloseAllWindowsAction = false,
                             )
@@ -386,7 +560,7 @@ fun XingruiEmulatorMockBar(
                     },
                 )
                 MockChip(
-                    label = if (mockPhonesInjected) "6.已注入双iPhone" else "6.模拟多台iPhone",
+                    label = if (mockPhonesInjected) "多手机：开" else "多手机",
                     active = mockPhonesInjected,
                     onClick = {
                         mockPhonesInjected = !mockPhonesInjected
@@ -395,7 +569,7 @@ fun XingruiEmulatorMockBar(
                                 listOf(
                                     PairedIphoneRegistry.PairedIphoneItem(
                                         address = "AA:BB:CC:11:22:01",
-                                        displayName = "西里的 iPhone 16 Pro",
+                                        displayName = "西里的 iPhone",
                                         isBluetoothConnected = true,
                                         isPreferred = true,
                                         isActiveCarPlay = true,
@@ -403,7 +577,7 @@ fun XingruiEmulatorMockBar(
                                     ),
                                     PairedIphoneRegistry.PairedIphoneItem(
                                         address = "AA:BB:CC:11:22:02",
-                                        displayName = "备用 iPhone 15",
+                                        displayName = "家人的 iPhone",
                                         isBluetoothConnected = true,
                                         isPreferred = false,
                                         isActiveCarPlay = false,
@@ -428,22 +602,21 @@ private fun MockChip(
     active: Boolean,
     onClick: () -> Unit,
 ) {
-    val bg = if (active) Color(0x4730D158) else Color(0x1FFFFFFF)
-    val border = if (active) Color(0x9930D158) else Color(0x33FFFFFF)
+    val bg = if (active) Color(0xFFFFFFFF) else Color(0x24FFFFFF)
+    val txt = if (active) Color(0xFF14161F) else Color(0xFFF5F7FC)
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(999.dp))
             .background(bg)
-            .border(0.8.dp, border, RoundedCornerShape(999.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 11.dp, vertical = 5.dp),
+            .padding(horizontal = 14.dp, vertical = 5.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
-            color = Color(0xFFF5F5F7),
-            fontSize = 12.sp,
-            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+            color = txt,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold,
             maxLines = 1,
         )
     }

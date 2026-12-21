@@ -6,18 +6,15 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -27,9 +24,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -37,12 +34,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.shilapi.xcertplay.xingrui.XingruiDesignTokens
 import java.util.Locale
 
 /**
- * 顶部苹果灵动岛护车预警胶囊（严格遵守 Android 9 E02 零实时动态模糊红线）：
- * - 采用预烘焙深色半透明液态玻璃多层渐变 + 1dp 高光描边，帧耗时 <0.3ms；
- * - 命中挂 P 档/熄火未开主驾门车窗未关严时，右侧直接展示醒目「一键升齐四窗」按钮。
+ * L0 无感场景与安全提醒悬浮胶囊（取消常驻伪灵动岛黑条，仅在事件触发时浮现轻量液态玻璃横幅，支持一键撤销/升窗）。
  */
 @Composable
 fun DynamicIslandBanner(
@@ -50,7 +46,9 @@ fun DynamicIslandBanner(
     onCloseAllWindows: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    darkMode: Boolean = true,
 ) {
+    val tokens = XingruiDesignTokens.forMode(darkMode)
     AnimatedVisibility(
         visible = alert != null,
         enter = fadeIn() + slideInVertically(initialOffsetY = { -it / 2 }),
@@ -58,35 +56,28 @@ fun DynamicIslandBanner(
         modifier = modifier,
     ) {
         if (alert != null) {
-            val accentColor = when (alert.severity) {
-                ActiveVehicleGuard.AlertSeverity.CRITICAL -> Color(0xFFFF453A)
-                ActiveVehicleGuard.AlertSeverity.WARNING -> Color(0xFFFF9F0A)
-                ActiveVehicleGuard.AlertSeverity.INFO -> Color(0xFF0A84FF)
+            val dotColor = when (alert.severity) {
+                ActiveVehicleGuard.AlertSeverity.CRITICAL -> tokens.dangerRed
+                ActiveVehicleGuard.AlertSeverity.WARNING -> tokens.warningAmber
+                ActiveVehicleGuard.AlertSeverity.INFO -> tokens.iosSwitchGreen
             }
-            val borderColor = accentColor.copy(alpha = 0.58f)
-            val glassBg = Brush.verticalGradient(
-                colors = listOf(
-                    Color(0xEB222731),
-                    Color(0xEB11141B),
-                ),
-            )
+            val shape = RoundedCornerShape(24.dp)
 
             Row(
                 modifier = Modifier
-                    .widthIn(min = 320.dp, max = 720.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(glassBg)
-                    .border(width = 1.dp, color = borderColor, shape = RoundedCornerShape(999.dp))
-                    .padding(horizontal = 18.dp, vertical = 12.dp),
+                    .widthIn(min = 380.dp, max = 760.dp)
+                    .shadow(14.dp, shape, ambientColor = Color(0x28000000), spotColor = Color(0x2E000000))
+                    .clip(shape)
+                    .background(tokens.popoverBg)
+                    .padding(horizontal = 24.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                // 左侧状态脉冲光点
                 Box(
                     modifier = Modifier
-                        .size(12.dp)
+                        .size(11.dp)
                         .clip(CircleShape)
-                        .background(accentColor),
+                        .background(dotColor),
                 )
 
                 Column(
@@ -95,38 +86,38 @@ fun DynamicIslandBanner(
                 ) {
                     Text(
                         text = alert.title,
-                        color = Color(0xFFF5F7FA),
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        color = tokens.inkPrimary,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        text = alert.detail,
-                        color = Color(0xFFB8C0CE),
-                        fontSize = 13.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    if (alert.detail.isNotBlank()) {
+                        Text(
+                            text = alert.detail,
+                            color = tokens.inkSecondary,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
 
                 if (alert.showCloseAllWindowsAction) {
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(
-                                Brush.horizontalGradient(
-                                    colors = listOf(Color(0xFF0A84FF), Color(0xFF30D158)),
-                                ),
-                            )
+                            .height(44.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(tokens.activePillBg)
                             .clickable(onClick = onCloseAllWindows)
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                            .padding(horizontal = 18.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = "一键升齐四窗",
-                            color = Color.White,
-                            fontSize = 13.sp,
+                            text = "四窗全关",
+                            color = tokens.activePillText,
+                            fontSize = 19.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                         )
@@ -135,16 +126,18 @@ fun DynamicIslandBanner(
 
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0x33FFFFFF))
+                        .height(44.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(tokens.subtleFill)
                         .clickable(onClick = onDismiss)
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                        .padding(horizontal = 16.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         text = "知道了",
-                        color = Color(0xFFE5EAF2),
-                        fontSize = 12.sp,
+                        color = tokens.inkPrimary,
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                     )
                 }
@@ -154,7 +147,7 @@ fun DynamicIslandBanner(
 }
 
 /**
- * 挂 P 档弹出的苹果三圆环单次行程摘要卡（drawWithCache 零重组绘制）。
+ * 挂 P 档弹出的单次行程摘要卡（Siri 多色渐变圆环 + 大屏清晰字号）。
  */
 @Composable
 fun SingleTripRingCardBanner(
@@ -162,55 +155,57 @@ fun SingleTripRingCardBanner(
     maintenanceStatus: MaintenanceLedger.MaintenanceStatus? = null,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    darkMode: Boolean = true,
 ) {
-    val glassBg = Brush.verticalGradient(
-        colors = listOf(Color(0xEB1E242E), Color(0xEB10141C)),
-    )
+    val tokens = XingruiDesignTokens.forMode(darkMode)
+    val shape = RoundedCornerShape(24.dp)
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .widthIn(max = 560.dp)
-            .clip(RoundedCornerShape(24.dp))
-            .background(glassBg)
-            .border(1.dp, Color(0x44FFFFFF), RoundedCornerShape(24.dp))
-            .padding(horizontal = 20.dp, vertical = 16.dp),
+            .widthIn(max = 620.dp)
+            .shadow(14.dp, shape)
+            .clip(shape)
+            .background(tokens.popoverBg)
+            .padding(horizontal = 24.dp, vertical = 18.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(18.dp),
     ) {
-        // 苹果健身风三层圆环（里程 / 油耗效率 / 畅通行驶）
         Box(
             modifier = Modifier
-                .size(84.dp)
+                .size(80.dp)
                 .drawWithCache {
                     val strokeOuter = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round)
                     val strokeMid = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round)
-                    val strokeInner = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round)
                     onDrawBehind {
-                        fun drawRing(inset: Float, progress: Float, color: Color, stroke: Stroke) {
-                            val topLeft = Offset(inset, inset)
-                            val arcSize = Size(size.width - inset * 2f, size.height - inset * 2f)
-                            drawArc(
-                                color = color.copy(alpha = 0.22f),
-                                startAngle = -90f,
-                                sweepAngle = 360f,
-                                useCenter = false,
-                                topLeft = topLeft,
-                                size = arcSize,
-                                style = stroke,
-                            )
-                            drawArc(
-                                color = color,
-                                startAngle = -90f,
-                                sweepAngle = 360f * progress.coerceIn(0.05f, 1f),
-                                useCenter = false,
-                                topLeft = topLeft,
-                                size = arcSize,
-                                style = stroke,
-                            )
-                        }
-                        drawRing(4.dp.toPx(), card.distanceRingProgress, Color(0xFFFF375F), strokeOuter)
-                        drawRing(14.dp.toPx(), card.fuelEfficiencyRingProgress, Color(0xFF30D158), strokeMid)
-                        drawRing(23.dp.toPx(), card.smoothDrivingRingProgress, Color(0xFF64D2FF), strokeInner)
+                        val inset1 = 5.dp.toPx()
+                        drawArc(
+                            color = tokens.inkSecondary.copy(alpha = 0.18f),
+                            startAngle = -90f,
+                            sweepAngle = 360f,
+                            useCenter = false,
+                            topLeft = Offset(inset1, inset1),
+                            size = Size(size.width - inset1 * 2f, size.height - inset1 * 2f),
+                            style = strokeOuter,
+                        )
+                        drawArc(
+                            brush = XingruiDesignTokens.SiriHorizontalBrush,
+                            startAngle = -90f,
+                            sweepAngle = 360f * card.distanceRingProgress.coerceIn(0.08f, 1f),
+                            useCenter = false,
+                            topLeft = Offset(inset1, inset1),
+                            size = Size(size.width - inset1 * 2f, size.height - inset1 * 2f),
+                            style = strokeOuter,
+                        )
+                        val inset2 = 16.dp.toPx()
+                        drawArc(
+                            color = tokens.iosSwitchGreen.copy(alpha = 0.85f),
+                            startAngle = -90f,
+                            sweepAngle = 360f * card.fuelEfficiencyRingProgress.coerceIn(0.08f, 1f),
+                            useCenter = false,
+                            topLeft = Offset(inset2, inset2),
+                            size = Size(size.width - inset2 * 2f, size.height - inset2 * 2f),
+                            style = strokeMid,
+                        )
                     }
                 },
         )
@@ -219,55 +214,45 @@ fun SingleTripRingCardBanner(
             val l100 = card.litersPer100Km?.let {
                 String.format(Locale.US, "%.1f L/100km", it)
             } ?: "短途参考"
-            val costText = card.costPerKmYuan?.let {
-                String.format(Locale.US, "约 %.2f 元/km", it)
-            } ?: "—"
             Text(
-                text = String.format(Locale.US, "本次 %.1f km · %d 分钟", card.distanceKm, card.totalMinutes),
-                color = Color.White,
-                fontSize = 17.sp,
+                text = String.format(Locale.US, "%.1f km · %d 分钟", card.distanceKm, card.totalMinutes),
+                color = tokens.inkPrimary,
+                fontSize = 24.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
             )
             Text(
-                text = "$l100 · 耗油 ${String.format(Locale.US, "%.2f L", card.fuelUsedLiters)} · $costText",
-                color = Color(0xFF8CE99A),
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
+                text = "$l100 · 耗油 ${String.format(Locale.US, "%.2f L", card.fuelUsedLiters)}",
+                color = tokens.inkSecondary,
+                fontSize = 19.sp,
+                fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
-            )
-            Text(
-                text = card.subtitle,
-                color = Color(0xFFAAB3C2),
-                fontSize = 12.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
             )
             if (maintenanceStatus != null && maintenanceStatus.urgency != MaintenanceLedger.Urgency.NORMAL) {
-                Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = maintenanceStatus.summaryText,
                     color = if (maintenanceStatus.urgency == MaintenanceLedger.Urgency.OVERDUE) {
-                        Color(0xFFFF453A)
+                        tokens.dangerRed
                     } else {
-                        Color(0xFFFFD60A)
+                        tokens.warningAmber
                     },
-                    fontSize = 12.sp,
+                    fontSize = 17.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
         }
 
-        Spacer(modifier = Modifier.width(4.dp))
         Box(
             modifier = Modifier
-                .clip(RoundedCornerShape(999.dp))
-                .background(Color(0x2EFFFFFF))
+                .height(44.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(tokens.subtleFill)
                 .clickable(onClick = onDismiss)
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 18.dp),
+            contentAlignment = Alignment.Center,
         ) {
-            Text(text = "关闭", color = Color(0xFFE5EAF2), fontSize = 12.sp)
+            Text(text = "关闭", color = tokens.inkPrimary, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
         }
     }
 }

@@ -241,11 +241,13 @@ object SignalRegistry {
         ),
         SignalSpec(
             key = "seat_heating_e02",
-            label = "座椅加热 (E02 Function)",
-            channel = Channel.ADAPT_API_FUNCTION,
+            label = "座椅加热 (E02 Function / 昆仑版走 VHAL 0x1540050B 0..2档)",
+            channel = Channel.DUAL,
+            vhalPropertyId = 0x1540050B,
+            vhalAreas = listOf(0x1, 0x4),
             adaptApiId = 356517131,
             adaptApiAreas = listOf(1, 4, 5),
-            valueRangeHint = "0..3",
+            valueRangeHint = "昆仑版 VHAL -2..2 (0..2档)",
         ),
         SignalSpec(
             key = "seat_occupancy_driver_e02",
@@ -306,12 +308,29 @@ object SignalRegistry {
             valueRangeHint = "true=折叠,false=展开",
         ),
         SignalSpec(
+            key = "bcm_light_dipped_beam",
+            label = "近光灯点亮状态 (003355 实车 SUPPORTED 日夜/隧道主判据)",
+            channel = Channel.ADAPT_API_FUNCTION,
+            adaptApiId = 554832896,
+            adaptApiAreas = listOf(0),
+            valueRangeHint = "1=开启(夜间/隧道),0=关闭",
+        ),
+        SignalSpec(
+            key = "front_wiper_state",
+            label = "前雨刮器挡位状态 (E02 目录 553713920 替代 sensorMgr=false 的雨刮关窗信号)",
+            channel = Channel.DUAL,
+            vhalPropertyId = 0x11400E07,
+            adaptApiId = 553713920,
+            adaptApiAreas = listOf(0),
+            valueRangeHint = "0=关,553713921=AUTO待机(不触发),553713922=低速,553713923=高速,553713924=快速",
+        ),
+        SignalSpec(
             key = "display_day_night_e02",
-            label = "车机全局日夜模式 (E02)",
+            label = "车机全局日夜模式 (E02 003355 实测返回无效常量 538247429，仅保留对账)",
             channel = Channel.ADAPT_API_FUNCTION,
             adaptApiId = 538247424,
             adaptApiAreas = listOf(0),
-            valueRangeHint = "0=黑夜,1=白天,4=自动",
+            valueRangeHint = "实车改走近光灯 554832896",
         ),
         // 座椅与后视镜位置传感器（仅只读采样验证 POS 回读有效性）
         SignalSpec(
