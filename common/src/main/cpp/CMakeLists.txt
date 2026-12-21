@@ -21,13 +21,17 @@ target_compile_options(
     -fno-exceptions
     -fno-rtti
     -fvisibility=hidden
+    -ffunction-sections
+    -fdata-sections
 )
 
-# 16KB page-size alignment for modern Android NDK 28 toolchains
+# 16KB page-size alignment + 剥离未导出内部算法符号（仅保留 JNIEXPORT 入口）
 target_link_options(
     xingrui_dsp
     PRIVATE
     "-Wl,-z,max-page-size=16384"
+    "-Wl,--gc-sections"
+    "-Wl,--exclude-libs,ALL"
 )
 
 find_library(log-lib log)

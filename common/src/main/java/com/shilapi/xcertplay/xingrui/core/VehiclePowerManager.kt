@@ -22,9 +22,9 @@ import java.util.concurrent.CopyOnWriteArrayList
 object VehiclePowerManager {
     private const val TAG = "xingrui-power"
 
-    const val ACTION_AVNOFF = "ecarx.intent.action.power.AVNOFF"
-    const val ACTION_AVNON = "ecarx.intent.action.power.AVNON"
-    const val ACTION_STRMODE = "ecarx.intent.action.power.STRMODE"
+    val ACTION_AVNOFF: String get() = ObfuscatedVault.avnoffAction
+    val ACTION_AVNON: String get() = ObfuscatedVault.avnonAction
+    val ACTION_STRMODE: String get() = ObfuscatedVault.strmodeAction
     const val ACTION_QUICKBOOT_POWEROFF = "android.intent.action.QUICKBOOT_POWEROFF"
 
     enum class PowerState {

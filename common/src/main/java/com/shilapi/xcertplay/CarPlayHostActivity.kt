@@ -2409,10 +2409,9 @@ class CarPlayHostActivity : ComponentActivity() {
                     if (controllerGeneration != restartGeneration) return@runOnUiThread
                     controller?.sendTouch(emptyList())
                     if (menuOpen) cancelSettingsEdits()
-                    xingruiClimateDrawerOpen = false
-                    xingruiPrimaryPage = XingruiPrimaryPage.CABIN
-                    xingruiNativePageForcedOverStream = true
-                    appendLog("iPhone CarPlay OEM icon tapped -> entered Xingrui native cabin")
+                    xingruiNativePageForcedOverStream = false
+                    xingruiClimateDrawerOpen = !xingruiClimateDrawerOpen
+                    appendLog("iPhone CarPlay OEM icon tapped -> toggled floating cockpit modal")
                 }
             }
 
@@ -3121,9 +3120,13 @@ class CarPlayHostActivity : ComponentActivity() {
         updateResolutionMenu()
     }
 
-    private fun saveSettingsAndReconnect(forceReconnect: Boolean = false) {
+    private fun saveSettingsAndReconnect(
+        forceReconnect: Boolean = false,
+        allowSaveWithoutMfi: Boolean = false,
+    ) {
         if (!menuOpen) return
-        if (!validateMfiSettings()) return
+        val mfiValid = validateMfiSettings()
+        if (!mfiValid && !allowSaveWithoutMfi) return
         if (!validateManualHotspotSettings()) return
         if (!validateWebDisplaySettings()) return
         VehicleProfileRepository(this).save(VehicleProfileRepository.Selection(vehicleProfileJson, vehicleProfileSource))
@@ -3132,7 +3135,13 @@ class CarPlayHostActivity : ComponentActivity() {
         val negotiationChanged = forceReconnect || (captureNegotiationSnapshot() != settingsNegotiationSnapshot)
         settingsBaseline = null
         settingsNegotiationSnapshot = null
-        finishSettingsMenu("Settings saved", reconnectRequired = negotiationChanged)
+        finishSettingsMenu(
+            prefix = if (mfiValid) "Settings saved" else "Settings saved (pending MFi)",
+            reconnectRequired = mfiValid && negotiationChanged,
+        )
+        if (!mfiValid) {
+            Toast.makeText(this, "设置已保存；连接 CarPlay 前请先导入本地证书", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun cancelSettingsEdits() {
@@ -3814,12 +3823,12 @@ class CarPlayHostActivity : ComponentActivity() {
                     darkMode = effectiveDark,
                     splitCardsVisible = xingruiQuickCapsuleEnabled && xingruiSplitCardsVisible,
                     onTapOemCarIcon = {
-                        xingruiPrimaryPage = XingruiPrimaryPage.CABIN
-                        xingruiNativePageForcedOverStream = true
+                        xingruiClimateDrawerOpen = !xingruiClimateDrawerOpen
                     },
                     onTapWidgetsIcon = {
-                        xingruiPrimaryPage = XingruiPrimaryPage.WIDGETS
-                        xingruiNativePageForcedOverStream = true
+                        xingruiInitialSettingsTab = XingruiSettingsTab.AUTOMATION
+                        xingruiAdvancedSettingsOpen = false
+                        openSettingsMenu()
                     },
                 )
             }
@@ -3828,44 +3837,8 @@ class CarPlayHostActivity : ComponentActivity() {
                 menuOpen && xingruiAdvancedSettingsOpen -> SettingsScreen()
                 menuOpen -> XingruiSettingsOverlay(effectiveDark, cockpitSnap, climateSnap, effectiveStreamActive)
                 homeVisible -> {
-                    val displayedPage = if (xingruiPrimaryPage == XingruiPrimaryPage.WIDGETS) {
-                        XingruiPrimaryPage.WIDGETS
-                    } else {
-                        XingruiPrimaryPage.CABIN
-                    }
                     XingruiHomeScreen(
                         darkMode = effectiveDark,
-                        currentPage = displayedPage,
-                        onSelectPage = { target ->
-                            when (target) {
-                                XingruiPrimaryPage.NAV_SPLIT -> {
-                                    xingruiPrimaryPage = XingruiPrimaryPage.NAV_SPLIT
-                                    if (effectiveStreamActive) {
-                                        xingruiNativePageForcedOverStream = false
-                                    } else if (isRunningOnDesktopEmulator) {
-                                        xingruiEmulatorMockStreaming = true
-                                        xingruiNativePageForcedOverStream = false
-                                    } else {
-                                        forceReconnectManually()
-                                    }
-                                }
-                                XingruiPrimaryPage.WIDGETS -> {
-                                    controller?.sendTouch(emptyList())
-                                    xingruiPrimaryPage = XingruiPrimaryPage.WIDGETS
-                                    xingruiNativePageForcedOverStream = true
-                                }
-                                XingruiPrimaryPage.CABIN -> {
-                                    controller?.sendTouch(emptyList())
-                                    xingruiPrimaryPage = XingruiPrimaryPage.CABIN
-                                    xingruiNativePageForcedOverStream = true
-                                }
-                                XingruiPrimaryPage.SETTINGS -> {
-                                    xingruiInitialSettingsTab = XingruiSettingsTab.AUTOMATION
-                                    xingruiAdvancedSettingsOpen = false
-                                    openSettingsMenu()
-                                }
-                            }
-                        },
                         statusText = connectionStatus,
                         wireless = handshakeTimeline?.wireless ?: wirelessEnabled,
                         mfiReady = isMfiReadyForStart(),
@@ -3875,27 +3848,16 @@ class CarPlayHostActivity : ComponentActivity() {
                             xingruiAdvancedSettingsOpen = false
                             openSettingsMenu()
                         },
-                        onOpenDisplaySettings = {
-                            xingruiInitialSettingsTab = XingruiSettingsTab.DISPLAY
-                            xingruiAdvancedSettingsOpen = false
-                            openSettingsMenu()
-                        },
-                        onOpenDvrSettings = {
-                            xingruiInitialSettingsTab = XingruiSettingsTab.CAMERA
-                            xingruiAdvancedSettingsOpen = false
-                            openSettingsMenu()
-                        },
-                        onLaunch360 = { launchCar360ZeroConflict() },
                         onToggleAppearance = { toggleQuickAppearanceMode() },
-                        onToggleSpatialAudio = {
-                            XingruiCockpitCoordinator.updateBoomConfig { it.copy(enabled = !it.enabled) }
+                        onReturnCarHome = {
+                            if (!CarQuickActions.returnToOriginalCarHome(this@CarPlayHostActivity)) {
+                                Toast.makeText(this@CarPlayHostActivity, "无法回到原车桌面", Toast.LENGTH_SHORT).show()
+                            }
                         },
                         onOneClickRestoreExit = { xingruiShowHomeExitDialog = true },
                         modifier = Modifier.graphicsLayer { alpha = homeAlpha.value },
                         climateState = climateSnap,
-                        climateActions = drawerActions,
                         cockpitSnapshot = cockpitSnap,
-                        climateSummaryText = climateSnap.formatCapsuleSummary(),
                         onOpenClimateDrawer = { xingruiClimateDrawerOpen = !xingruiClimateDrawerOpen },
                         pairedPhones = xingruiPairedPhones,
                         onSelectPairedPhone = { item -> switchTargetIphone(item) },
@@ -3974,13 +3936,11 @@ class CarPlayHostActivity : ComponentActivity() {
                     cockpitSnapshot = cockpitSnap,
                     onOpenFullCabin = {
                         controller?.sendTouch(emptyList())
-                        xingruiPrimaryPage = XingruiPrimaryPage.CABIN
-                        xingruiNativePageForcedOverStream = true
+                        xingruiClimateDrawerOpen = true
                     },
                     onOpenWidgetsPage = {
                         controller?.sendTouch(emptyList())
-                        xingruiPrimaryPage = XingruiPrimaryPage.WIDGETS
-                        xingruiNativePageForcedOverStream = true
+                        xingruiClimateDrawerOpen = true
                     },
                     onOpenSettings = {
                         xingruiInitialSettingsTab = XingruiSettingsTab.AUTOMATION
@@ -4003,7 +3963,7 @@ class CarPlayHostActivity : ComponentActivity() {
                 )
             }
 
-            // 5) L2 紧凑悬浮快捷空调浮卡（4s 无操作自动收起，支持在导航/小组件/座舱/设置任意页随时呼出）
+            // 5) L2 唯一居中悬浮车控大弹窗（5s 无操作自动收起，支持在 CarPlay 导航/待机/设置任意页随时呼出）
             if (!safeAreaEditorActive) {
                 XingruiClimateDrawerSheet(
                     visible = xingruiClimateDrawerOpen,
@@ -4011,12 +3971,20 @@ class CarPlayHostActivity : ComponentActivity() {
                     actions = drawerActions,
                     onDismiss = { xingruiClimateDrawerOpen = false },
                     darkMode = effectiveDark,
-                    anchorAtTop = !homeVisible && !menuOpen,
-                    onOpenFullCabin = {
+                    onOpenSettings = {
                         xingruiClimateDrawerOpen = false
-                        if (menuOpen) cancelSettingsEdits()
-                        xingruiPrimaryPage = XingruiPrimaryPage.CABIN
-                        xingruiNativePageForcedOverStream = true
+                        xingruiInitialSettingsTab = XingruiSettingsTab.AUTOMATION
+                        xingruiAdvancedSettingsOpen = false
+                        openSettingsMenu()
+                    },
+                    onOpenDvrQr = {
+                        xingruiClimateDrawerOpen = false
+                        if (menuOpen) {
+                            xingruiInitialSettingsTab = XingruiSettingsTab.CAMERA
+                        } else {
+                            Toast.makeText(this@CarPlayHostActivity, "正在开启行车记录扫码服务…", Toast.LENGTH_SHORT).show()
+                        }
+                        startDvrQrWithToast()
                     },
                 )
             }
@@ -4337,42 +4305,25 @@ class CarPlayHostActivity : ComponentActivity() {
         )
         val actions = XingruiSettingsActions(
             onCloseAndApply = {
-                saveSettingsAndReconnect()
+                saveSettingsAndReconnect(allowSaveWithoutMfi = true)
                 if (menuOpen) {
                     val reason = when {
-                        mfiError != null -> "请先完成本地证书配置（点击「重新加载」自动导入 U 盘或 Download/mfi）"
                         manualHotspotError != null -> "车机热点需填写名称，且密码需为 8–63 位（无密码请留空）"
-                        else -> "存在未完成的配置项，请检查后重试"
+                        else -> "存在格式无效的配置项，请检查后重试"
                     }
                     Toast.makeText(this, reason, Toast.LENGTH_LONG).show()
+                } else {
+                    xingruiNativePageForcedOverStream = false
                 }
             },
             onDiscard = {
                 cancelSettingsEdits()
+                xingruiNativePageForcedOverStream = false
             },
-            onNavigatePrimaryPage = { target ->
-                saveSettingsAndReconnect()
+            onNavigatePrimaryPage = {
+                saveSettingsAndReconnect(allowSaveWithoutMfi = true)
                 if (menuOpen) cancelSettingsEdits()
-                when (target) {
-                    XingruiPrimaryPage.NAV_SPLIT -> {
-                        xingruiPrimaryPage = XingruiPrimaryPage.NAV_SPLIT
-                        if (isStreamingNow) {
-                            xingruiNativePageForcedOverStream = false
-                        } else if (isRunningOnDesktopEmulator) {
-                            xingruiEmulatorMockStreaming = true
-                            xingruiNativePageForcedOverStream = false
-                        }
-                    }
-                    XingruiPrimaryPage.WIDGETS -> {
-                        xingruiPrimaryPage = XingruiPrimaryPage.WIDGETS
-                        xingruiNativePageForcedOverStream = true
-                    }
-                    XingruiPrimaryPage.CABIN -> {
-                        xingruiPrimaryPage = XingruiPrimaryPage.CABIN
-                        xingruiNativePageForcedOverStream = true
-                    }
-                    XingruiPrimaryPage.SETTINGS -> Unit
-                }
+                xingruiNativePageForcedOverStream = false
             },
             onReturnCarHome = {
                 if (!CarQuickActions.returnToOriginalCarHome(this@CarPlayHostActivity)) {
@@ -4660,6 +4611,21 @@ class CarPlayHostActivity : ComponentActivity() {
             },
             onStepBoomBass = { delta ->
                 XingruiCockpitCoordinator.updateBoomConfig { it.copy(bassBoostDb = it.bassBoostDb + delta) }
+            },
+            onSetBoomGain = { absGain ->
+                XingruiCockpitCoordinator.updateBoomConfig { it.copy(gainLinear = absGain) }
+            },
+            onSetBoomWidth = { absWidth ->
+                XingruiCockpitCoordinator.updateBoomConfig { it.copy(stereoWidth = absWidth) }
+            },
+            onSetBoomBass = { absBass ->
+                XingruiCockpitCoordinator.updateBoomConfig { it.copy(bassBoostDb = absBass) }
+            },
+            onToggleWarmGlassDefog = {
+                drawerActs.onActivateWarmGlassDefog()
+            },
+            onToggleChildWindowLock = { locked ->
+                drawerActs.onToggleChildWindowLock(locked)
             },
             onToggleReverseDuck = { enabled ->
                 XingruiCockpitCoordinator.setReverseDuckEnabled(enabled)

@@ -1,5 +1,6 @@
 package com.shilapi.xcertplay.xingrui.trip
 
+import com.shilapi.xcertplay.xingrui.core.ObfuscatedVault
 import java.util.Locale
 import kotlin.math.abs
 
@@ -14,6 +15,7 @@ import kotlin.math.abs
  */
 class ActiveVehicleGuard(
     private val alertCooldownMs: Long = DEFAULT_ALERT_COOLDOWN_MS,
+    private val maxUnclosedLeakAlerts: Int = MAX_UNCLOSED_LEAK_ALERTS,
     private val onUnclosedLeakAlert: (UnclosedLeakAlert) -> Unit = {},
 ) {
     enum class AlertSeverity {
@@ -78,7 +80,18 @@ class ActiveVehicleGuard(
 
     private val lock = Any()
     private val lastAlertEmitMs = HashMap<AlertKind, Long>()
-    private var lastLeakAlertSignature: String? = null
+    private var activeLeakKeys: Set<String> = emptySet()
+    private var leakAlertCount: Int = 0
+    private var leakSuppressed: Boolean = false
+
+    /** 用户手动点击横幅「知道了」或「四窗全关」时，对当前同一次未关门窗会话立即静音，不因升窗百分比跳变复发。 */
+    fun suppressCurrentLeakAlert() {
+        synchronized(lock) {
+            if (activeLeakKeys.isNotEmpty()) {
+                leakSuppressed = true
+            }
+        }
+    }
 
     /**
      * 评估当前一帧车况，返回按优先级排序的灵动岛告警列表（第 0 条为最高优先展示条）。
@@ -147,46 +160,102 @@ class ActiveVehicleGuard(
         val inPreExitWindow = (input.isGearPark || input.isIgnitionOffPreDoorWindow) && !input.driverDoorOpen
         if (inPreExitWindow) {
             val unclosedDoors = mutableListOf<String>()
-            if (input.passengerDoorOpen) unclosedDoors += "副驾门"
-            if (input.rearLeftDoorOpen) unclosedDoors += "左后门"
-            if (input.rearRightDoorOpen) unclosedDoors += "右后门"
-            if (input.trunkOpen) unclosedDoors += "后备箱"
+            val unclosedKeys = LinkedHashSet<String>()
+            if (input.passengerDoorOpen) {
+                unclosedDoors += "副驾门"
+                unclosedKeys += "door_pax"
+            }
+            if (input.rearLeftDoorOpen) {
+                unclosedDoors += "左后门"
+                unclosedKeys += "door_rl"
+            }
+            if (input.rearRightDoorOpen) {
+                unclosedDoors += "右后门"
+                unclosedKeys += "door_rr"
+            }
+            if (input.trunkOpen) {
+                unclosedDoors += "后备箱"
+                unclosedKeys += "trunk"
+            }
 
             val unclosedWindows = mutableListOf<String>()
-            if (input.windowFlOpenPct > 0) unclosedWindows += "主驾窗(${input.windowFlOpenPct}%)"
-            if (input.windowFrOpenPct > 0) unclosedWindows += "副驾窗(${input.windowFrOpenPct}%)"
-            if (input.windowRlOpenPct > 0) unclosedWindows += "左后窗(${input.windowRlOpenPct}%)"
-            if (input.windowRrOpenPct > 0) unclosedWindows += "右后窗(${input.windowRrOpenPct}%)"
-            if (input.sunroofOpenPct > 0) unclosedWindows += "天窗(${input.sunroofOpenPct}%)"
+            if (input.windowFlOpenPct > 0) {
+                unclosedWindows += "主驾窗(${input.windowFlOpenPct}%)"
+                unclosedKeys += "win_fl"
+            }
+            if (input.windowFrOpenPct > 0) {
+                unclosedWindows += "副驾窗(${input.windowFrOpenPct}%)"
+                unclosedKeys += "win_fr"
+            }
+            if (input.windowRlOpenPct > 0) {
+                unclosedWindows += "左后窗(${input.windowRlOpenPct}%)"
+                unclosedKeys += "win_rl"
+            }
+            if (input.windowRrOpenPct > 0) {
+                unclosedWindows += "右后窗(${input.windowRrOpenPct}%)"
+                unclosedKeys += "win_rr"
+            }
+            if (input.sunroofOpenPct > 0) {
+                unclosedWindows += "天窗(${input.sunroofOpenPct}%)"
+                unclosedKeys += "sunroof"
+            }
 
             val allUnclosed = unclosedDoors + unclosedWindows
             if (allUnclosed.isNotEmpty()) {
                 val hasOpenWindows = unclosedWindows.isNotEmpty()
                 val detail = "未关严：${allUnclosed.joinToString("、")}"
-                alerts += GuardAlert(
-                    kind = AlertKind.UNCLOSED_DOOR_OR_WINDOW,
-                    severity = AlertSeverity.CRITICAL,
-                    title = "离车防漏锁提醒",
-                    detail = detail,
-                    timestampMs = input.timestampMs,
-                    showCloseAllWindowsAction = hasOpenWindows,
-                    unclosedItems = allUnclosed,
-                )
-
-                val signature = allUnclosed.joinToString("|")
-                val shouldDispatch = synchronized(lock) {
+                val (shouldShowBanner, shouldDispatchVoice) = synchronized(lock) {
                     val lastTs = lastAlertEmitMs[AlertKind.UNCLOSED_DOOR_OR_WINDOW] ?: Long.MIN_VALUE
-                    val changed = signature != lastLeakAlertSignature
-                    val cooled = (input.timestampMs - lastTs) >= alertCooldownMs
-                    if (changed || cooled) {
-                        lastLeakAlertSignature = signature
-                        lastAlertEmitMs[AlertKind.UNCLOSED_DOOR_OR_WINDOW] = input.timestampMs
-                        true
-                    } else {
-                        false
+                    val isFirstInSession = activeLeakKeys.isEmpty()
+                    val hasNewlyOpenedItem = !isFirstInSession && (unclosedKeys - activeLeakKeys).isNotEmpty()
+                    val withinCap = leakAlertCount < maxUnclosedLeakAlerts
+
+                    // 仅记录仍开着的键集合（不含实时百分比，避免升窗途中 15%->10%->5% 或 1% 抖动误判新状态）
+                    activeLeakKeys = unclosedKeys.toSet()
+
+                    when {
+                        isFirstInSession && withinCap -> {
+                            leakAlertCount = 1
+                            leakSuppressed = false
+                            lastAlertEmitMs[AlertKind.UNCLOSED_DOOR_OR_WINDOW] = input.timestampMs
+                            true to true
+                        }
+                        hasNewlyOpenedItem && withinCap -> {
+                            // 单次驻车内若有原本关着的门/窗新被打开且尚未达总 3 次上限，解除静音补报 1 次
+                            leakAlertCount += 1
+                            leakSuppressed = false
+                            lastAlertEmitMs[AlertKind.UNCLOSED_DOOR_OR_WINDOW] = input.timestampMs
+                            true to true
+                        }
+                        leakSuppressed -> false to false
+                        else -> {
+                            val cooled = (input.timestampMs - lastTs) >= alertCooldownMs
+                            if (cooled && withinCap) {
+                                leakAlertCount += 1
+                                lastAlertEmitMs[AlertKind.UNCLOSED_DOOR_OR_WINDOW] = input.timestampMs
+                                true to true
+                            } else if (cooled && !withinCap) {
+                                // 已达 3 次提醒上限且本轮展示窗口已过：彻底静音并自动撤下横幅
+                                leakSuppressed = true
+                                false to false
+                            } else {
+                                true to false
+                            }
+                        }
                     }
                 }
-                if (shouldDispatch) {
+                if (shouldShowBanner) {
+                    alerts += GuardAlert(
+                        kind = AlertKind.UNCLOSED_DOOR_OR_WINDOW,
+                        severity = AlertSeverity.CRITICAL,
+                        title = "离车防漏锁提醒",
+                        detail = detail,
+                        timestampMs = input.timestampMs,
+                        showCloseAllWindowsAction = hasOpenWindows,
+                        unclosedItems = allUnclosed,
+                    )
+                }
+                if (shouldDispatchVoice) {
                     val voice = "注意，${allUnclosed.joinToString("、")}未关严"
                     onUnclosedLeakAlert(
                         UnclosedLeakAlert(
@@ -198,10 +267,18 @@ class ActiveVehicleGuard(
                     )
                 }
             } else {
-                synchronized(lock) { lastLeakAlertSignature = null }
+                synchronized(lock) {
+                    activeLeakKeys = emptySet()
+                    leakAlertCount = 0
+                    leakSuppressed = false
+                }
             }
         } else {
-            synchronized(lock) { lastLeakAlertSignature = null }
+            synchronized(lock) {
+                activeLeakKeys = emptySet()
+                leakAlertCount = 0
+                leakSuppressed = false
+            }
         }
 
         // 4. 油箱盖未关
@@ -271,12 +348,12 @@ class ActiveVehicleGuard(
     }
 
     companion object {
-        // 实车已破案属性 ID 常量（与 SignalRegistry 唯一真源对齐）
-        const val PROP_TIRE_TEMP_FL = 0x2140A460
-        const val PROP_TIRE_TEMP_FR = 0x2140A461
-        const val PROP_TIRE_TEMP_RL = 0x2140A462
-        const val PROP_TIRE_TEMP_RR = 0x2140A463
-        const val PROP_BATTERY_12V_RAW = 0x21408006
+        // 实车私有属性 ID 经 ObfuscatedVault 运行期解码，杜绝 const val 字面量明文内联进 DEX
+        val PROP_TIRE_TEMP_FL: Int get() = ObfuscatedVault.propTireTempFl
+        val PROP_TIRE_TEMP_FR: Int get() = ObfuscatedVault.propTireTempFr
+        val PROP_TIRE_TEMP_RL: Int get() = ObfuscatedVault.propTireTempRl
+        val PROP_TIRE_TEMP_RR: Int get() = ObfuscatedVault.propTireTempRr
+        val PROP_BATTERY_12V_RAW: Int get() = ObfuscatedVault.propBattery12vVendor
         const val PROP_ENGINE_OIL_TEMP = 0x11600304
         const val PROP_FUEL_DOOR_OPEN = 0x11200308
 
@@ -288,6 +365,7 @@ class ActiveVehicleGuard(
         const val BATTERY_12V_LOW_RAW_THRESHOLD = 118 // < 11.8V
         const val BATTERY_12V_CRITICAL_RAW_THRESHOLD = 114 // < 11.4V
         const val DEFAULT_ALERT_COOLDOWN_MS = 10_000L
+        const val MAX_UNCLOSED_LEAK_ALERTS = 3
 
         /** 实车四轮胎温解码：raw - 40 ℃（属性 0x2140A460..463）。 */
         fun decodeRawTireTempCelsius(raw: Int): Int = raw - TIRE_TEMP_OFFSET_C

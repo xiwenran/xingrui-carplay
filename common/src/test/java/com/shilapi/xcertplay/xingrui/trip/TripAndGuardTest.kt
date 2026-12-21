@@ -316,4 +316,145 @@ class TripAndGuardTest {
         )
         assertFalse(alertsAfterDriverDoorOpen.any { it.kind == ActiveVehicleGuard.AlertKind.UNCLOSED_DOOR_OR_WINDOW })
     }
+
+    @Test
+    fun unclosedDoorOrWindowAlertIsCappedAt3TimesAndSupportsManualDismissAndReset() {
+        val leakCallbacks = mutableListOf<ActiveVehicleGuard.UnclosedLeakAlert>()
+        val guard = ActiveVehicleGuard(
+            alertCooldownMs = 10_000L,
+            maxUnclosedLeakAlerts = ActiveVehicleGuard.MAX_UNCLOSED_LEAK_ALERTS,
+            onUnclosedLeakAlert = { leakCallbacks.add(it) },
+        )
+
+        fun openDoorInput(ts: Long) = ActiveVehicleGuard.VehicleGuardInput(
+            timestampMs = ts,
+            isGearPark = true,
+            driverDoorOpen = false,
+            passengerDoorOpen = true,
+        )
+
+        // 第 1 次（首次检测到未关副驾门）
+        val a1 = guard.evaluate(openDoorInput(1_000L))
+        assertTrue(a1.any { it.kind == ActiveVehicleGuard.AlertKind.UNCLOSED_DOOR_OR_WINDOW })
+        assertEquals(1, leakCallbacks.size)
+
+        // 冷却期内（5s < 10s）：不重复播报
+        guard.evaluate(openDoorInput(6_000L))
+        assertEquals(1, leakCallbacks.size)
+
+        // 第 2 次（过 10s 冷却）
+        val a2 = guard.evaluate(openDoorInput(11_000L))
+        assertTrue(a2.any { it.kind == ActiveVehicleGuard.AlertKind.UNCLOSED_DOOR_OR_WINDOW })
+        assertEquals(2, leakCallbacks.size)
+
+        // 第 3 次（再过 10s 冷却）
+        val a3 = guard.evaluate(openDoorInput(21_000L))
+        assertTrue(a3.any { it.kind == ActiveVehicleGuard.AlertKind.UNCLOSED_DOOR_OR_WINDOW })
+        assertEquals(3, leakCallbacks.size)
+
+        // 第 4 次、第 5 次（达到 3 次上限后再过冷却）：彻底静默，不再播报也不再反复弹横幅
+        val a4 = guard.evaluate(openDoorInput(31_000L))
+        val a5 = guard.evaluate(openDoorInput(41_000L))
+        assertEquals(3, leakCallbacks.size)
+        assertFalse(a4.any { it.kind == ActiveVehicleGuard.AlertKind.UNCLOSED_DOOR_OR_WINDOW })
+        assertFalse(a5.any { it.kind == ActiveVehicleGuard.AlertKind.UNCLOSED_DOOR_OR_WINDOW })
+
+        // 关上副驾门后计数器清零；下次停车再出现未关门窗重新从第 1 次开始
+        guard.evaluate(
+            ActiveVehicleGuard.VehicleGuardInput(
+                timestampMs = 45_000L,
+                isGearPark = true,
+                driverDoorOpen = false,
+                passengerDoorOpen = false,
+            ),
+        )
+        val afterReset = guard.evaluate(openDoorInput(50_000L))
+        assertTrue(afterReset.any { it.kind == ActiveVehicleGuard.AlertKind.UNCLOSED_DOOR_OR_WINDOW })
+        assertEquals(4, leakCallbacks.size)
+
+        // 用户手动点「知道了」静音当前未关状态后，即使再过冷却也不再打扰
+        guard.suppressCurrentLeakAlert()
+        val afterSuppress = guard.evaluate(openDoorInput(65_000L))
+        assertEquals(4, leakCallbacks.size)
+        assertFalse(afterSuppress.any { it.kind == ActiveVehicleGuard.AlertKind.UNCLOSED_DOOR_OR_WINDOW })
+    }
+
+    @Test
+    fun windowClosingPercentageJitterOrPartialCloseNeverResets3AlertCapOrBreaksMute() {
+        val leakCallbacks = mutableListOf<ActiveVehicleGuard.UnclosedLeakAlert>()
+        val guard = ActiveVehicleGuard(
+            alertCooldownMs = 10_000L,
+            maxUnclosedLeakAlerts = ActiveVehicleGuard.MAX_UNCLOSED_LEAK_ALERTS,
+            onUnclosedLeakAlert = { leakCallbacks.add(it) },
+        )
+
+        // 1) 挂 P 档检测到副驾门与右后窗 15% 未关 -> 第 1 次触发
+        guard.evaluate(
+            ActiveVehicleGuard.VehicleGuardInput(
+                timestampMs = 1_000L,
+                isGearPark = true,
+                passengerDoorOpen = true,
+                windowRrOpenPct = 15,
+            ),
+        )
+        assertEquals(1, leakCallbacks.size)
+
+        // 2) 用户点击「四窗全关」静音并开始升窗（15% -> 10% -> 5% -> 1%），百分比连续跳变绝不能击穿静音或重播
+        guard.suppressCurrentLeakAlert()
+        for ((ts, pct) in listOf(2_000L to 10, 3_000L to 5, 4_000L to 1)) {
+            val res = guard.evaluate(
+                ActiveVehicleGuard.VehicleGuardInput(
+                    timestampMs = ts,
+                    isGearPark = true,
+                    passengerDoorOpen = true,
+                    windowRrOpenPct = pct,
+                ),
+            )
+            assertFalse(res.any { it.kind == ActiveVehicleGuard.AlertKind.UNCLOSED_DOOR_OR_WINDOW })
+        }
+        assertEquals(1, leakCallbacks.size)
+
+        // 3) 车窗完全关上（只剩副驾门开着，属于子集部分关闭）：同样绝不能解除静音或重置计数
+        val afterPartialClose = guard.evaluate(
+            ActiveVehicleGuard.VehicleGuardInput(
+                timestampMs = 15_000L,
+                isGearPark = true,
+                passengerDoorOpen = true,
+                windowRrOpenPct = 0,
+            ),
+        )
+        assertEquals(1, leakCallbacks.size)
+        assertFalse(afterPartialClose.any { it.kind == ActiveVehicleGuard.AlertKind.UNCLOSED_DOOR_OR_WINDOW })
+
+        // 4) 若单次停车中又新打开了后备箱（新增风险项），允许补报第 2 次；再过冷却补报第 3 次；之后无论百分比怎么抖动均硬封顶 3 次
+        guard.evaluate(
+            ActiveVehicleGuard.VehicleGuardInput(
+                timestampMs = 16_000L,
+                isGearPark = true,
+                passengerDoorOpen = true,
+                trunkOpen = true,
+            ),
+        )
+        assertEquals(2, leakCallbacks.size)
+        guard.evaluate(
+            ActiveVehicleGuard.VehicleGuardInput(
+                timestampMs = 27_000L,
+                isGearPark = true,
+                passengerDoorOpen = true,
+                trunkOpen = true,
+            ),
+        )
+        assertEquals(3, leakCallbacks.size)
+        // 已达 3 次上限：就算又新开一扇窗或再过多个冷却周期，单次停车严格不超过 3 次
+        guard.evaluate(
+            ActiveVehicleGuard.VehicleGuardInput(
+                timestampMs = 40_000L,
+                isGearPark = true,
+                passengerDoorOpen = true,
+                trunkOpen = true,
+                windowFlOpenPct = 20,
+            ),
+        )
+        assertEquals(3, leakCallbacks.size)
+    }
 }

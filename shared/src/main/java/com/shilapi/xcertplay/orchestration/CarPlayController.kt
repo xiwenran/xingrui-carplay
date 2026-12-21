@@ -179,6 +179,7 @@ class CarPlayController(
     )
     private val executor: ExecutorService = Executors.newSingleThreadExecutor()
     private val touchExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val touchQueue = TouchCoalescingQueue()
     private val tunnelExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val hostId = UUID.randomUUID().toString().uppercase(Locale.US)
@@ -275,6 +276,7 @@ class CarPlayController(
                     wirelessPerformanceLock.close()
                 }
             }
+            touchQueue.reset()
             debugLog("AirPlay session ended peer=${session.host}")
             uiListener?.onSessionEnded(session)
         }
@@ -397,10 +399,18 @@ class CarPlayController(
     fun sendTouch(contacts: List<AirPlayContact>): Boolean {
         if (closed) return false
         val session = activeSession ?: return false
+        val shouldSchedule = touchQueue.enqueue(contacts)
+        if (!shouldSchedule) return true
         return try {
-            touchExecutor.execute { session.sendTouch(contacts) }
+            touchExecutor.execute {
+                touchQueue.drain(
+                    canContinue = { !closed && activeSession === session },
+                    send = { batch -> session.sendTouch(batch) },
+                )
+            }
             true
         } catch (_: Exception) {
+            touchQueue.onScheduleRejected()
             false
         }
     }
@@ -514,6 +524,7 @@ class CarPlayController(
         permissionPollGeneration.incrementAndGet()
         activeMediaRemoteSession = null
         CarPlayMediaSessionBridge.detach(appContext, this)
+        touchQueue.reset()
         touchExecutor.shutdownNow()
         tunnelExecutor.shutdownNow()
         if (syncPowerCutoff) {

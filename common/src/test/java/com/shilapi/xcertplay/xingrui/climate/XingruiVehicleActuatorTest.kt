@@ -128,11 +128,11 @@ class XingruiVehicleActuatorTest {
         val transport = FakeTransport()
         val actuator = XingruiVehicleActuator(transport, nowMillis = { now })
 
-        // 温度低于 15.5℃ -> 夹紧 15.5℃；0.5℃ 步进量化
+        // 温度低于 16.0℃ -> 夹紧 16.0℃；0.5℃ 步进量化
         val lowRes = actuator.setHvacTemperature(XingruiVehicleActuator.HvacTempZone.DRIVER, 12.0f)
         assertTrue(lowRes is XingruiVehicleActuator.ActuatorResult.Applied)
-        assertEquals(15.5f, (lowRes as XingruiVehicleActuator.ActuatorResult.Applied).clampedValue)
-        assertEquals(RecordedWrite("AdaptAPI", 358614275, 1, 15.5f), transport.writes.last())
+        assertEquals(16.0f, (lowRes as XingruiVehicleActuator.ActuatorResult.Applied).clampedValue)
+        assertEquals(RecordedWrite("AdaptAPI", 358614275, 1, 16.0f), transport.writes.last())
 
         now += 350L
         val stepRes = actuator.setHvacTemperature(XingruiVehicleActuator.HvacTempZone.DRIVER, 23.3f)
@@ -140,14 +140,20 @@ class XingruiVehicleActuatorTest {
 
         now += 350L
         val highRes = actuator.setHvacTemperature(XingruiVehicleActuator.HvacTempZone.PASSENGER, 34.0f)
-        assertEquals(28.5f, (highRes as XingruiVehicleActuator.ActuatorResult.Applied).clampedValue)
-        assertEquals(RecordedWrite("AdaptAPI", 358614275, 4, 28.5f), transport.writes.last())
+        assertEquals(32.0f, (highRes as XingruiVehicleActuator.ActuatorResult.Applied).clampedValue)
+        assertEquals(RecordedWrite("AdaptAPI", 358614275, 4, 32.0f), transport.writes.last())
 
-        // 与实车 CarPropertyConfig 区间求交集（例如车机限定 16.0..28.0）
+        // 与实车 CarPropertyConfig 区间求交集（例如车机限定 17.0..28.0）
         now += 350L
-        transport.vhalBounds[0x15600503 to 0x31] = XingruiVehicleActuator.Bounds(16.0f, 28.0f)
-        val intersectRes = actuator.setHvacTemperature(XingruiVehicleActuator.HvacTempZone.DRIVER, 15.5f)
-        assertEquals(16.0f, (intersectRes as XingruiVehicleActuator.ActuatorResult.Applied).clampedValue)
+        transport.vhalBounds[0x15600503 to 0x31] = XingruiVehicleActuator.Bounds(17.0f, 28.0f)
+        val intersectRes = actuator.setHvacTemperature(XingruiVehicleActuator.HvacTempZone.DRIVER, 16.0f)
+        assertEquals(17.0f, (intersectRes as XingruiVehicleActuator.ActuatorResult.Applied).clampedValue)
+
+        // 风量 0 档关停空调：先关空调总电源，若电源通道不可用则兜底写 AdaptAPI 风量 0
+        now += 350L
+        val fanOffRes = actuator.setFanOff()
+        assertTrue(fanOffRes is XingruiVehicleActuator.ActuatorResult.Applied)
+        now += 350L
 
         // 风量 1..9 硬限幅
         val fanLow = actuator.setFanSpeed(0)

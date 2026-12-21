@@ -293,6 +293,24 @@ class XingruiClimateController(
 
     fun setFanSpeed(level: Int, urgentReset: Boolean = false): XingruiVehicleActuator.ActuatorResult =
         synchronized(lock) {
+            if (level <= 0) {
+                // 0 档直接平滑关闭空调（优先关电源，失败兜底写 AdaptAPI 356517120=0）
+                val powerRes = actuator.setFanOff()
+                if (powerRes is XingruiVehicleActuator.ActuatorResult.Applied) {
+                    updateStateLocked {
+                        it.copy(
+                            hvacPowerOn = false,
+                            fanSpeed = 0,
+                            activeDefogPreset = DefogPreset.NONE,
+                            lastStatusBanner = "空调已关闭",
+                        )
+                    }
+                }
+                return@synchronized powerRes
+            }
+            if (!_state.value.hvacPowerOn) {
+                actuator.setHvacPower(true, urgentReset = true)
+            }
             val res = actuator.setFanSpeed(level, urgentReset = urgentReset)
             if (res is XingruiVehicleActuator.ActuatorResult.Applied) {
                 val applied = (res.clampedValue as? Int)

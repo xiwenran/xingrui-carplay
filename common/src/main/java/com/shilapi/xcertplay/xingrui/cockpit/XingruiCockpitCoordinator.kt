@@ -27,6 +27,7 @@ import com.shilapi.xcertplay.xingrui.climate.XingruiClimateController
 import com.shilapi.xcertplay.xingrui.cluster.DimClusterBridge
 import com.shilapi.xcertplay.xingrui.cluster.ParkingGuideExporter
 import com.shilapi.xcertplay.xingrui.core.CarReturnCoordinator
+import com.shilapi.xcertplay.xingrui.core.ObfuscatedVault
 import com.shilapi.xcertplay.xingrui.core.VehiclePowerManager
 import com.shilapi.xcertplay.xingrui.dvr.AutoIncidentLocker
 import com.shilapi.xcertplay.xingrui.dvr.DvrLanStreamServer
@@ -604,12 +605,16 @@ object XingruiCockpitCoordinator {
 
     fun dismissActiveAlert() {
         synchronized(lock) {
+            if (_uiState.value.activeAlert?.kind == ActiveVehicleGuard.AlertKind.UNCLOSED_DOOR_OR_WINDOW) {
+                vehicleGuard?.suppressCurrentLeakAlert()
+            }
             _uiState.value = _uiState.value.copy(activeAlert = null)
         }
     }
 
     fun closeAllWindowsFromAlert() {
         synchronized(lock) {
+            vehicleGuard?.suppressCurrentLeakAlert()
             runCatching { climateController?.closeAllWindows() }
             _uiState.value = _uiState.value.copy(activeAlert = null)
         }
@@ -904,12 +909,12 @@ object XingruiCockpitCoordinator {
             {
                 runCatching {
                     val appCtx = context.applicationContext
-                    val carCls = runCatching { Class.forName("com.ecarx.xui.adaptapi.car.Car") }.getOrNull()
+                    val carCls = runCatching { Class.forName(ObfuscatedVault.ecarxCarClass) }.getOrNull()
                     val car = carCls?.getMethod("create", Context::class.java)?.invoke(null, appCtx)
                     if (car != null) {
                         val connectedLatch = java.util.concurrent.CountDownLatch(1)
                         runCatching {
-                            val watcherIface = Class.forName("com.ecarx.xui.adaptapi.binder.IConnectable\$IConnectWatcher")
+                            val watcherIface = Class.forName(ObfuscatedVault.ecarxWatcherClass)
                             val watcherProxy = Proxy.newProxyInstance(
                                 watcherIface.classLoader,
                                 arrayOf(watcherIface),
@@ -937,7 +942,7 @@ object XingruiCockpitCoordinator {
                             it.name == "getSensorManager" && it.parameterCount == 0
                         }?.invoke(car)
                     }.getOrNull() ?: runCatching {
-                        val csCls = Class.forName("com.ecarx.xui.adaptapi.car.sensor.CarSensor")
+                        val csCls = Class.forName(ObfuscatedVault.ecarxCarSensorClass)
                         csCls.getMethod("create", Context::class.java).invoke(null, appCtx)
                     }.getOrNull()
 
@@ -963,7 +968,7 @@ object XingruiCockpitCoordinator {
                             climateController?.onRainLevelChanged(rain)
                         }
                         val listenerCls = runCatching {
-                            Class.forName("com.ecarx.xui.adaptapi.car.sensor.ISensor\$ISensorListener")
+                            Class.forName(ObfuscatedVault.ecarxSensorListenerClass)
                         }.getOrNull()
                         if (listenerCls != null) {
                             val proxy = Proxy.newProxyInstance(listenerCls.classLoader, arrayOf(listenerCls)) { inst, method, args ->
@@ -1011,7 +1016,7 @@ object XingruiCockpitCoordinator {
                     if (carFuncObj != null) {
                         syncInitialAdaptCarFunctions(carFuncObj)
                         val watcherCls = runCatching {
-                            Class.forName("com.ecarx.xui.adaptapi.car.base.ICarFunction\$IFunctionValueWatcher")
+                            Class.forName(ObfuscatedVault.ecarxFuncWatcherClass)
                         }.getOrNull()
                         if (watcherCls != null) {
                             val watcher = Proxy.newProxyInstance(watcherCls.classLoader, arrayOf(watcherCls)) { inst, method, args ->
@@ -1665,20 +1670,25 @@ object XingruiCockpitCoordinator {
                 else -> Unit
             }
             _uiState.value = _uiState.value.copy(activeAlert = top)
-        } else if (settledTripForBanner != null && settledTripForBanner.distanceKm >= 0.2) {
-            val engine = tripEngine
-            if (engine != null) {
-                val card = engine.buildRingCard(settledTripForBanner)
-                val l100 = card.litersPer100Km?.let { String.format(Locale.US, "%.1f L/100km", it) } ?: card.subtitle
-                _uiState.value = _uiState.value.copy(
-                    activeAlert = ActiveVehicleGuard.GuardAlert(
-                        kind = ActiveVehicleGuard.AlertKind.COLD_OIL_HIGH_RPM,
-                        severity = ActiveVehicleGuard.AlertSeverity.INFO,
-                        title = String.format(Locale.US, "本次行程 %.1f km · %d 分钟", card.distanceKm, card.totalMinutes),
-                        detail = String.format(Locale.US, "真实耗油 %.2f L（%s）", card.fuelUsedLiters, l100),
-                        timestampMs = nowMs,
-                    ),
-                )
+        } else {
+            if (_uiState.value.activeAlert?.kind == ActiveVehicleGuard.AlertKind.UNCLOSED_DOOR_OR_WINDOW) {
+                _uiState.value = _uiState.value.copy(activeAlert = null)
+            }
+            if (settledTripForBanner != null && settledTripForBanner.distanceKm >= 0.2) {
+                val engine = tripEngine
+                if (engine != null) {
+                    val card = engine.buildRingCard(settledTripForBanner)
+                    val l100 = card.litersPer100Km?.let { String.format(Locale.US, "%.1f L/100km", it) } ?: card.subtitle
+                    _uiState.value = _uiState.value.copy(
+                        activeAlert = ActiveVehicleGuard.GuardAlert(
+                            kind = ActiveVehicleGuard.AlertKind.COLD_OIL_HIGH_RPM,
+                            severity = ActiveVehicleGuard.AlertSeverity.INFO,
+                            title = String.format(Locale.US, "本次行程 %.1f km · %d 分钟", card.distanceKm, card.totalMinutes),
+                            detail = String.format(Locale.US, "真实耗油 %.2f L（%s）", card.fuelUsedLiters, l100),
+                            timestampMs = nowMs,
+                        ),
+                    )
+                }
             }
         }
     }

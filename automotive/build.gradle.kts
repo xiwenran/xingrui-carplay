@@ -13,8 +13,8 @@ android {
         applicationId = "com.xili.xingrui.carplay"
         minSdk = 28
         targetSdk = 37
-        versionCode = 109
-        versionName = "0.2.2"
+        versionCode = 110
+        versionName = "0.2.3"
 
     }
 
@@ -37,10 +37,16 @@ android {
             }
         }
         release {
-            optimization {
-                enable = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                rootProject.file("proguard-release-common.pro"),
+                "proguard-rules.pro",
+            )
+            if (providers.environmentVariable("ANDROID_KEYSTORE_PATH").isPresent) {
+                signingConfig = signingConfigs.getByName("release")
             }
-            signingConfig = signingConfigs.getByName("release")
         }
     }
     compileOptions {

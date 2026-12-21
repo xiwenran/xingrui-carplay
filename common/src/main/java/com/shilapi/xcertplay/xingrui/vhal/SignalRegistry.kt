@@ -1,5 +1,7 @@
 package com.shilapi.xcertplay.xingrui.vhal
 
+import com.shilapi.xcertplay.xingrui.core.ObfuscatedVault
+
 /**
  * 25 款吉利星瑞东方曜 1.5TD 昆仑版唯一声明式信号真源字典（纯只读基线，对齐 docs/e02-database-catalog.md）。
  * 严格区分 Android VHAL 十六进制通道（CarPropertyManager）与亿咖通 E02 AdaptAPI 十进制通道
@@ -70,14 +72,14 @@ object SignalRegistry {
             key = "drive_mode_candidate",
             label = "驾驶模式候选 (E02 Vendor VHAL)",
             channel = Channel.VHAL,
-            vhalPropertyId = 0x2140A595,
+            vhalPropertyId = ObfuscatedVault.propDriveModeVendor,
             valueRangeHint = "INT32 实车待核验档位枚举",
         ),
         SignalSpec(
             key = "battery_12v_voltage",
             label = "12V 蓄电池电压 (raw / 10.0V)",
             channel = Channel.VHAL,
-            vhalPropertyId = 0x21408006,
+            vhalPropertyId = ObfuscatedVault.propBattery12vVendor,
             unit = "V",
             valueRangeHint = "raw/10.0 (如 140 -> 14.0V)",
         ),
@@ -94,35 +96,35 @@ object SignalRegistry {
             key = "tire_temp_fl",
             label = "左前轮胎温 (raw - 40°C)",
             channel = Channel.VHAL,
-            vhalPropertyId = 0x2140A460,
+            vhalPropertyId = ObfuscatedVault.propTireTempFl,
             unit = "°C",
         ),
         SignalSpec(
             key = "tire_temp_fr",
             label = "右前轮胎温 (raw - 40°C)",
             channel = Channel.VHAL,
-            vhalPropertyId = 0x2140A461,
+            vhalPropertyId = ObfuscatedVault.propTireTempFr,
             unit = "°C",
         ),
         SignalSpec(
             key = "tire_temp_rl",
             label = "左后轮胎温 (raw - 40°C)",
             channel = Channel.VHAL,
-            vhalPropertyId = 0x2140A462,
+            vhalPropertyId = ObfuscatedVault.propTireTempRl,
             unit = "°C",
         ),
         SignalSpec(
             key = "tire_temp_rr",
             label = "右后轮胎温 (raw - 40°C)",
             channel = Channel.VHAL,
-            vhalPropertyId = 0x2140A463,
+            vhalPropertyId = ObfuscatedVault.propTireTempRr,
             unit = "°C",
         ),
         SignalSpec(
             key = "fuel_percent_vendor",
             label = "剩余油量真实百分比 (003355低油17% -> 120902满油97% 实车破案)",
             channel = Channel.VHAL,
-            vhalPropertyId = 0x2140A569,
+            vhalPropertyId = ObfuscatedVault.propFuelPercentVendor,
             unit = "%",
             valueRangeHint = "0..100 (st=0 实时有效，×0.5L=50L油箱剩油)",
         ),
@@ -130,7 +132,7 @@ object SignalRegistry {
             key = "coolant_oil_temp_vendor",
             label = "发动机真实水温/油温 (003355=53°C -> 120902热车70°C 实车破案)",
             channel = Channel.VHAL,
-            vhalPropertyId = 0x2140A379,
+            vhalPropertyId = ObfuscatedVault.propCoolantTempVendor,
             unit = "°C",
             valueRangeHint = "raw - 40°C (st=3 有效，过滤 0/255 哨兵)",
         ),

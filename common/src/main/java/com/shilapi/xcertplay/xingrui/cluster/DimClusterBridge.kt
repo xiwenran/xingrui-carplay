@@ -1,6 +1,7 @@
 package com.shilapi.xcertplay.xingrui.cluster
 
 import android.content.Context
+import com.shilapi.xcertplay.xingrui.core.ObfuscatedVault
 import android.util.Log
 import com.shilapi.xcertplay.xingrui.core.CarReturnCoordinator
 import com.shilapi.xcertplay.xingrui.core.LogSanitizer
@@ -283,7 +284,7 @@ class DimClusterBridge(
 
     companion object {
         private const val TAG = "xingrui-dim"
-        const val DIM_INTERACTION_CLASS = "com.ecarx.xui.adaptapi.diminteraction.DimInteraction"
+        val DIM_INTERACTION_CLASS: String get() = ObfuscatedVault.ecarxDimInteractionClass
         const val DEFAULT_MIN_PUSH_INTERVAL_MS = 500L
     }
 }

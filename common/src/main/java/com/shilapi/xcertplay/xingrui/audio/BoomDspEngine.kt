@@ -26,7 +26,7 @@ enum class BoomPreset(
 ) {
     XINGRUI_BOOM(
         nativeId = 0,
-        displayName = "星瑞 Boom",
+        displayName = "空间环绕",
         presetGainsDb = floatArrayOf(3.5f, 4.5f, 2.0f, -1.5f, 0.5f, 1.5f, 2.5f, 3.0f, 2.5f, 2.0f),
         defaultGainLinear = 1.35f,
         defaultStereoWidth = 1.25f,
@@ -34,7 +34,7 @@ enum class BoomPreset(
     ),
     VOCAL_PODCAST(
         nativeId = 1,
-        displayName = "人声播客",
+        displayName = "清澈人声",
         presetGainsDb = floatArrayOf(-3.0f, -2.0f, -1.0f, 0.5f, 2.0f, 3.5f, 3.5f, 2.0f, 0.5f, -1.0f),
         defaultGainLinear = 1.25f,
         defaultStereoWidth = 1.00f,
@@ -50,7 +50,7 @@ enum class BoomPreset(
     ),
     FLAT_BYPASS(
         nativeId = 3,
-        displayName = "原声直通",
+        displayName = "原车原声",
         presetGainsDb = floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
         defaultGainLinear = 1.0f,
         defaultStereoWidth = 1.0f,

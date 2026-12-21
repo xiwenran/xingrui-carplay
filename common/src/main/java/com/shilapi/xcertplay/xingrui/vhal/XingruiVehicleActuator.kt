@@ -9,6 +9,7 @@ import android.os.IBinder
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
+import com.shilapi.xcertplay.xingrui.core.ObfuscatedVault
 import com.shilapi.xcertplay.xingrui.core.LogSanitizer
 import java.io.Closeable
 import java.lang.reflect.Proxy
@@ -356,6 +357,20 @@ class XingruiVehicleActuator(
             )
         }
 
+    /** 5b) 风量 0 档关停空调：优先关闭空调总开关，失败时兜底直写 AdaptAPI 风量 0（实车 184420 证实 356517120 支持 0）。 */
+    fun setFanOff(): ActuatorResult {
+        val powerRes = setHvacPower(false, urgentReset = true)
+        if (powerRes is ActuatorResult.Applied) return powerRes
+        return guardedWrite("hvac_fan_off", COMFORT_COOLDOWN_MS, urgentReset = true) {
+            val adaptZero = transport.writeAdaptInt(ADAPT_HVAC_FAN_SPEED, ADAPT_AREA_HVAC_FRONT, 0)
+            if (adaptZero.success) {
+                ActuatorResult.Applied(adaptZero.channelName, 0, "风量归零关闭空调")
+            } else {
+                powerRes
+            }
+        }
+    }
+
     /** 6) 空调吹风方向（AdaptAPI 356517121 优先 + VHAL 0x15400501 备份，1~7 合法枚举） */
     fun setFanDirection(direction: FanDirection, urgentReset: Boolean = false): ActuatorResult =
         guardedWrite("hvac_fan_dir", COMFORT_COOLDOWN_MS, urgentReset) {
@@ -594,9 +609,9 @@ class XingruiVehicleActuator(
         const val COMFORT_COOLDOWN_MS = 300L
         const val DRIVE_MODE_COOLDOWN_MS = 1_000L
 
-        // E02 官方合法硬限幅
-        const val TEMP_MIN_C = 15.5f
-        const val TEMP_MAX_C = 28.5f
+        // E02 25 款星瑞实车 184420 探针证实 VHAL 0x15600503 合法区间为 16.0..32.0°C
+        const val TEMP_MIN_C = 16.0f
+        const val TEMP_MAX_C = 32.0f
         const val TEMP_STEP_C = 0.5f
         val TEMP_BOUNDS = Bounds(TEMP_MIN_C, TEMP_MAX_C)
 
@@ -769,7 +784,7 @@ class E02DualChannelTransport(context: Context) : XingruiVehicleActuator.Vehicle
             if (adaptFunction != null) return true
         }
         return runCatching {
-            val carCls = Class.forName("com.ecarx.xui.adaptapi.car.Car")
+            val carCls = Class.forName(ObfuscatedVault.ecarxCarClass)
             val existingOrNew = synchronized(lock) {
                 if (closed) return false
                 adaptCar ?: carCls.getMethod("create", Context::class.java).invoke(null, appContext)
@@ -778,7 +793,7 @@ class E02DualChannelTransport(context: Context) : XingruiVehicleActuator.Vehicle
 
             val latch = CountDownLatch(1)
             runCatching {
-                val watcherIface = Class.forName("com.ecarx.xui.adaptapi.binder.IConnectable\$IConnectWatcher")
+                val watcherIface = Class.forName(ObfuscatedVault.ecarxWatcherClass)
                 val proxy = Proxy.newProxyInstance(
                     watcherIface.classLoader,
                     arrayOf(watcherIface),
@@ -815,7 +830,7 @@ class E02DualChannelTransport(context: Context) : XingruiVehicleActuator.Vehicle
         if (carPropertyManager != null) return true
         if (androidCar != null) return true
         return runCatching {
-            val carCls = Class.forName("android.car.Car")
+            val carCls = Class.forName(ObfuscatedVault.androidCarClass)
             val carInst = carCls.getMethod("createCar", Context::class.java, ServiceConnection::class.java)
                 .invoke(null, appContext, vhalConnection) ?: return false
             androidCar = carInst

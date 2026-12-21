@@ -1,6 +1,7 @@
 package com.shilapi.xcertplay.xingrui.probe
 
 import android.content.Context
+import com.shilapi.xcertplay.xingrui.core.ObfuscatedVault
 import android.graphics.ImageFormat
 import android.graphics.Point
 import android.hardware.camera2.CameraCharacteristics
@@ -43,24 +44,26 @@ object E02HardwareProbe {
         "avm", "calib", "fisheye", "surround", "bird.mesh", "360", "camera_param", "lut",
     )
 
-    private val ECARX_CLASSES = listOf(
-        "com.ecarx.xui.adaptapi.car.Car",
-        "com.ecarx.xui.adaptapi.car.ICar",
-        "com.ecarx.xui.adaptapi.car.sensor.CarSensor",
-        "com.ecarx.xui.adaptapi.car.sensor.ISensor",
-        "com.ecarx.xui.adaptapi.car.vehicle.IVehicle",
-        "com.ecarx.xui.adaptapi.car.base.ICarFunction",
-        "com.ecarx.xui.adaptapi.car.key.ICarKey",
-        "com.ecarx.xui.adaptapi.diminteraction.DimInteraction",
-        "com.ecarx.xui.adaptapi.device.Device",
-        "com.ecarx.xui.adaptapi.device.ext.IDrPosClient",
-        "com.ecarx.xui.adaptapi.navigation.dr.IDrPosClient",
-        "com.ecarx.xui.adaptapi.device.daynigntmode.IDayNightMode",
-        "com.ecarx.xui.adaptapi.device.daynightmode.IDayNightMode",
-        "com.ecarx.xui.adaptapi.ui.IDayNightMode",
-        "com.ecarx.sdk.mediacenter.MediaCenterAPI",
-        "com.ecarx.sdk.vr.music.VrMusicCtrlAPI",
-    )
+    private val ECARX_CLASSES: List<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        listOf(
+            ObfuscatedVault.ecarxCarClass,
+            ObfuscatedVault.ecarxApi("car.ICar"),
+            ObfuscatedVault.ecarxCarSensorClass,
+            ObfuscatedVault.ecarxApi("car.sensor.ISensor"),
+            ObfuscatedVault.ecarxApi("car.vehicle.IVehicle"),
+            ObfuscatedVault.ecarxApi("car.base.ICarFunction"),
+            ObfuscatedVault.ecarxApi("car.key.ICarKey"),
+            ObfuscatedVault.ecarxDimInteractionClass,
+            ObfuscatedVault.ecarxApi("device.Device"),
+            ObfuscatedVault.ecarxApi("device.ext.IDrPosClient"),
+            ObfuscatedVault.ecarxApi("navigation.dr.IDrPosClient"),
+            ObfuscatedVault.ecarxApi("device.daynigntmode.IDayNightMode"),
+            ObfuscatedVault.ecarxApi("device.daynightmode.IDayNightMode"),
+            ObfuscatedVault.ecarxApi("ui.IDayNightMode"),
+            ObfuscatedVault.ecarxSdk("mediacenter.MediaCenterAPI"),
+            ObfuscatedVault.ecarxSdk("vr.music.VrMusicCtrlAPI"),
+        )
+    }
 
     private val BINDER_SERVICES = listOf(
         "car_service",
@@ -305,15 +308,17 @@ object E02HardwareProbe {
         }
     }.trimEnd()
 
-    private val ADAPT_CONSTANT_INTERFACES = listOf(
-        "com.ecarx.xui.adaptapi.car.vehicle.ISeat",
-        "com.ecarx.xui.adaptapi.car.vehicle.IBcm",
-        "com.ecarx.xui.adaptapi.car.vehicle.IVehicle",
-        "com.ecarx.xui.adaptapi.car.vehicle.IDriveMode",
-        "com.ecarx.xui.adaptapi.car.hvac.IHvac",
-        "com.ecarx.xui.adaptapi.car.sensor.ISensor",
-        "com.ecarx.xui.adaptapi.car.base.ICarFunction",
-    )
+    private val ADAPT_CONSTANT_INTERFACES: List<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        listOf(
+            ObfuscatedVault.ecarxApi("car.vehicle.ISeat"),
+            ObfuscatedVault.ecarxApi("car.vehicle.IBcm"),
+            ObfuscatedVault.ecarxApi("car.vehicle.IVehicle"),
+            ObfuscatedVault.ecarxApi("car.vehicle.IDriveMode"),
+            ObfuscatedVault.ecarxApi("car.hvac.IHvac"),
+            ObfuscatedVault.ecarxApi("car.sensor.ISensor"),
+            ObfuscatedVault.ecarxApi("car.base.ICarFunction"),
+        )
+    }
 
     private val ADAPT_FOCUS_KEYWORDS = listOf(
         "SEAT", "MIRROR", "MEMORY", "POS", "TILT", "DIP", "WELCOME", "DRIVE_MODE", "DRIVING", "REARVIEW",
@@ -327,9 +332,9 @@ object E02HardwareProbe {
      */
     fun probeAdaptApiSignalsReadOnly(context: Context): Map<String, String> {
         val results = LinkedHashMap<String, String>()
-        val carClass = runCatching { Class.forName("com.ecarx.xui.adaptapi.car.Car") }.getOrNull()
+        val carClass = runCatching { Class.forName(ObfuscatedVault.ecarxCarClass) }.getOrNull()
         if (carClass == null) {
-            results["_adaptapi_status"] = "UNAVAILABLE (com.ecarx.xui.adaptapi.car.Car not in classpath)"
+            results["_adaptapi_status"] = "UNAVAILABLE (adaptapi car class not in classpath)"
             return results
         }
         val carInstance = runCatching {
@@ -418,8 +423,8 @@ object E02HardwareProbe {
 
     private fun tryCreateStandaloneCarSensor(appContext: Context): Any? {
         val candidates = listOf(
-            "com.ecarx.xui.adaptapi.car.sensor.CarSensor",
-            "com.ecarx.xui.adaptapi.car.sensor.Sensor",
+            ObfuscatedVault.ecarxCarSensorClass,
+            ObfuscatedVault.ecarxApi("car.sensor.Sensor"),
         )
         for (className in candidates) {
             val cls = runCatching { Class.forName(className) }.getOrNull() ?: continue
@@ -449,7 +454,7 @@ object E02HardwareProbe {
                 .take(40)
         }.getOrDefault(emptyList())
         appendLine("方法清单(${methods.size}): ${methods.joinToString("; ")}")
-        val keyIface = runCatching { Class.forName("com.ecarx.xui.adaptapi.car.key.ICarKey") }.getOrNull()
+        val keyIface = runCatching { Class.forName(ObfuscatedVault.ecarxApi("car.key.ICarKey")) }.getOrNull()
         if (keyIface != null) {
             val consts = keyIface.fields
                 .filter { Modifier.isStatic(it.modifiers) && it.type == Int::class.javaPrimitiveType }
@@ -464,9 +469,9 @@ object E02HardwareProbe {
     /** 探测 Device.create(context) 与原厂拼写 com.ecarx.xui.adaptapi.device.daynigntmode.IDayNightMode */
     fun probeEcarxDeviceDayNightReadOnly(appContext: Context): String = buildString {
         appendLine("--- Device.create & IDayNightMode (daynigntmode) 只读探测 ---")
-        val deviceCls = runCatching { Class.forName("com.ecarx.xui.adaptapi.device.Device") }.getOrNull()
+        val deviceCls = runCatching { Class.forName(ObfuscatedVault.ecarxApi("device.Device")) }.getOrNull()
         if (deviceCls == null) {
-            appendLine("(com.ecarx.xui.adaptapi.device.Device 不在 classpath)")
+            appendLine("(adaptapi Device 不在 classpath)")
             return@buildString
         }
         val device = runCatching {
@@ -521,7 +526,7 @@ object E02HardwareProbe {
 
         val latch = CountDownLatch(1)
         val watcherRegistered = runCatching {
-            val watcherInterface = Class.forName("com.ecarx.xui.adaptapi.binder.IConnectable\$IConnectWatcher")
+            val watcherInterface = Class.forName(ObfuscatedVault.ecarxWatcherClass)
             val proxy = Proxy.newProxyInstance(
                 watcherInterface.classLoader,
                 arrayOf(watcherInterface),

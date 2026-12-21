@@ -253,6 +253,7 @@ class AirPlaySession(
         )
 
     private fun runControl() {
+        runCatching { socket.tcpNoDelay = true }
         val input = BufferedInputStream(socket.getInputStream())
         val output = BufferedOutputStream(socket.getOutputStream())
         var accumulated = ByteArray(0)
@@ -639,6 +640,7 @@ class AirPlaySession(
     private fun acceptEvent(server: ServerSocket) {
         try {
             val socket = server.accept()
+            runCatching { socket.tcpNoDelay = true }
             socket.setSoLinger(true, 0)
             debugLog("airplay event connection accepted from ${socket.remoteSocketAddress}")
             eventSocket = socket

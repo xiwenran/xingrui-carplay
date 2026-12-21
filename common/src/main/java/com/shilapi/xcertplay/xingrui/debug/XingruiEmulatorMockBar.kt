@@ -122,7 +122,7 @@ fun XingruiMockFlymeBottomBar(
                     color = Color(0xFFF5F5F7),
                     fontSize = 25.sp,
                     fontWeight = FontWeight.Bold,
-                    style = TextStyle(fontFeatureSettings = XingruiDesignTokens.TabularFeature),
+                    style = XingruiDesignTokens.TabularTextStyle,
                 )
                 Text(
                     text = "风量 ${climateState.fanSpeed}",
@@ -135,7 +135,7 @@ fun XingruiMockFlymeBottomBar(
                     color = Color(0xFFF5F5F7),
                     fontSize = 25.sp,
                     fontWeight = FontWeight.Bold,
-                    style = TextStyle(fontFeatureSettings = XingruiDesignTokens.TabularFeature),
+                    style = XingruiDesignTokens.TabularTextStyle,
                 )
             }
 
@@ -198,7 +198,7 @@ fun XingruiMockCarPlayStreamBackdrop(
                             color = tokens.inkPrimary,
                             fontSize = 25.sp,
                             fontWeight = FontWeight.Bold,
-                            style = TextStyle(fontFeatureSettings = XingruiDesignTokens.TabularFeature),
+                            style = XingruiDesignTokens.TabularTextStyle,
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(

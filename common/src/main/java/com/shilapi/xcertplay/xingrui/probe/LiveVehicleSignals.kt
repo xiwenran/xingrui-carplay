@@ -6,6 +6,7 @@ import com.shilapi.xcertplay.vehicle.VhalDeadbandFilter
 import com.shilapi.xcertplay.vehicle.profile.PropertyKey
 import com.shilapi.xcertplay.vehicle.profile.RawPropertySample
 import com.shilapi.xcertplay.vehicle.profile.VehiclePropertyBackend
+import com.shilapi.xcertplay.xingrui.core.ObfuscatedVault
 import com.shilapi.xcertplay.xingrui.vhal.VhalEventBus
 import java.io.Closeable
 import java.util.Locale
@@ -89,18 +90,18 @@ data class LiveVehicleSignalsSnapshot(
     }
 
     companion object {
-        const val PROP_DRIVE_MODE_CANDIDATE = 0x2140A595
-        const val PROP_BATTERY_12V_RAW = 0x21408006
+        val PROP_DRIVE_MODE_CANDIDATE: Int get() = ObfuscatedVault.propDriveModeVendor
+        val PROP_BATTERY_12V_RAW: Int get() = ObfuscatedVault.propBattery12vVendor
         const val PROP_TIRE_PRESSURE = 0x17600309
-        const val PROP_TIRE_TEMP_FL = 0x2140A460
-        const val PROP_TIRE_TEMP_FR = 0x2140A461
-        const val PROP_TIRE_TEMP_RL = 0x2140A462
-        const val PROP_TIRE_TEMP_RR = 0x2140A463
+        val PROP_TIRE_TEMP_FL: Int get() = ObfuscatedVault.propTireTempFl
+        val PROP_TIRE_TEMP_FR: Int get() = ObfuscatedVault.propTireTempFr
+        val PROP_TIRE_TEMP_RL: Int get() = ObfuscatedVault.propTireTempRl
+        val PROP_TIRE_TEMP_RR: Int get() = ObfuscatedVault.propTireTempRr
         const val PROP_ENGINE_OIL_TEMP = 0x11600304 // AOSP Toy Vehicle 恒定 101.0(st=3) 假桩，仅在 st==0 时接受
-        const val PROP_COOLANT_OIL_TEMP_VENDOR = 0x2140A379 // 实车真实水温/油温 raw - 40°C (003355=53°C -> 120902=70°C)
+        val PROP_COOLANT_OIL_TEMP_VENDOR: Int get() = ObfuscatedVault.propCoolantTempVendor
         const val PROP_OUTSIDE_TEMP = 0x11600703 // 5 份实车探针恒定 25.0(st=3) 假桩，严禁放行 st=3
         const val PROP_FUEL_LEVEL = 0x11600307 // 实车恒定 15000.0(st=3) 假桩，严禁放行 st=3
-        const val PROP_FUEL_PERCENT_VENDOR = 0x2140A569 // 实车真实油量百分比 (003355=17% -> 120902加满=97%, st=0)
+        val PROP_FUEL_PERCENT_VENDOR: Int get() = ObfuscatedVault.propFuelPercentVendor
 
         const val XINGRUI_TANK_CAPACITY_LITERS = 50.0f
 

@@ -49,6 +49,7 @@ import com.shilapi.xcertplay.orchestration.WirelessHotspotMode
 import com.shilapi.xcertplay.ui.components.LvIcon
 import com.shilapi.xcertplay.xingrui.audio.BoomPreset
 import com.shilapi.xcertplay.xingrui.climate.ClimateCockpitState
+import com.shilapi.xcertplay.xingrui.climate.DefogPreset
 import com.shilapi.xcertplay.xingrui.cockpit.CockpitUiSnapshot
 import com.shilapi.xcertplay.xingrui.probe.LiveVehicleSignalsSnapshot
 import com.shilapi.xcertplay.xingrui.update.LanApkPushServer
@@ -161,6 +162,11 @@ data class XingruiSettingsActions(
     val onStepBoomGain: (Float) -> Unit = {},
     val onStepBoomWidth: (Float) -> Unit = {},
     val onStepBoomBass: (Float) -> Unit = {},
+    val onSetBoomGain: (Float) -> Unit = {},
+    val onSetBoomWidth: (Float) -> Unit = {},
+    val onSetBoomBass: (Float) -> Unit = {},
+    val onToggleWarmGlassDefog: () -> Unit = {},
+    val onToggleChildWindowLock: (Boolean) -> Unit = {},
     val onToggleReverseDuck: (Boolean) -> Unit = {},
     val onToggleCallFanReduce: (Boolean) -> Unit = {},
     val onToggleAutoRestoreDriveMode: (Boolean) -> Unit = {},
@@ -176,10 +182,9 @@ data class XingruiSettingsActions(
 )
 
 /**
- * L3 星瑞车辆设置页（WWDC26 / WWDC24 10111 标准分栏架构，全系统零顶栏 + 左侧 112dp 统一垂直导航轨）：
- * - 左侧一级导航轨（112dp）与导航/小组件/座舱页同框零位移；
- * - 中间 7 类单职责设置目录栏（288dp）+ 左下角物理隔离「原车桌面」与珊瑚红「退出 CarPlay」；
- * - 右侧 28dp 液态玻璃内容面板，统一 24–25sp 大字号与标准 iOS 翠绿白圆球开关。
+ * L3 星瑞车辆设置页（简洁两栏架构，彻底取消多层级左侧主导航轨）：
+ * - 左侧唯一目录侧栏（286dp）：顶部「‹ 返回 CarPlay」+ 日夜切换 + 快捷车控温度胶囊，中部 7 类单职责设置目录，底部物理隔离「原车桌面」与「退出 CarPlay」；
+ * - 右侧全宽液态玻璃内容面板，呼吸空间更充裕，统一大字号与标准 iOS 开关。
  */
 @Composable
 fun XingruiSettingsScreen(
@@ -197,55 +202,124 @@ fun XingruiSettingsScreen(
         Box(modifier = Modifier.fillMaxSize()) {
             XingruiLiquidAmbientBackdrop(tokens = tokens)
 
-            // 1) 左侧统一一级导航轨（切页 0 像素位移）
-            Box(
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .padding(
-                        start = XingruiDesignTokens.EdgePadDp,
-                        top = XingruiDesignTokens.EdgePadDp,
-                        bottom = XingruiDesignTokens.EdgePadDp,
-                    ),
-            ) {
-                XingruiLeftNavigationRail(
-                    currentPage = XingruiPrimaryPage.SETTINGS,
-                    onSelectPage = { page ->
-                        if (page != XingruiPrimaryPage.SETTINGS) {
-                            actions.onNavigatePrimaryPage(page)
-                        }
-                    },
-                    driverTempText = String.format(Locale.US, "%.1f°", state.climateState.driverTempC),
-                    onToggleQuickPopover = actions.onOpenClimateDrawer,
-                    onToggleAppearance = actions.onToggleAppearanceQuick,
-                    tokens = tokens,
-                )
-            }
-
-            // 2) 右侧主舞台
             Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(
-                        start = XingruiDesignTokens.StageStartDp,
-                        end = XingruiDesignTokens.EdgePadDp,
-                        top = XingruiDesignTokens.EdgePadDp,
-                        bottom = XingruiDesignTokens.EdgePadDp,
-                    ),
+                    .padding(XingruiDesignTokens.EdgePadDp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                // 二级 7 分类侧栏 + 底部双退出隔离区
+                // 唯一左侧目录侧栏：返回 + 快捷车控/日夜 + 7 分类 + 底部退出隔离区
                 LiquidGlassShell(
                     tokens = tokens,
                     modifier = Modifier
-                        .width(264.dp)
+                        .width(288.dp)
                         .fillMaxHeight(),
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(14.dp),
-                        verticalArrangement = Arrangement.SpaceBetween,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
+                        // 顶部返回按钮 + 日夜与快捷车控
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            LiquidBentoTile(
+                                active = true,
+                                onClick = actions.onCloseAndApply,
+                                tokens = tokens,
+                                cornerRadius = 16.dp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(54.dp),
+                            ) { fg, _ ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(horizontal = 16.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = "‹",
+                                        color = fg,
+                                        fontSize = 24.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Text(
+                                        text = if (state.isStreamingNow) "返回 CarPlay" else "返回主页",
+                                        color = fg,
+                                        fontSize = 19.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(44.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                LiquidBentoTile(
+                                    active = false,
+                                    onClick = actions.onOpenClimateDrawer,
+                                    tokens = tokens,
+                                    cornerRadius = 14.dp,
+                                    modifier = Modifier
+                                        .weight(1.25f)
+                                        .fillMaxHeight(),
+                                ) { fg, _ ->
+                                    Row(
+                                        modifier = Modifier.fillMaxSize(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                                    ) {
+                                        XingruiGeelyShieldLogo(size = 17.dp, tint = tokens.accentBlue)
+                                        Text(
+                                            text = String.format(Locale.US, "车控 %.1f°", state.climateState.driverTempC),
+                                            color = fg,
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            style = XingruiDesignTokens.TabularTextStyle,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+
+                                LiquidBentoTile(
+                                    active = false,
+                                    onClick = actions.onToggleAppearanceQuick,
+                                    tokens = tokens,
+                                    cornerRadius = 14.dp,
+                                    modifier = Modifier
+                                        .weight(0.75f)
+                                        .fillMaxHeight(),
+                                ) { fg, _ ->
+                                    Row(
+                                        modifier = Modifier.fillMaxSize(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+                                    ) {
+                                        LvIcon(
+                                            icon = if (state.darkMode) R.drawable.ic_xr_sun else R.drawable.ic_xr_moon,
+                                            tint = fg,
+                                            size = 16.dp,
+                                        )
+                                        Text(
+                                            text = if (state.darkMode) "深色" else "浅色",
+                                            color = fg,
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         Column(
                             modifier = Modifier
                                 .weight(1f)
@@ -255,12 +329,20 @@ fun XingruiSettingsScreen(
                             XingruiSettingsTab.entries.forEach { tab ->
                                 val active = selectedTab == tab
                                 val rowShape = RoundedCornerShape(16.dp)
-                                val rowBg = if (active) tokens.activePillBg else Color.Transparent
-                                val rowFg = if (active) tokens.activePillText else tokens.inkPrimary
+                                val rowBg = when {
+                                    !active -> Color.Transparent
+                                    tokens.darkMode -> tokens.activePillBg
+                                    else -> tokens.accentBlueSoft
+                                }
+                                val rowFg = when {
+                                    !active -> tokens.inkPrimary
+                                    tokens.darkMode -> tokens.activePillText
+                                    else -> tokens.accentBlue
+                                }
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(56.dp)
+                                        .height(54.dp)
                                         .clip(rowShape)
                                         .background(rowBg)
                                         .clickable { selectedTab = tab }
@@ -287,7 +369,7 @@ fun XingruiSettingsScreen(
                         // 左下角物理隔离：原车桌面 vs 珊瑚红退出 CarPlay
                         Column(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             LiquidBentoTile(
                                 active = false,
@@ -296,7 +378,7 @@ fun XingruiSettingsScreen(
                                 cornerRadius = 16.dp,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(52.dp),
+                                    .height(48.dp),
                             ) { fg, sub ->
                                 Row(
                                     modifier = Modifier
@@ -309,17 +391,17 @@ fun XingruiSettingsScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
-                                        LvIcon(icon = R.drawable.ic_ms_directions_car, tint = fg, size = 20.dp)
-                                        Text("原车桌面", color = fg, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+                                        LvIcon(icon = R.drawable.ic_ms_directions_car, tint = fg, size = 19.dp)
+                                        Text("原车桌面", color = fg, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                                     }
-                                    LvIcon(icon = R.drawable.ic_xr_chevron_right, tint = sub, size = 18.dp)
+                                    LvIcon(icon = R.drawable.ic_xr_chevron_right, tint = sub, size = 17.dp)
                                 }
                             }
 
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(52.dp)
+                                    .height(48.dp)
                                     .clip(RoundedCornerShape(16.dp))
                                     .background(tokens.dangerSoftBg)
                                     .clickable { showExitConfirmDialog = true }
@@ -335,15 +417,15 @@ fun XingruiSettingsScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
-                                        LvIcon(icon = R.drawable.ic_ms_power_settings_new, tint = tokens.dangerRed, size = 20.dp)
+                                        LvIcon(icon = R.drawable.ic_ms_power_settings_new, tint = tokens.dangerRed, size = 19.dp)
                                         Text(
                                             text = "退出 CarPlay",
                                             color = tokens.dangerRed,
-                                            fontSize = 19.sp,
+                                            fontSize = 18.sp,
                                             fontWeight = FontWeight.Bold,
                                         )
                                     }
-                                    LvIcon(icon = R.drawable.ic_xr_chevron_right, tint = tokens.dangerRed, size = 18.dp)
+                                    LvIcon(icon = R.drawable.ic_xr_chevron_right, tint = tokens.dangerRed, size = 17.dp)
                                 }
                             }
                         }
@@ -369,6 +451,7 @@ fun XingruiSettingsScreen(
                                 state = state,
                                 actions = actions,
                                 onJumpToDisplay = { selectedTab = XingruiSettingsTab.DISPLAY },
+                                onJumpToAudio = { selectedTab = XingruiSettingsTab.AUDIO },
                                 tokens = tokens,
                             )
                             XingruiSettingsTab.DISPLAY -> SettingsDisplayPane(state, actions, tokens)
@@ -503,11 +586,18 @@ private fun SettingsAutomationPane(
     state: XingruiSettingsState,
     actions: XingruiSettingsActions,
     onJumpToDisplay: () -> Unit,
+    onJumpToAudio: () -> Unit,
     tokens: XingruiTokens,
 ) {
     val cs = state.climateState
+    val boom = state.cockpit.boomConfig
+    val audioSubtitle = if (!boom.enabled || boom.preset == BoomPreset.FLAT_BYPASS) {
+        "原车原声（星瑞自带）"
+    } else {
+        "软件增强 · ${boom.preset.displayName}"
+    }
 
-    // 顶部两张突出快捷配置大卡
+    // 顶部两张突出快捷配置大卡（均为 100% 实车可用高频项）
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -521,10 +611,10 @@ private fun SettingsAutomationPane(
             modifier = Modifier.weight(1f),
         )
         ProminentSettingHeroCard(
-            iconRes = R.drawable.ic_xr_steering,
-            title = "上车默认驾驶模式",
-            subtitle = "${cs.preferredDriveMode.label}模式",
-            onClick = actions.onCyclePreferredDriveMode,
+            iconRes = R.drawable.ic_ms_graphic_eq,
+            title = "音响效果",
+            subtitle = audioSubtitle,
+            onClick = onJumpToAudio,
             tokens = tokens,
             modifier = Modifier.weight(1f),
         )
@@ -537,14 +627,6 @@ private fun SettingsAutomationPane(
             tagText = ">30° / <8°",
             checked = cs.autoSeatComfortOnStart,
             onCheckedChange = actions.onToggleAutoSeatComfort,
-            tokens = tokens,
-        )
-        SettingsHairline(tokens)
-        IosSettingToggleRow(
-            title = "点火恢复驾驶模式",
-            tagText = cs.preferredDriveMode.label,
-            checked = cs.autoRestoreDriveModeOnIgnition,
-            onCheckedChange = actions.onToggleAutoRestoreDriveMode,
             tokens = tokens,
         )
         SettingsHairline(tokens)
@@ -585,6 +667,27 @@ private fun SettingsAutomationPane(
             tagText = "防异味",
             checked = cs.hometownOdorLockRecircInPark,
             onCheckedChange = actions.onToggleHometownOdorLock,
+            tokens = tokens,
+        )
+    }
+
+    // 原座舱主页收纳的低频车控入口（暖风吹窗 / 后排儿童窗锁）
+    PaneSectionTitle("座舱低频控制", tokens)
+    SettingsGroupCard(tokens = tokens) {
+        val warmDefogOn = cs.activeDefogPreset == DefogPreset.WARM_GLASS_DEFOG
+        IosSettingToggleRow(
+            title = "暖风吹窗（冬季护玻璃除雾）",
+            tagText = if (warmDefogOn) "开启中" else "关",
+            checked = warmDefogOn,
+            onCheckedChange = { actions.onToggleWarmGlassDefog() },
+            tokens = tokens,
+        )
+        SettingsHairline(tokens)
+        IosSettingToggleRow(
+            title = "后排儿童窗锁",
+            tagText = if (cs.rearChildWindowLocked) "已锁定" else "未锁",
+            checked = cs.rearChildWindowLocked,
+            onCheckedChange = actions.onToggleChildWindowLock,
             tokens = tokens,
         )
     }
@@ -819,7 +922,7 @@ private fun SettingsWirelessPane(
 }
 
 // =========================================================================================
-// 4. 音效与语音子页
+// 4. 音响效果与语音子页（全听感大白话 + 0 延迟跟手滑条，明确区分「原车原声」与软件增强调音）
 // =========================================================================================
 
 @Composable
@@ -829,32 +932,131 @@ private fun SettingsAudioPane(
     tokens: XingruiTokens,
 ) {
     val boom = state.cockpit.boomConfig
-    PaneSectionTitle("C++ NEON 无损空间音效与语音护航", tokens)
+    val isOriginalCarSound = !boom.enabled || boom.preset == BoomPreset.FLAT_BYPASS
+    PaneSectionTitle("音响效果与语音", tokens)
 
     SettingsGroupCard(tokens = tokens) {
-        IosSettingToggleRow(
-            title = "星瑞 Boom 空间环绕音效",
-            tagText = if (state.cockpit.boomNeonAccelerated) "ARM64 NEON 0-GC" else "48kHz 原生处理",
-            checked = boom.enabled,
-            onCheckedChange = actions.onToggleBoomEnabled,
-            tokens = tokens,
-        )
-
-        SettingsHairline(tokens)
-
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 18.dp),
+                .padding(horizontal = 22.dp, vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("声学均衡预设", color = tokens.inkSecondary, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-            val presets = BoomPreset.entries
-            val pIdx = presets.indexOf(boom.preset).coerceAtLeast(0)
+            Text(
+                text = "听感模式",
+                color = tokens.inkPrimary,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+            )
+
+            // 明确把「原车原声（星瑞自带效果）」排在第一位，后面 3 档为软件增强调音
+            val orderedPresets = listOf(
+                BoomPreset.FLAT_BYPASS,
+                BoomPreset.XINGRUI_BOOM,
+                BoomPreset.VOCAL_PODCAST,
+                BoomPreset.DEEP_BASS,
+            )
+            val selectedPreset = if (isOriginalCarSound) BoomPreset.FLAT_BYPASS else boom.preset
+            val pIdx = orderedPresets.indexOf(selectedPreset).coerceAtLeast(0)
             XingruiSegmentedBar(
-                options = presets.map { it.displayName },
+                options = orderedPresets.map { it.displayName },
                 selectedIndex = pIdx,
-                onSelected = { idx -> actions.onSelectBoomPreset(presets[idx]) },
+                onSelected = { idx ->
+                    val chosen = orderedPresets[idx]
+                    if (chosen == BoomPreset.FLAT_BYPASS) {
+                        actions.onSelectBoomPreset(BoomPreset.FLAT_BYPASS)
+                        if (boom.enabled) actions.onToggleBoomEnabled(false)
+                    } else {
+                        if (!boom.enabled) actions.onToggleBoomEnabled(true)
+                        actions.onSelectBoomPreset(chosen)
+                    }
+                },
+                tokens = tokens,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            val presetHint = when (selectedPreset) {
+                BoomPreset.FLAT_BYPASS -> "不叠加软件调音，完整保留星瑞原车自带音响效果"
+                BoomPreset.XINGRUI_BOOM -> "软件增强：在原车 8 喇叭基础上拓宽环绕声场与层次感"
+                BoomPreset.VOCAL_PODCAST -> "软件增强：突出人声与对白，听书、播客和导航更清晰"
+                BoomPreset.DEEP_BASS -> "软件增强：加强低频下潜与鼓点冲击力，适合流行与电子乐"
+            }
+            Text(
+                text = presetHint,
+                color = tokens.accentBlue,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+
+        SettingsHairline(tokens)
+
+        // 3 条直接拖动的跟手滑条（音量增强 / 立体环绕感 / 重低音增强）
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 22.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            val gainMin = 1.0f
+            val gainMax = 2.5f
+            val gainFrac = ((boom.gainLinear - gainMin) / (gainMax - gainMin)).coerceIn(0f, 1f)
+            val gainPct = (gainFrac * 100f).toInt()
+            LiquidHorizontalSlider(
+                title = "音量增强",
+                valueText = if (isOriginalCarSound || gainPct <= 2) "标准" else "+$gainPct%",
+                previewValueText = { r ->
+                    val pct = (r * 100f).toInt()
+                    if (pct <= 2) "标准" else "+$pct%"
+                },
+                fraction = if (isOriginalCarSound) 0f else gainFrac,
+                enabled = !isOriginalCarSound,
+                onFractionChange = { r ->
+                    actions.onSetBoomGain(gainMin + r * (gainMax - gainMin))
+                },
+                tokens = tokens,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            val widthMin = 0.5f
+            val widthMax = 1.8f
+            val widthFrac = ((boom.stereoWidth - widthMin) / (widthMax - widthMin)).coerceIn(0f, 1f)
+            fun widthDesc(r: Float): String = when {
+                r < 0.35f -> "集中"
+                r < 0.72f -> "立体环绕"
+                else -> "宽广声场"
+            }
+            LiquidHorizontalSlider(
+                title = "环绕立体感",
+                valueText = if (isOriginalCarSound) "原车默认" else widthDesc(widthFrac),
+                previewValueText = { r -> widthDesc(r) },
+                fraction = if (isOriginalCarSound) 0f else widthFrac,
+                enabled = !isOriginalCarSound,
+                onFractionChange = { r ->
+                    actions.onSetBoomWidth(widthMin + r * (widthMax - widthMin))
+                },
+                tokens = tokens,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            val bassMin = 0f
+            val bassMax = 9f
+            val bassFrac = ((boom.bassBoostDb - bassMin) / (bassMax - bassMin)).coerceIn(0f, 1f)
+            fun bassDesc(r: Float): String = when {
+                r <= 0.04f -> "关闭"
+                r < 0.42f -> "柔和"
+                r < 0.75f -> "饱满"
+                else -> "震撼"
+            }
+            LiquidHorizontalSlider(
+                title = "重低音增强",
+                valueText = if (isOriginalCarSound) "关闭" else bassDesc(bassFrac),
+                previewValueText = { r -> bassDesc(r) },
+                fraction = if (isOriginalCarSound) 0f else bassFrac,
+                enabled = !isOriginalCarSound,
+                onFractionChange = { r ->
+                    actions.onSetBoomBass(bassMin + r * (bassMax - bassMin))
+                },
                 tokens = tokens,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -862,31 +1064,7 @@ private fun SettingsAudioPane(
 
         SettingsHairline(tokens)
         IosSettingStepperRow(
-            title = "无损响度增益",
-            valueText = String.format(Locale.US, "%.1f×", boom.gainLinear),
-            onMinus = { actions.onStepBoomGain(-0.1f) },
-            onPlus = { actions.onStepBoomGain(0.1f) },
-            tokens = tokens,
-        )
-        SettingsHairline(tokens)
-        IosSettingStepperRow(
-            title = "3D 环绕声场宽度",
-            valueText = String.format(Locale.US, "%.1f×", boom.stereoWidth),
-            onMinus = { actions.onStepBoomWidth(-0.1f) },
-            onPlus = { actions.onStepBoomWidth(0.1f) },
-            tokens = tokens,
-        )
-        SettingsHairline(tokens)
-        IosSettingStepperRow(
-            title = "65Hz 动态低音增强",
-            valueText = String.format(Locale.US, "+%.1f dB", boom.bassBoostDb),
-            onMinus = { actions.onStepBoomBass(-1.0f) },
-            onPlus = { actions.onStepBoomBass(1.0f) },
-            tokens = tokens,
-        )
-        SettingsHairline(tokens)
-        IosSettingStepperRow(
-            title = "车载麦克风通话增益",
+            title = "通话麦克风音量",
             valueText = "${state.micGainPercent}%",
             onMinus = { actions.onMicGainStep(-10) },
             onPlus = { actions.onMicGainStep(10) },
@@ -894,8 +1072,8 @@ private fun SettingsAudioPane(
         )
         SettingsHairline(tokens)
         IosSettingToggleRow(
-            title = "接管车机媒体音频焦点",
-            tagText = "含 <30ms 真人女声预警",
+            title = "自动接管车机媒体音源",
+            tagText = "含防漏锁语音提醒",
             checked = state.audioFocusEnabled,
             onCheckedChange = actions.onAudioFocusChange,
             tokens = tokens,
@@ -913,14 +1091,12 @@ private fun SettingsCameraDvrPane(
     actions: XingruiSettingsActions,
     tokens: XingruiTokens,
 ) {
-    PaneSectionTitle("原厂 360 环视协同、手机秒看记录仪与离线寻车", tokens)
+    PaneSectionTitle("环视说明、行车记录仪与离线寻车", tokens)
 
     SettingsGroupCard(tokens = tokens) {
-        IosSettingActionRow(
-            title = "原厂 360 全景环视（OneOSAvmApp）",
-            statusText = "低速四角雷达防剐蹭已就绪",
-            actionLabel = "打开 360",
-            onClick = actions.onLaunch360,
+        IosInfoSummaryRow(
+            title = "原车 360 全景环视说明",
+            summary = "25 款星瑞 360 由底层 mtkfastavm 硬件服务直驱（无独立 Android 应用），请直接使用方向盘 * 键、原车底栏或挂 R 档唤起。",
             tokens = tokens,
         )
         SettingsHairline(tokens)

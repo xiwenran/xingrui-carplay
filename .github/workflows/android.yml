@@ -64,7 +64,7 @@ jobs:
             -alias "${ANDROID_KEY_ALIAS}" >/dev/null
           echo "ANDROID_KEYSTORE_PATH=${keystore_path}" >> "${GITHUB_ENV}"
 
-      - name: Test, lint, and build dev APKs
+      - name: Test, lint, and build hardened release & dev APKs
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
@@ -76,11 +76,11 @@ jobs:
           :common:lintDebug
           :mobile:lintDebug
           :automotive:lintDebug
-          :mobile:assembleDebug
-          :automotive:assembleDebug
+          :mobile:assembleRelease
+          :automotive:assembleRelease
           --stacktrace
 
-      - name: Verify signed debug APKs
+      - name: Verify signed hardened release APKs
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
@@ -94,21 +94,21 @@ jobs:
             -storepass "${ANDROID_KEYSTORE_PASSWORD}" \
             -alias "${ANDROID_KEY_ALIAS}" | sha256sum | cut -d ' ' -f 1)"
 
-          for apk in mobile/build/outputs/apk/debug/mobile-debug.apk automotive/build/outputs/apk/debug/automotive-debug.apk; do
+          for apk in mobile/build/outputs/apk/release/mobile-release.apk automotive/build/outputs/apk/release/automotive-release.apk; do
             signer_info="$("${apksigner}" verify --verbose --print-certs "${apk}")"
             echo "${signer_info}"
             actual_cert="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<< "${signer_info}")"
             test "${actual_cert,,}" = "${expected_cert,,}"
           done
 
-      - name: Upload signed debug APKs
+      - name: Upload signed hardened release APKs
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/upload-artifact@v4
         with:
-          name: debug-apks-${{ github.sha }}
+          name: release-apks-${{ github.sha }}
           path: |
-            mobile/build/outputs/apk/debug/mobile-debug.apk
-            automotive/build/outputs/apk/debug/automotive-debug.apk
+            mobile/build/outputs/apk/release/mobile-release.apk
+            automotive/build/outputs/apk/release/automotive-release.apk
           if-no-files-found: error
 
   release:
