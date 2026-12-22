@@ -1189,6 +1189,8 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        SignalBurstRecorder.cancelActiveCapture()
+        xingruiBurstRunning = false
         CarPlayBackgroundSession.detachActiveHost(this)
         CarReturnCoordinator.unregisterHook("ecarx-steering-receiver")
         unregisterEcarxSteeringReceiver()
@@ -4155,22 +4157,26 @@ class CarPlayHostActivity : ComponentActivity() {
                 context = this@CarPlayHostActivity,
                 mode = mode,
                 onTickRemainingSec = { remSec ->
-                    runOnUiThread {
-                        if (remSec > 0) {
-                            xingruiBurstStatus = "抓取「${mode.label}」剩余 ${remSec}s：${mode.userGuide}"
-                        } else {
-                            xingruiBurstStatus = "正在汇总 10 秒跳变与系统日志…"
+                    if (!isFinishing && !isDestroyed) {
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            if (remSec > 0) {
+                                xingruiBurstStatus = "抓取「${mode.label}」剩余 ${remSec}s：${mode.userGuide}"
+                            } else {
+                                xingruiBurstStatus = "正在汇总 10 秒跳变与系统日志…"
+                            }
                         }
                     }
                 },
             )
             withContext(Dispatchers.Main) {
                 xingruiBurstRunning = false
+                if (isFinishing || isDestroyed) return@withContext
                 res.onSuccess { report ->
                     xingruiBurstStatus = report.shortSummary()
                     Toast.makeText(this@CarPlayHostActivity, report.shortSummary(), Toast.LENGTH_LONG).show()
                 }.onFailure { err ->
-                    val msg = "抓取失败：${LogSanitizer.sanitize(err.message)}"
+                    val msg = "抓取已停止：${LogSanitizer.sanitize(err.message)}"
                     xingruiBurstStatus = msg
                     Toast.makeText(this@CarPlayHostActivity, msg, Toast.LENGTH_LONG).show()
                 }
@@ -6433,6 +6439,7 @@ private object CarPlayBackgroundSession {
             appCtx = appContextRef
             clear()
         }
+        runCatching { SignalBurstRecorder.cancelActiveCapture() }
         runCatching { LanApkPushController.stop() }
         runCatching { oldAudioFocus?.forceAbandon() }
         runCatching { oldController?.emergencyPowerOff() }

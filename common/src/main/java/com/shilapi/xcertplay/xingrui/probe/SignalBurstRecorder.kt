@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.os.SystemClock
 import com.shilapi.xcertplay.vehicle.AndroidCarPropertyBackend
+import com.shilapi.xcertplay.vehicle.profile.PropertyDescriptor
 import com.shilapi.xcertplay.vehicle.profile.PropertyKey
 import com.shilapi.xcertplay.xingrui.core.LogSanitizer
 import com.shilapi.xcertplay.xingrui.core.ObfuscatedVault
@@ -14,18 +15,21 @@ import java.lang.reflect.Proxy
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 10 秒实时四通道信号抓手（专攻 25 款吉利星瑞原厂 360 环视触发接口 & 驾驶模式 4 档真实通道）：
  * - 平时 0 内存/0 CPU/0 后台常驻；仅由用户在设置页主动点击后运行 10 秒，结束后立即释放全部句柄；
  * - 100% 纯只读，严禁发送任何写指令；
+ * - 支持 STRMODE 熄火断电 / Activity 销毁时 <=100ms 瞬时中止（打断轮询、强杀子进程、解绑全部监听）；
  * - 四通道同步抓取：
- *   1) VHAL 高频脉冲差值（~450ms 一轮，捕瞬间闪现值）；
- *   2) 亿咖通 AdaptAPI ICarFunction 实时回调 + AVM/360/DRIVE_MODE 关键词常量轮询跳变；
+ *   1) VHAL 厂商段优先高频脉冲差值（~450ms 一轮，捕瞬间闪现值）；
+ *   2) 亿咖通 AdaptAPI ICarFunction 实时回调（兼容 int[] / (int, watcher) / (watcher) 重载）+ 关键词常量轮询跳变；
  *   3) 10 秒时间窗定向过滤 logcat（捕获 Intent / Broadcast / ActivityManager / mtkfastavm / ecarx）；
  *   4) 第 4 秒与第 7 秒顶层前台任务快照（抓无桌面图标的隐藏原厂 Activity 包装层）。
  */
@@ -97,8 +101,12 @@ object SignalBurstRecorder {
     private const val MAX_STORED_REPORTS = 4
     private const val MAX_TIMELINE_CHANGES = 240
     private const val MAX_LOGCAT_LINES = 180
+    private const val MAX_ADAPT_SINGLE_WATCH_IDS = 80
 
     private val running = AtomicBoolean(false)
+    private val cancelRequested = AtomicBoolean(false)
+    private val activeWorkerThread = AtomicReference<Thread?>(null)
+    private val activeSubprocess = AtomicReference<Process?>(null)
     private val reports = CopyOnWriteArrayList<BurstSessionReport>()
 
     private val LOGCAT_KEYWORD_REGEX = Regex(
@@ -110,6 +118,16 @@ object SignalBurstRecorder {
     )
 
     fun isRunning(): Boolean = running.get()
+
+    /**
+     * 非阻塞瞬时中止入口：供 STRMODE 熄火 100ms 断电总闸与 Activity.onDestroy 调用，
+     * 立即中断轮询睡眠并强杀正在运行的 logcat/dumpsys 子进程，释放全部句柄。
+     */
+    fun cancelActiveCapture() {
+        cancelRequested.set(true)
+        runCatching { activeSubprocess.getAndSet(null)?.destroyForcibly() }
+        runCatching { activeWorkerThread.get()?.interrupt() }
+    }
 
     fun latestReports(): List<BurstSessionReport> = reports.toList()
 
@@ -125,6 +143,8 @@ object SignalBurstRecorder {
         return list.joinToString("\n\n") { it.formatText() }
     }
 
+    private fun isCancelled(): Boolean = cancelRequested.get() || Thread.currentThread().isInterrupted
+
     /**
      * 必须在后台 IO 线程调用：运行 10 秒四通道只读抓手并回调每秒剩余倒计时。
      */
@@ -137,6 +157,9 @@ object SignalBurstRecorder {
         if (!running.compareAndSet(false, true)) {
             return Result.failure(IllegalStateException("已有 10 秒信号抓手正在运行，请稍候"))
         }
+        cancelRequested.set(false)
+        activeWorkerThread.set(Thread.currentThread())
+
         val appCtx = context.applicationContext
         val startWall = Date()
         val startedAtText = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(startWall)
@@ -154,127 +177,111 @@ object SignalBurstRecorder {
         var adaptWatcherObj: Any? = null
 
         try {
-            // 1) 初始化 VHAL 只读基线（重点：厂商 0x2140xxxx + 标准动力/车身/车控，过滤高频噪声如车速/时间）
+            // 1) 初始化 VHAL 只读基线（厂商 0x21xxxxxx 私有段绝对优先，避免被前段标准属性挤占 420 项预算）
             val vhalPrev = LinkedHashMap<PropertyKey, String>()
             val vhalTargets = mutableListOf<PropertyKey>()
-            runCatching {
-                val b = AndroidCarPropertyBackend(appCtx)
-                vhalBackend = b
-                if (b.connect()) {
-                    val waitEnd = SystemClock.elapsedRealtime() + 1_200L
-                    while (!b.isConnected && SystemClock.elapsedRealtime() < waitEnd) {
-                        Thread.sleep(60L)
-                    }
-                    if (b.isConnected) {
-                        val catalog = b.discoverProperties()
-                        for (desc in catalog.properties) {
-                            if (!desc.readable) continue
-                            val pid = desc.propertyId
-                            // 排除高频噪声（车速 0x11600207、转角 0x11600209、OBD 帧）以把预算留给厂商控制属性
-                            if (pid == 0x11600207 || pid == 0x11600209 || pid == 0x11E00D00) continue
-                            val isVendor = (pid ushr 24) == 0x21
-                            val vhalType = pid and 0x00FF0000
-                            val isIntOrBool = vhalType == 0x00400000 || vhalType == 0x00200000
-                            if (!isVendor && !isIntOrBool) continue
-                            val area = desc.areas.firstOrNull() ?: 0
-                            val key = PropertyKey(pid, area)
-                            val sample = runCatching { b.readRaw(key) }.getOrNull()
-                            if (sample != null) {
-                                vhalTargets += key
-                                vhalPrev[key] = "${sample.value}(st=${sample.status})"
+            if (!isCancelled()) {
+                runCatching {
+                    val b = AndroidCarPropertyBackend(appCtx)
+                    vhalBackend = b
+                    if (b.connect()) {
+                        val waitEnd = SystemClock.elapsedRealtime() + 1_200L
+                        while (!b.isConnected && !isCancelled() && SystemClock.elapsedRealtime() < waitEnd) {
+                            if (!sleepInterruptible(60L)) break
+                        }
+                        if (b.isConnected && !isCancelled()) {
+                            val catalog = b.discoverProperties()
+                            val ordered = prioritizeVhalDescriptors(catalog.properties)
+                            for (desc in ordered) {
+                                if (isCancelled()) break
+                                val area = desc.areas.firstOrNull() ?: 0
+                                val key = PropertyKey(desc.propertyId, area)
+                                val sample = runCatching { b.readRaw(key) }.getOrNull()
+                                if (sample != null) {
+                                    vhalTargets += key
+                                    vhalPrev[key] = "${sample.value}(st=${sample.status})"
+                                }
+                                if (vhalTargets.size >= 420 || SystemClock.elapsedRealtime() - startMono > 1_800L) break
                             }
-                            if (vhalTargets.size >= 420 || SystemClock.elapsedRealtime() - startMono > 1_600L) break
+                        } else if (!isCancelled()) {
+                            notes += "VHAL 连接超时"
                         }
                     } else {
-                        notes += "VHAL 连接超时"
+                        notes += "VHAL 不可用(${b.availabilityReason ?: "none"})"
                     }
-                } else {
-                    notes += "VHAL 不可用(${b.availabilityReason ?: "none"})"
+                }.onFailure { err ->
+                    notes += "VHAL 异常:${LogSanitizer.sanitize(err.message)}"
                 }
-            }.onFailure { err ->
-                notes += "VHAL 异常:${LogSanitizer.sanitize(err.message)}"
             }
 
-            // 2) 初始化亿咖通 AdaptAPI ICarFunction 实时回调 + AVM/360/DRIVE_MODE 关键词常量基线
+            if (isCancelled()) {
+                return Result.failure(CancellationException("信号抓手已中止"))
+            }
+
+            // 2) 初始化亿咖通 AdaptAPI ICarFunction 关键词常量基线 + 实时回调（兼容 2 参 int[] / (int, watcher) / 1 参重载）
             val adaptTargets = mutableListOf<Pair<String, Int>>()
             val adaptPrev = LinkedHashMap<Int, String>()
             runCatching {
                 val carCls = Class.forName(ObfuscatedVault.ecarxCarClass)
                 val car = carCls.getMethod("create", Context::class.java).invoke(null, appCtx)
                 adaptCarObj = car
-                if (car != null) {
+                if (car != null && !isCancelled()) {
                     connectAdaptCarSync(car, timeoutMs = 1_000L)
-                    val fn = invokeFirstNoArg(car, listOf("getICarFunction", "getCarFunction"))
-                    adaptFuncObj = fn
-                    if (fn != null) {
-                        // 注册实时值变化监听（如底层主动推 360/驾驶模式回调可毫秒级捕获）
-                        runCatching {
-                            val watcherIface = Class.forName(ObfuscatedVault.ecarxFuncWatcherClass)
-                            val proxy = Proxy.newProxyInstance(
-                                watcherIface.classLoader,
-                                arrayOf(watcherIface),
-                            ) { inst, method, args ->
-                                when (method.name) {
-                                    "equals" -> inst === args?.firstOrNull()
-                                    "hashCode" -> System.identityHashCode(inst)
-                                    "toString" -> "SignalBurstWatcher"
-                                    "onFunctionValueChanged", "onCustomizeFunctionValueChanged" -> {
-                                        if (timeline.size < MAX_TIMELINE_CHANGES) {
-                                            val id = (args?.getOrNull(0) as? Number)?.toInt()
-                                            val zone = (args?.getOrNull(1) as? Number)?.toInt() ?: 0
-                                            val value = args?.getOrNull(2)?.toString() ?: "null"
-                                            val hex = id?.let { String.format(Locale.US, "0x%08X", it) } ?: "?"
-                                            timeline += TimelineChange(
-                                                offsetMs = (SystemClock.elapsedRealtime() - startMono).coerceAtLeast(0L),
-                                                channel = "ADAPT_CB",
-                                                key = "fn=$id($hex)[z=$zone]",
-                                                oldVal = "cb",
-                                                newVal = value,
-                                            )
-                                        }
-                                        Unit
-                                    }
-                                    else -> Unit
+                    if (!isCancelled()) {
+                        val fn = invokeFirstNoArg(car, listOf("getICarFunction", "getCarFunction"))
+                        adaptFuncObj = fn
+                        if (fn != null) {
+                            val candidateConsts = collectAdaptApiKeywordConstants()
+                            val supM = runCatching {
+                                fn.javaClass.getMethod("isFunctionSupported", Int::class.javaPrimitiveType!!)
+                            }.getOrNull()
+                            val getIntM = runCatching {
+                                fn.javaClass.getMethod("getFunctionValue", Int::class.javaPrimitiveType!!)
+                            }.getOrNull()
+                            val getIntZoneM = runCatching {
+                                fn.javaClass.getMethod(
+                                    "getFunctionValue",
+                                    Int::class.javaPrimitiveType!!,
+                                    Int::class.javaPrimitiveType!!,
+                                )
+                            }.getOrNull()
+
+                            for ((name, id) in candidateConsts) {
+                                if (isCancelled()) break
+                                val supStr = runCatching { supM?.invoke(fn, id)?.toString().orEmpty() }.getOrDefault("")
+                                if (supStr.contains("NOT", ignoreCase = true) || supStr == "0") continue
+                                val rawVal = readAdaptIntSafe(fn, getIntM, getIntZoneM, id)
+                                if (rawVal != null) {
+                                    adaptTargets += (name to id)
+                                    adaptPrev[id] = rawVal
                                 }
+                                if (adaptTargets.size >= 160) break
                             }
-                            adaptWatcherObj = proxy
-                            runCatching {
-                                fn.javaClass.getMethod("registerFunctionValueWatcher", watcherIface).invoke(fn, proxy)
-                            }
-                        }
 
-                        // 反射收集含 AVM/360/PARK/DRIVE/MODE 关键词且受支持的 AdaptAPI 常量
-                        val candidateConsts = collectAdaptApiKeywordConstants()
-                        val supM = runCatching {
-                            fn.javaClass.getMethod("isFunctionSupported", Int::class.javaPrimitiveType!!)
-                        }.getOrNull()
-                        val getIntM = runCatching {
-                            fn.javaClass.getMethod("getFunctionValue", Int::class.javaPrimitiveType!!)
-                        }.getOrNull()
-                        val getIntZoneM = runCatching {
-                            fn.javaClass.getMethod(
-                                "getFunctionValue",
-                                Int::class.javaPrimitiveType!!,
-                                Int::class.javaPrimitiveType!!,
-                            )
-                        }.getOrNull()
-
-                        for ((name, id) in candidateConsts) {
-                            val supStr = runCatching { supM?.invoke(fn, id)?.toString().orEmpty() }.getOrDefault("")
-                            if (supStr.contains("NOT", ignoreCase = true) || supStr == "0") continue
-                            val rawVal = readAdaptIntSafe(fn, getIntM, getIntZoneM, id)
-                            if (rawVal != null) {
-                                adaptTargets += (name to id)
-                                adaptPrev[id] = rawVal
+                            if (!isCancelled()) {
+                                val watchIds = (adaptTargets.map { it.second } + candidateConsts.map { it.second })
+                                    .distinct()
+                                    .toIntArray()
+                                val regResult = registerAdaptWatcherCompat(
+                                    fn = fn,
+                                    candidateIds = watchIds,
+                                    startMono = startMono,
+                                    timeline = timeline,
+                                )
+                                adaptWatcherObj = regResult.first
+                                notes += regResult.second
                             }
-                            if (adaptTargets.size >= 160) break
+                        } else {
+                            notes += "AdaptAPI getICarFunction 为空"
                         }
-                    } else {
-                        notes += "AdaptAPI getICarFunction 为空"
                     }
                 }
             }.onFailure { err ->
                 notes += "AdaptAPI 未就绪:${LogSanitizer.sanitize(err.message)}"
+            }
+
+            if (isCancelled()) {
+                return Result.failure(CancellationException("信号抓手已中止"))
             }
 
             // 3) 10 秒高频差分主循环（每轮 <=450ms，切到原车 360 或原车设置切驾驶模式时后台持续录制）
@@ -295,7 +302,7 @@ object SignalBurstRecorder {
                 }.getOrNull()
             }
 
-            while (SystemClock.elapsedRealtime() < endMono) {
+            while (!isCancelled() && SystemClock.elapsedRealtime() < endMono) {
                 val loopStart = SystemClock.elapsedRealtime()
                 val elapsed = (loopStart - startMono).coerceAtLeast(0L)
                 val remSec = (((endMono - loopStart) + 999L) / 1000L).toInt().coerceAtLeast(0)
@@ -308,7 +315,7 @@ object SignalBurstRecorder {
                 val b = vhalBackend
                 if (b != null && b.isConnected && vhalTargets.isNotEmpty()) {
                     for (key in vhalTargets) {
-                        if (SystemClock.elapsedRealtime() - loopStart > 260L) break
+                        if (isCancelled() || SystemClock.elapsedRealtime() - loopStart > 260L) break
                         val sample = runCatching { b.readRaw(key) }.getOrNull() ?: continue
                         val curStr = "${sample.value}(st=${sample.status})"
                         val prev = vhalPrev[key]
@@ -330,9 +337,9 @@ object SignalBurstRecorder {
 
                 // 3b) AdaptAPI 关键词常量差分扫描
                 val fn = adaptFuncObj
-                if (fn != null && adaptTargets.isNotEmpty()) {
+                if (!isCancelled() && fn != null && adaptTargets.isNotEmpty()) {
                     for ((name, id) in adaptTargets) {
-                        if (SystemClock.elapsedRealtime() - loopStart > 380L) break
+                        if (isCancelled() || SystemClock.elapsedRealtime() - loopStart > 380L) break
                         val curStr = readAdaptIntSafe(fn, adaptGetIntM, adaptGetIntZoneM, id) ?: continue
                         val prev = adaptPrev[id]
                         if (prev != null && prev != curStr) {
@@ -352,25 +359,33 @@ object SignalBurstRecorder {
                 }
 
                 // 3c) 第 4 秒与第 7 秒抓顶层前台任务快照（捕获隐藏的原厂 360 / 设置 Activity）
-                if (!captured4s && elapsed >= 3_800L) {
+                if (!isCancelled() && !captured4s && elapsed >= 3_800L) {
                     captured4s = true
                     topSnapshots += captureTopActivitySummary(appCtx, "+4.0s")
                 }
-                if (!captured7s && elapsed >= 6_800L) {
+                if (!isCancelled() && !captured7s && elapsed >= 6_800L) {
                     captured7s = true
                     topSnapshots += captureTopActivitySummary(appCtx, "+7.0s")
                 }
 
                 val sleepMs = (450L - (SystemClock.elapsedRealtime() - loopStart)).coerceAtLeast(50L)
                 val remaining = (endMono - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
-                if (remaining > 0L) {
-                    runCatching { Thread.sleep(minOf(sleepMs, remaining)) }
+                if (remaining > 0L && !isCancelled()) {
+                    if (!sleepInterruptible(minOf(sleepMs, remaining))) break
                 }
             }
+
+            if (isCancelled()) {
+                return Result.failure(CancellationException("信号抓手已中止"))
+            }
+
             runCatching { onTickRemainingSec(0) }
 
             // 4) 结束时一次性拉取 10 秒窗口定向过滤 logcat
-            val logLines = collectFilteredLogcatSince(logcatSince)
+            val logLines = if (isCancelled()) emptyList() else collectFilteredLogcatSince(logcatSince)
+            if (isCancelled()) {
+                return Result.failure(CancellationException("信号抓手已中止"))
+            }
 
             val report = BurstSessionReport(
                 mode = mode,
@@ -379,9 +394,9 @@ object SignalBurstRecorder {
                 vhalPolledCount = vhalTargets.size,
                 adaptCheckedCount = adaptTargets.size,
                 changes = timeline.toList(),
-                topTaskSnapshots = topSnapshots,
+                topTaskSnapshots = topSnapshots.toList(),
                 filteredLogcatLines = logLines,
-                notes = notes,
+                notes = notes.toList(),
             )
             reports.add(report)
             while (reports.size > MAX_STORED_REPORTS) {
@@ -391,19 +406,48 @@ object SignalBurstRecorder {
         } catch (err: Throwable) {
             return Result.failure(err)
         } finally {
-            // 严守车机零残留红线：10 秒结束立刻解绑全部回调与底层连接
+            // 严守车机零残留红线：结束或 STRMODE 中止后立刻杀子进程、解绑回调并关闭全部底层连接
+            runCatching { activeSubprocess.getAndSet(null)?.destroyForcibly() }
             runCatching {
                 val fn = adaptFuncObj
                 val w = adaptWatcherObj
                 if (fn != null && w != null) {
-                    val watcherIface = Class.forName(ObfuscatedVault.ecarxFuncWatcherClass)
-                    fn.javaClass.getMethod("unregisterFunctionValueWatcher", watcherIface).invoke(fn, w)
+                    val unreg = fn.javaClass.methods.firstOrNull {
+                        it.name == "unregisterFunctionValueWatcher" && it.parameterCount == 1
+                    }
+                    unreg?.invoke(fn, w)
                 }
             }
             runCatching { adaptCarObj?.javaClass?.getMethod("disconnect")?.invoke(adaptCarObj) }
             runCatching { vhalBackend?.close() }
+            activeWorkerThread.set(null)
+            // 清除当前线程残留中断位，避免污染 Dispatchers.IO 线程池复用线程
+            Thread.interrupted()
             running.set(false)
         }
+    }
+
+    /**
+     * 纯函数封装：过滤不可读与高频噪声属性，并保证 0x21xxxxxx 吉利/亿咖通厂商私有段优先进入高频监控表。
+     */
+    internal fun prioritizeVhalDescriptors(properties: List<PropertyDescriptor>): List<PropertyDescriptor> {
+        val vendor = ArrayList<PropertyDescriptor>()
+        val standard = ArrayList<PropertyDescriptor>()
+        for (desc in properties) {
+            if (!desc.readable) continue
+            val pid = desc.propertyId
+            // 排除高频噪声（车速 0x11600207、转角 0x11600209、OBD 帧）以把预算留给控制属性
+            if (pid == 0x11600207 || pid == 0x11600209 || pid == 0x11E00D00) continue
+            val isVendor = (pid ushr 24) == 0x21
+            val vhalType = pid and 0x00FF0000
+            val isIntOrBool = vhalType == 0x00400000 || vhalType == 0x00200000
+            if (isVendor) {
+                vendor += desc
+            } else if (isIntOrBool) {
+                standard += desc
+            }
+        }
+        return vendor + standard
     }
 
     /** 纯函数封装，供单测直接验证 Diff 与 logcat 过滤截断逻辑。 */
@@ -440,23 +484,146 @@ object SignalBurstRecorder {
         }
     }
 
+    private fun sleepInterruptible(ms: Long): Boolean {
+        if (ms <= 0L) return !isCancelled()
+        return try {
+            Thread.sleep(ms)
+            !isCancelled()
+        } catch (_: InterruptedException) {
+            cancelRequested.set(true)
+            false
+        }
+    }
+
+    private fun registerAdaptWatcherCompat(
+        fn: Any,
+        candidateIds: IntArray,
+        startMono: Long,
+        timeline: CopyOnWriteArrayList<TimelineChange>,
+    ): Pair<Any?, String> = runCatching {
+        val watcherIface = Class.forName(ObfuscatedVault.ecarxFuncWatcherClass)
+        val proxy = Proxy.newProxyInstance(
+            watcherIface.classLoader,
+            arrayOf(watcherIface),
+        ) { inst, method, args ->
+            when (method.name) {
+                "equals" -> inst === args?.firstOrNull()
+                "hashCode" -> System.identityHashCode(inst)
+                "toString" -> "SignalBurstWatcher"
+                "onFunctionValueChanged", "onCustomizeFunctionValueChanged" -> {
+                    if (!cancelRequested.get() && timeline.size < MAX_TIMELINE_CHANGES) {
+                        val id = (args?.getOrNull(0) as? Number)?.toInt()
+                        val zone = (args?.getOrNull(1) as? Number)?.toInt() ?: 0
+                        val value = args?.getOrNull(2)?.toString() ?: "null"
+                        val hex = id?.let { String.format(Locale.US, "0x%08X", it) } ?: "?"
+                        timeline += TimelineChange(
+                            offsetMs = (SystemClock.elapsedRealtime() - startMono).coerceAtLeast(0L),
+                            channel = "ADAPT_CB",
+                            key = "fn=$id($hex)[z=$zone]",
+                            oldVal = "cb",
+                            newVal = value,
+                        )
+                    }
+                    Unit
+                }
+                else -> Unit
+            }
+        }
+
+        val methods = fn.javaClass.methods.filter { it.name == "registerFunctionValueWatcher" }
+        // 1) 优先兼容亿咖通两参批量重载：registerFunctionValueWatcher(int[], IFunctionValueWatcher)
+        val batchMethod = methods.firstOrNull { m ->
+            m.parameterCount == 2 &&
+                ((m.parameterTypes[0] == IntArray::class.java && m.parameterTypes[1].isAssignableFrom(watcherIface)) ||
+                    (m.parameterTypes[1] == IntArray::class.java && m.parameterTypes[0].isAssignableFrom(watcherIface)))
+        }
+        if (batchMethod != null && candidateIds.isNotEmpty()) {
+            val ok = runCatching {
+                if (batchMethod.parameterTypes[0] == IntArray::class.java) {
+                    batchMethod.invoke(fn, candidateIds, proxy)
+                } else {
+                    batchMethod.invoke(fn, proxy, candidateIds)
+                }
+                true
+            }.getOrDefault(false)
+            if (ok) {
+                return@runCatching proxy to "AdaptAPI 实时回调已注册(int[] ${candidateIds.size} 项)"
+            }
+        }
+
+        // 2) 兼容两参单项重载：registerFunctionValueWatcher(int, IFunctionValueWatcher) / (watcher, int)
+        val singleIntMethod = methods.firstOrNull { m ->
+            m.parameterCount == 2 &&
+                ((m.parameterTypes[0] == Int::class.javaPrimitiveType && m.parameterTypes[1].isAssignableFrom(watcherIface)) ||
+                    (m.parameterTypes[1] == Int::class.javaPrimitiveType && m.parameterTypes[0].isAssignableFrom(watcherIface)))
+        }
+        if (singleIntMethod != null && candidateIds.isNotEmpty()) {
+            var count = 0
+            for (fid in candidateIds.take(MAX_ADAPT_SINGLE_WATCH_IDS)) {
+                if (isCancelled()) break
+                val ok = runCatching {
+                    if (singleIntMethod.parameterTypes[0] == Int::class.javaPrimitiveType) {
+                        singleIntMethod.invoke(fn, fid, proxy)
+                    } else {
+                        singleIntMethod.invoke(fn, proxy, fid)
+                    }
+                    true
+                }.getOrDefault(false)
+                if (ok) count++
+            }
+            if (count > 0) {
+                return@runCatching proxy to "AdaptAPI 实时回调已注册(单项 $count 项)"
+            }
+        }
+
+        // 3) 兼容单参全局重载：registerFunctionValueWatcher(IFunctionValueWatcher)
+        val oneArgMethod = methods.firstOrNull { m ->
+            m.parameterCount == 1 && m.parameterTypes[0].isAssignableFrom(watcherIface)
+        }
+        if (oneArgMethod != null) {
+            val ok = runCatching {
+                oneArgMethod.invoke(fn, proxy)
+                true
+            }.getOrDefault(false)
+            if (ok) {
+                return@runCatching proxy to "AdaptAPI 实时回调已注册(全局)"
+            }
+        }
+
+        null to "AdaptAPI 实时回调未匹配到可用注册签名(已降级为轮询)"
+    }.getOrElse { err ->
+        null to "AdaptAPI 回调注册跳过:${LogSanitizer.sanitize(err.message)}"
+    }
+
     private fun collectFilteredLogcatSince(sinceTimestamp: String): List<String> = runCatching {
+        if (isCancelled()) return@runCatching emptyList()
         val proc = ProcessBuilder("logcat", "-d", "-v", "time", "-T", sinceTimestamp)
             .redirectErrorStream(true)
             .start()
-        val lines = mutableListOf<String>()
-        val readerThread = Thread {
-            runCatching {
-                BufferedReader(InputStreamReader(proc.inputStream)).useLines { seq ->
-                    lines.addAll(filterLogcatLines(seq, MAX_LOGCAT_LINES))
+        activeSubprocess.set(proc)
+        val lines = CopyOnWriteArrayList<String>()
+        val readerThread = Thread(
+            {
+                runCatching {
+                    BufferedReader(InputStreamReader(proc.inputStream)).useLines { seq ->
+                        lines.addAll(filterLogcatLines(seq, MAX_LOGCAT_LINES))
+                    }
                 }
-            }
+            },
+            "xingrui-burst-logcat-reader",
+        ).apply { isDaemon = true }
+        try {
+            readerThread.start()
+            proc.waitFor(2_000L, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            cancelRequested.set(true)
+        } finally {
+            if (proc.isAlive) proc.destroyForcibly()
+            activeSubprocess.compareAndSet(proc, null)
+            runCatching { proc.inputStream.close() }
+            runCatching { readerThread.join(250L) }
         }
-        readerThread.start()
-        proc.waitFor(2_000L, TimeUnit.MILLISECONDS)
-        if (proc.isAlive) proc.destroyForcibly()
-        readerThread.join(400L)
-        lines
+        lines.toList()
     }.getOrDefault(emptyList())
 
     @Suppress("DEPRECATION")
@@ -470,25 +637,39 @@ object SignalBurstRecorder {
                 parts += "task[$idx]=$top"
             }
         }
-        runCatching {
-            val proc = ProcessBuilder("dumpsys", "activity", "top")
-                .redirectErrorStream(true)
-                .start()
-            val topHits = mutableListOf<String>()
-            val t = Thread {
-                runCatching {
-                    BufferedReader(InputStreamReader(proc.inputStream)).useLines { seq ->
-                        seq.filter { it.contains("ACTIVITY ") || it.contains("TASK ") }
-                            .take(6)
-                            .forEach { topHits += it.trim().take(160) }
-                    }
+        if (!isCancelled()) {
+            runCatching {
+                val proc = ProcessBuilder("dumpsys", "activity", "top")
+                    .redirectErrorStream(true)
+                    .start()
+                activeSubprocess.set(proc)
+                val topHits = CopyOnWriteArrayList<String>()
+                val t = Thread(
+                    {
+                        runCatching {
+                            BufferedReader(InputStreamReader(proc.inputStream)).useLines { seq ->
+                                seq.filter { it.contains("ACTIVITY ") || it.contains("TASK ") }
+                                    .take(6)
+                                    .forEach { topHits += it.trim().take(160) }
+                            }
+                        }
+                    },
+                    "xingrui-burst-top-reader",
+                ).apply { isDaemon = true }
+                try {
+                    t.start()
+                    proc.waitFor(800L, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    cancelRequested.set(true)
+                } finally {
+                    if (proc.isAlive) proc.destroyForcibly()
+                    activeSubprocess.compareAndSet(proc, null)
+                    runCatching { proc.inputStream.close() }
+                    runCatching { t.join(200L) }
                 }
+                val snap = topHits.toList()
+                if (snap.isNotEmpty()) parts += "dumpsys=[${snap.joinToString(" | ")}]"
             }
-            t.start()
-            proc.waitFor(800L, TimeUnit.MILLISECONDS)
-            if (proc.isAlive) proc.destroyForcibly()
-            t.join(200L)
-            if (topHits.isNotEmpty()) parts += "dumpsys=[${topHits.joinToString(" | ")}]"
         }
         return "$tag: ${if (parts.isEmpty()) "(无权限或无记录)" else LogSanitizer.sanitize(parts.joinToString("; "))}"
     }
@@ -533,6 +714,8 @@ object SignalBurstRecorder {
         if (v1 is Number && v1.toInt() != Int.MIN_VALUE) return v1.toString()
         val v2 = runCatching { getIntZoneM?.invoke(fn, id, 0) }.getOrNull()
         if (v2 is Number && v2.toInt() != Int.MIN_VALUE) return v2.toString()
+        val v3 = runCatching { getIntZoneM?.invoke(fn, id, Int.MIN_VALUE) }.getOrNull()
+        if (v3 is Number && v3.toInt() != Int.MIN_VALUE) return v3.toString()
         return null
     }
 
@@ -540,29 +723,52 @@ object SignalBurstRecorder {
         val connected = runCatching {
             car.javaClass.getMethod("isConnected").invoke(car) as? Boolean
         }.getOrDefault(false)
-        if (connected == true) return
+        if (connected == true || isCancelled()) return
         val latch = CountDownLatch(1)
-        runCatching {
-            val watcherIface = Class.forName(ObfuscatedVault.ecarxWatcherClass)
-            val proxy = Proxy.newProxyInstance(
-                watcherIface.classLoader,
-                arrayOf(watcherIface),
-            ) { inst, method, args ->
-                when (method.name) {
-                    "equals" -> inst === args?.firstOrNull()
-                    "hashCode" -> System.identityHashCode(inst)
-                    "toString" -> "SignalBurstConnectWatcher"
-                    "onConnected" -> {
-                        latch.countDown()
-                        Unit
+        var registeredWatcher: Any? = null
+        var watcherIface: Class<*>? = null
+        try {
+            runCatching {
+                val iface = Class.forName(ObfuscatedVault.ecarxWatcherClass)
+                watcherIface = iface
+                val proxy = Proxy.newProxyInstance(
+                    iface.classLoader,
+                    arrayOf(iface),
+                ) { inst, method, args ->
+                    when (method.name) {
+                        "equals" -> inst === args?.firstOrNull()
+                        "hashCode" -> System.identityHashCode(inst)
+                        "toString" -> "SignalBurstConnectWatcher"
+                        "onConnected" -> {
+                            latch.countDown()
+                            Unit
+                        }
+                        else -> Unit
                     }
-                    else -> Unit
+                }
+                car.javaClass.getMethod("registerConnectWatcher", iface).invoke(car, proxy)
+                registeredWatcher = proxy
+            }
+            if (!isCancelled()) {
+                runCatching { car.javaClass.getMethod("connect").invoke(car) }
+                try {
+                    latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    cancelRequested.set(true)
                 }
             }
-            car.javaClass.getMethod("registerConnectWatcher", watcherIface).invoke(car, proxy)
+        } finally {
+            val w = registeredWatcher
+            val iface = watcherIface
+            if (w != null && iface != null) {
+                runCatching {
+                    val unreg = car.javaClass.methods.firstOrNull {
+                        it.name == "unregisterConnectWatcher" && it.parameterCount == 1
+                    }
+                    unreg?.invoke(car, w)
+                }
+            }
         }
-        runCatching { car.javaClass.getMethod("connect").invoke(car) }
-        runCatching { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }
     }
 
     private fun invokeFirstNoArg(target: Any, names: List<String>): Any? {

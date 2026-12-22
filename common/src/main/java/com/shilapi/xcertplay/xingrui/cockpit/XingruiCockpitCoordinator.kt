@@ -29,6 +29,7 @@ import com.shilapi.xcertplay.xingrui.cluster.ParkingGuideExporter
 import com.shilapi.xcertplay.xingrui.core.CarReturnCoordinator
 import com.shilapi.xcertplay.xingrui.core.ObfuscatedVault
 import com.shilapi.xcertplay.xingrui.core.VehiclePowerManager
+import com.shilapi.xcertplay.xingrui.probe.SignalBurstRecorder
 import com.shilapi.xcertplay.xingrui.dvr.AutoIncidentLocker
 import com.shilapi.xcertplay.xingrui.dvr.DvrLanStreamServer
 import com.shilapi.xcertplay.xingrui.dvr.DvrStorageResolver
@@ -450,6 +451,7 @@ object XingruiCockpitCoordinator {
 
     private val powerListener = object : VehiclePowerManager.Listener {
         override fun onEnterPoweredBackground(reason: String) {
+            runCatching { SignalBurstRecorder.cancelActiveCapture() }
             runCatching { avmSessionController.releaseHandleSynchronously() }
         }
 
@@ -516,6 +518,7 @@ object XingruiCockpitCoordinator {
             if (_uiState.value.isMediaAudioPlaying) {
                 _uiState.value = _uiState.value.copy(isMediaAudioPlaying = false)
             }
+            runCatching { SignalBurstRecorder.cancelActiveCapture() }
             runCatching { avmSessionController.releaseHandleSynchronously() }
             runCatching { stopDvrLanServerLocked() }
             runCatching { stopParkingGuideServerLocked() }

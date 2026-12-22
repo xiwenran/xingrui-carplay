@@ -1,5 +1,6 @@
 package com.shilapi.xcertplay.xingrui.probe
 
+import com.shilapi.xcertplay.vehicle.profile.PropertyDescriptor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -41,8 +42,10 @@ class SignalBurstRecorderTest {
         assertEquals("0(st=0)", timeline[0].oldVal)
         assertEquals("1(st=0)", timeline[0].newVal)
         assertEquals("0x2140A360[a=0]", timeline[1].key)
+        assertEquals("1(st=0)", timeline[1].oldVal)
         assertEquals("0(st=0)", timeline[1].newVal)
         assertEquals("0x2140A595[a=0]", timeline[2].key)
+        assertEquals("1(st=0)", timeline[2].oldVal)
         assertEquals("2(st=0)", timeline[2].newVal)
     }
 
@@ -59,5 +62,29 @@ class SignalBurstRecorderTest {
         assertEquals(2, filtered.size)
         assertTrue(filtered[0].contains("OPEN_AVM"))
         assertTrue(filtered[1].contains("mtkfastavm"))
+    }
+
+    @Test
+    fun prioritizesVendorPropertiesBeforeStandardAndDropsNoise() {
+        fun desc(id: Int, access: Int) = PropertyDescriptor(
+            propertyId = id,
+            names = listOf("P_${Integer.toHexString(id)}"),
+            type = "INT32",
+            areas = listOf(0),
+            access = access,
+            changeMode = 1,
+            minimumRateHz = null,
+            maximumRateHz = null,
+        )
+        val props = listOf(
+            desc(0x11600207, access = 1), // 车速噪声，应剔除
+            desc(0x11400400, access = 1), // 标准 int
+            desc(0x2140A595, access = 2), // 仅写不可读，应剔除
+            desc(0x2140A360, access = 1), // 厂商私有，应排首位
+            desc(0x11600100, access = 1), // 标准 float，非厂商且非 int/bool，应剔除
+            desc(0x2140A596, access = 3), // 厂商私有读写，应排次位
+        )
+        val ordered = SignalBurstRecorder.prioritizeVhalDescriptors(props)
+        assertEquals(listOf(0x2140A360, 0x2140A596, 0x11400400), ordered.map { it.propertyId })
     }
 }

@@ -4,7 +4,7 @@
 
 ## 当前主线
 
-- 🚧 **`v0.2.4` 新增「10 秒 360 触发 & 驾驶模式 4 档」四通道实时信号抓手（分支 `feat/v0.2-foundation-ci`）**：在 `v0.2.3`（`09efb62`）基础上新增零常驻纯只读 `SignalBurstRecorder.kt`，点击设置页按钮后在 10 秒窗口内并发录制 ① VHAL 高频脉冲差值、② 亿咖通 AdaptAPI `ICarFunction` 实时回调与关键词常量轮询、③ 系统级 `logcat` 定向过滤窗口（捕获 `Intent`/`Broadcast`/`mtkfastavm`/`ecarx`）与 ④ 第 4s/7s 顶层前台任务快照，随「导出报告」自动合入 U 盘探针文件，免连电脑即可在车上一次性破案原厂 360 触发接口与 4 档驾驶模式真实通道。
+- 🚧 **`v0.2.5`「10 秒 360 触发 & 驾驶模式 4 档」四通道实时信号抓手安全与兼容性加固（分支 `feat/v0.2-foundation-ci`）**：在 `v0.2.4`（`0f0bc9e`）新增零常驻纯只读 `SignalBurstRecorder.kt` 基础上，完成 4 项冷眼代码审计阻断修复：① 接入 `STRMODE` 熄火 `<=100ms` 断电总闸与 `Activity.onDestroy()` 瞬时中止（打断轮询睡眠、强杀 `logcat`/`dumpsys` 子进程并释放全部句柄）；② 亿咖通 AdaptAPI `registerFunctionValueWatcher` 兼容 `int[]` / `(int, watcher)` / `(watcher)` 三重载并如实记录状态（不再静默失败）；③ 子进程 reader 切换线程安全列表并补齐 `unregisterConnectWatcher` 防泄漏；④ VHAL 基线改为 `0x21xxxxxx` 厂商私有段绝对优先排序，避免被标准属性挤占 420 项预算。
 
 ## 实车采样已核实结论与剩余对账项
 
