@@ -184,7 +184,6 @@ fun DynamicIslandBanner(
 @Composable
 fun SingleTripRingCardBanner(
     card: NightOwlTripEngine.SingleTripRingCard,
-    maintenanceStatus: MaintenanceLedger.MaintenanceStatus? = null,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     darkMode: Boolean = true,
@@ -282,19 +281,6 @@ fun SingleTripRingCardBanner(
                             style = XingruiDesignTokens.TabularTextStyle,
                             maxLines = 1,
                         )
-                        if (maintenanceStatus != null && maintenanceStatus.urgency != MaintenanceLedger.Urgency.NORMAL) {
-                            Text(
-                                text = maintenanceStatus.summaryText,
-                                color = if (maintenanceStatus.urgency == MaintenanceLedger.Urgency.OVERDUE) {
-                                    tokens.dangerRed
-                                } else {
-                                    tokens.warningAmber
-                                },
-                                fontSize = 16.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
                     }
 
                     Box(

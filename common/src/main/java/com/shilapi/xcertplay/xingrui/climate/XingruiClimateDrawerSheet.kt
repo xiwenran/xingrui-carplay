@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -31,22 +30,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.shilapi.xcertplay.xingrui.LiquidBentoTile
 import com.shilapi.xcertplay.xingrui.LiquidGlassShell
 import com.shilapi.xcertplay.xingrui.LiquidHorizontalBrightnessBar
-import com.shilapi.xcertplay.xingrui.LiquidSlidingSegmentTrack
 import com.shilapi.xcertplay.xingrui.LiquidVerticalPillarSlider
 import com.shilapi.xcertplay.xingrui.ProvideXingruiDensity
 import com.shilapi.xcertplay.xingrui.XingruiDesignTokens
-import com.shilapi.xcertplay.xingrui.XingruiSfAirflowIcon
+import com.shilapi.xcertplay.xingrui.XingruiSfAvm360Icon
+import com.shilapi.xcertplay.xingrui.XingruiSfClusterFlyIcon
 import com.shilapi.xcertplay.xingrui.XingruiSfSeatHeatIcon
 import com.shilapi.xcertplay.xingrui.XingruiSfSeatVentIcon
 import com.shilapi.xcertplay.xingrui.XingruiTileTone
@@ -57,13 +54,13 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * 1:1 复刻 Neon 定稿 `01_快捷车控_iOS液态玻璃定稿.png`：
- * - 纯白冰霜液态玻璃居中浮层，无顶栏标题、无「设置」键、**无右上角 `✕` 关闭圆钮**（点四周空白遮罩或停操 5 秒自动收起）；
- * - 左两柱（顶底 100% 齐平）：宽胖满圆头垂直纯白液面大滑柱（温度 16.0°–32.0° + 风量 0 关–7 档）；
- * - 右三层（左右边缘严丝合缝对齐）：
- *   1) 第 1 层：全宽满圆角「亮度」水平纯白液面大胶囊；
- *   2) 第 2 层：从左滑到右三段式「吹窗 → 吹面 → 吹脚」滑动大胶囊轨（移除车上已有实体键的 A/C 与前挡除雾）；
- *   3) 第 3 层：并排 2 颗超大满圆角胶囊「座椅通风」与「座椅加热」（一键按默认档位 + 联动默认空调温度开启，长按可循环微调档位）。
+ * iOS 27 原生中性透景 Liquid Glass 一屏 Bento 快捷车控中心（方案 A · 零翻页 · 停手 4 秒自动收起）：
+ * - 零顶栏标题、无 `✕` 关闭按钮，点四周空白或停手 4 秒平滑淡出，绝不常驻遮挡导航或 App 列表；
+ * - 实时跟随 CarPlay 日夜深浅色自动切换中性暖白磨砂与深炭黑烟熏毛玻璃；
+ * - 左双竖柱（温度 + 风量）与右侧三层严丝合缝顶底齐平：
+ *   1) 第 1 层：左半宽屏幕亮度滑条 ＋ 右半并排「飞屏」（一键飞屏/收回前方 10.2" 仪表）与「360」（同屏唤出自研四路/单路环视）；
+ *   2) 第 2 层：「吹窗 ↔ 吹面 ↔ 吹脚」区间连滑＋点按多开胶囊轨（支持窗+面、全开等 1..7 全组合）；
+ *   3) 第 3 层：并排「座椅通风」与「座椅加热」一键默认档位＋联动温度大圆角胶囊。
  */
 @Composable
 fun XingruiClimateDrawerSheet(
@@ -73,6 +70,9 @@ fun XingruiClimateDrawerSheet(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     darkMode: Boolean = false,
+    clusterFlyActive: Boolean = false,
+    onToggleClusterFly: () -> Unit = {},
+    onOpenLive360Modal: (() -> Unit)? = null,
     onOpenSettings: () -> Unit = onDismiss,
     onOpenDvrQr: (() -> Unit)? = null,
     autoDismissDelayMs: Long = AUTO_DISMISS_IDLE_MS,
@@ -92,16 +92,15 @@ fun XingruiClimateDrawerSheet(
         }
 
         Box(modifier = modifier.fillMaxSize()) {
-            // 柔和半透明遮罩：点击面板外任意空白处立即自动收起
             AnimatedVisibility(
                 visible = visible,
-                enter = fadeIn(animationSpec = tween(160)),
-                exit = fadeOut(animationSpec = tween(140)),
+                enter = fadeIn(animationSpec = tween(150)),
+                exit = fadeOut(animationSpec = tween(130)),
             ) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(if (darkMode) Color(0x72060910) else Color(0x4D142036))
+                        .background(if (darkMode) Color(0x96060608) else Color(0x58141418))
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
@@ -112,16 +111,16 @@ fun XingruiClimateDrawerSheet(
 
             AnimatedVisibility(
                 visible = visible,
-                enter = fadeIn(animationSpec = tween(170)) + scaleIn(initialScale = 0.96f, animationSpec = tween(180)),
-                exit = fadeOut(animationSpec = tween(140)) + scaleOut(targetScale = 0.96f, animationSpec = tween(140)),
+                enter = fadeIn(animationSpec = tween(160)) + scaleIn(initialScale = 0.96f, animationSpec = tween(170)),
+                exit = fadeOut(animationSpec = tween(130)) + scaleOut(targetScale = 0.96f, animationSpec = tween(130)),
                 modifier = Modifier.align(Alignment.Center),
             ) {
                 LiquidGlassShell(
                     tokens = tokens,
                     isPopover = true,
-                    cornerRadius = 46.dp,
+                    cornerRadius = 44.dp,
                     modifier = Modifier
-                        .width(1220.dp)
+                        .width(1240.dp)
                         .height(584.dp)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
@@ -130,7 +129,6 @@ fun XingruiClimateDrawerSheet(
                         ),
                 ) {
                     val effectiveFan = if (state.hvacPowerOn) state.fanSpeed.coerceIn(0, 7) else 0
-                    val airflowIndex = resolvePrimaryAirflowIndex(state.fanDirection)
 
                     Row(
                         modifier = Modifier
@@ -143,16 +141,16 @@ fun XingruiClimateDrawerSheet(
                                     }
                                 }
                             }
-                            .padding(38.dp),
-                        horizontalArrangement = Arrangement.spacedBy(30.dp),
+                            .padding(36.dp),
+                        horizontalArrangement = Arrangement.spacedBy(28.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        // ==================== 左侧：2 根从顶到底满圆头垂直纯白液面大滑柱 ====================
+                        // ==================== 左侧：2 根满圆头垂直纯白液面大滑柱 ====================
                         Row(
                             modifier = Modifier
-                                .width(344.dp)
+                                .width(340.dp)
                                 .fillMaxHeight(),
-                            horizontalArrangement = Arrangement.spacedBy(24.dp),
+                            horizontalArrangement = Arrangement.spacedBy(22.dp),
                         ) {
                             val tempFraction = ((state.driverTempC - 16.0f) / 16.0f).coerceIn(0f, 1f)
                             LiquidVerticalPillarSlider(
@@ -208,74 +206,77 @@ fun XingruiClimateDrawerSheet(
                             )
                         }
 
-                        // ==================== 右侧：与左双柱顶底齐平、左右严丝合缝对齐的 3 层控件 ====================
+                        // ==================== 右侧：方案 A 一屏 Bento 三层严丝合缝网格 ====================
                         Column(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight(),
                             verticalArrangement = Arrangement.spacedBy(24.dp),
                         ) {
-                            // 第 1 层：全宽「亮度」水平纯白液面大胶囊（无右侧 ✕ 按钮，100% 右对齐！）
-                            LiquidHorizontalBrightnessBar(
-                                percent = state.screenBrightnessPercent,
-                                onPercentChange = { pct -> actions.onSetScreenBrightnessPercent(pct) },
-                                tokens = tokens,
-                                height = 104.dp,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
+                            // 第 1 层：左半宽屏幕亮度滑条 + 右半并排 [飞屏] 与 [360] 快捷大胶囊（零顶栏切换！）
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(104.dp),
+                                horizontalArrangement = Arrangement.spacedBy(18.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                LiquidHorizontalBrightnessBar(
+                                    percent = state.screenBrightnessPercent,
+                                    onPercentChange = { pct -> actions.onSetScreenBrightnessPercent(pct) },
+                                    tokens = tokens,
+                                    height = 104.dp,
+                                    modifier = Modifier.weight(1.36f),
+                                )
 
-                            // 第 2 层：从左滑到右三段式吹风模式胶囊轨（吹窗 → 吹面 → 吹脚）
-                            LiquidSlidingSegmentTrack(
-                                count = 3,
-                                selectedIndex = airflowIndex,
-                                onSelected = { idx ->
-                                    val target = when (idx) {
-                                        0 -> XingruiVehicleActuator.FanDirection.WINDSHIELD
-                                        1 -> XingruiVehicleActuator.FanDirection.FACE
-                                        else -> XingruiVehicleActuator.FanDirection.FOOT
-                                    }
-                                    actions.onSetFanDirection(target)
-                                },
+                                QuickTopBentoActionPill(
+                                    label = if (clusterFlyActive) "收飞屏" else "飞屏",
+                                    active = clusterFlyActive,
+                                    tokens = tokens,
+                                    onClick = onToggleClusterFly,
+                                    modifier = Modifier
+                                        .weight(0.56f)
+                                        .fillMaxHeight(),
+                                ) { iconTint ->
+                                    XingruiSfClusterFlyIcon(tint = iconTint, size = 32.dp)
+                                }
+
+                                QuickTopBentoActionPill(
+                                    label = "360",
+                                    active = false,
+                                    tokens = tokens,
+                                    onClick = {
+                                        onDismiss()
+                                        if (onOpenLive360Modal != null) {
+                                            onOpenLive360Modal()
+                                        } else {
+                                            onLaunchCar360()
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .weight(0.56f)
+                                        .fillMaxHeight(),
+                                ) { iconTint ->
+                                    XingruiSfAvm360Icon(tint = iconTint, size = 32.dp)
+                                }
+                            }
+
+                            // 第 2 层：吹窗 ↔ 吹面 ↔ 吹脚 区间连滑＋点按多开胶囊轨
+                            LiquidAirflowMultiSelectTrack(
+                                direction = state.fanDirection,
+                                onDirectionChange = { target -> actions.onSetFanDirection(target) },
                                 tokens = tokens,
                                 trackHeight = 172.dp,
                                 trackPadding = 10.dp,
                                 modifier = Modifier.fillMaxWidth(),
-                            ) { idx, isSelected ->
-                                val label = when (idx) {
-                                    0 -> "吹窗"
-                                    1 -> "吹面"
-                                    else -> "吹脚"
-                                }
-                                val iconTint = if (isSelected) {
-                                    XingruiDesignTokens.AccentCoolBlue
-                                } else {
-                                    tokens.inkSecondary
-                                }
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    XingruiSfAirflowIcon(
-                                        modeIndex = idx,
-                                        tint = iconTint,
-                                        size = 48.dp,
-                                    )
-                                    Text(
-                                        text = label,
-                                        color = if (isSelected) tokens.activePillText else tokens.inkSecondary,
-                                        fontSize = 26.sp,
-                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                                        maxLines = 1,
-                                    )
-                                }
-                            }
+                            )
 
                             // 第 3 层：并排 2 颗超大满圆角预设联动胶囊（座椅通风 + 座椅加热）
                             Row(
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(24.dp),
+                                horizontalArrangement = Arrangement.spacedBy(22.dp),
                             ) {
                                 val ventActive = state.driverSeatVentLevel > 0
                                 val ventSubtitle = buildSeatPresetSubtitle(
@@ -301,7 +302,7 @@ fun XingruiClimateDrawerSheet(
                                 ) {
                                     XingruiSfSeatVentIcon(
                                         tint = XingruiDesignTokens.AccentIceBlue,
-                                        size = 52.dp,
+                                        size = 50.dp,
                                     )
                                 }
 
@@ -329,7 +330,7 @@ fun XingruiClimateDrawerSheet(
                                 ) {
                                     XingruiSfSeatHeatIcon(
                                         tint = XingruiDesignTokens.AccentWarmOrange,
-                                        size = 52.dp,
+                                        size = 50.dp,
                                     )
                                 }
                             }
@@ -337,6 +338,42 @@ fun XingruiClimateDrawerSheet(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun QuickTopBentoActionPill(
+    label: String,
+    active: Boolean,
+    tokens: XingruiTokens,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    icon: @Composable (tint: Color) -> Unit,
+) {
+    LiquidBentoTile(
+        active = active,
+        onClick = onClick,
+        tokens = tokens,
+        cornerRadius = 52.dp,
+        modifier = modifier,
+    ) { fg, _ ->
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+        ) {
+            icon(if (active) XingruiDesignTokens.AccentCoolBlue else fg)
+            Text(
+                text = label,
+                color = fg,
+                fontSize = 24.sp,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false,
+            )
         }
     }
 }
@@ -373,9 +410,9 @@ internal fun SeatComfortPresetCapsule(
                     onClick = onClick,
                     onLongClick = onLongClick,
                 )
-                .padding(horizontal = if (compact) 14.dp else 34.dp),
+                .padding(horizontal = if (compact) 14.dp else 32.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 22.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 20.dp),
         ) {
             icon()
             Column(
@@ -384,7 +421,7 @@ internal fun SeatComfortPresetCapsule(
                 Text(
                     text = title,
                     color = fg,
-                    fontSize = if (compact) 22.sp else 31.sp,
+                    fontSize = if (compact) 22.sp else 30.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     softWrap = false,
@@ -392,7 +429,7 @@ internal fun SeatComfortPresetCapsule(
                 Text(
                     text = subtitle,
                     color = sub,
-                    fontSize = if (compact) 15.5.sp else 21.sp,
+                    fontSize = if (compact) 15.5.sp else 20.sp,
                     fontWeight = FontWeight.Normal,
                     style = XingruiDesignTokens.TabularTextStyle,
                     maxLines = 1,
@@ -404,9 +441,9 @@ internal fun SeatComfortPresetCapsule(
 }
 
 internal fun resolvePrimaryAirflowIndex(direction: XingruiVehicleActuator.FanDirection): Int = when {
-    (direction.e02Code and 4) != 0 -> 0 // 吹窗
-    (direction.e02Code and 1) != 0 -> 1 // 吹面
-    (direction.e02Code and 2) != 0 -> 2 // 吹脚
+    (direction.e02Code and 4) != 0 -> 0
+    (direction.e02Code and 1) != 0 -> 1
+    (direction.e02Code and 2) != 0 -> 2
     else -> 1
 }
 
@@ -428,4 +465,4 @@ internal fun buildSeatPresetSubtitle(
     }
 }
 
-private const val AUTO_DISMISS_IDLE_MS = 5_000L
+const val AUTO_DISMISS_IDLE_MS = 4_000L

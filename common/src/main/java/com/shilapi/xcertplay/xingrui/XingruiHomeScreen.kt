@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.sp
 import com.shilapi.xcertplay.orchestration.PairedIphoneRegistry
 import com.shilapi.xcertplay.xingrui.climate.ClimateCockpitState
 import com.shilapi.xcertplay.xingrui.climate.ClimateDrawerActions
+import com.shilapi.xcertplay.xingrui.climate.LiquidAirflowMultiSelectTrack
 import com.shilapi.xcertplay.xingrui.climate.SeatComfortPresetCapsule
 import com.shilapi.xcertplay.xingrui.climate.buildSeatPresetSubtitle
 import com.shilapi.xcertplay.xingrui.climate.resolvePrimaryAirflowIndex
@@ -288,44 +289,14 @@ fun XingruiHomeScreen(
                             modifier = Modifier.fillMaxWidth(),
                         )
 
-                        LiquidSlidingSegmentTrack(
-                            count = 3,
-                            selectedIndex = airflowIndex,
-                            onSelected = { idx ->
-                                val dir = when (idx) {
-                                    0 -> XingruiVehicleActuator.FanDirection.WINDSHIELD
-                                    1 -> XingruiVehicleActuator.FanDirection.FACE
-                                    else -> XingruiVehicleActuator.FanDirection.FOOT
-                                }
-                                climateActions.onSetFanDirection(dir)
-                            },
+                        LiquidAirflowMultiSelectTrack(
+                            direction = climateState.fanDirection,
+                            onDirectionChange = { dir -> climateActions.onSetFanDirection(dir) },
                             tokens = tokens,
                             trackHeight = 96.dp,
                             trackPadding = 8.dp,
                             modifier = Modifier.fillMaxWidth(),
-                        ) { idx, isSelected ->
-                            val label = when (idx) {
-                                0 -> "吹窗"
-                                1 -> "吹面"
-                                else -> "吹脚"
-                            }
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                XingruiSfAirflowIcon(
-                                    modeIndex = idx,
-                                    tint = if (isSelected) XingruiDesignTokens.AccentCoolBlue else tokens.inkSecondary,
-                                    size = 34.dp,
-                                )
-                                Text(
-                                    text = label,
-                                    color = if (isSelected) tokens.activePillText else tokens.inkSecondary,
-                                    fontSize = 25.sp,
-                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                                )
-                            }
-                        }
+                        )
 
                         Row(
                             modifier = Modifier

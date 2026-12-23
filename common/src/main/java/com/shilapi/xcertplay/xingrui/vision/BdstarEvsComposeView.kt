@@ -222,7 +222,7 @@ fun BdstarEvsComposeView(
     }
 
     val glassBg = Brush.verticalGradient(
-        colors = listOf(Color(0xFF1A2230), Color(0xFF121822)),
+        colors = listOf(Color(0xFF1A1B20), Color(0xFF131417)),
     )
 
     Box(
@@ -300,9 +300,52 @@ private fun EvsStandbyOverlay(
         else -> Color(0xFF8E95A3)
     }
 
+    if (!showControlsOverlay) {
+        // 无顶栏盲区画中画 / 同屏 360 浮层模式：正中留白居中展示，零遮挡左上角与右上角悬浮胶囊
+        Box(
+            modifier = modifier
+                .background(Color(0xEE16171B))
+                .padding(horizontal = 32.dp, vertical = 24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(9.dp)
+                            .clip(CircleShape)
+                            .background(dotColor),
+                    )
+                    Text(
+                        text = streamState.title,
+                        color = Color(0xFFF5F5F7),
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(
+                    text = streamState.subtitle,
+                    color = Color(0xFF9EA2AD),
+                    fontSize = 16.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        return
+    }
+
     Column(
         modifier = modifier
-            .background(Color(0xE8161C26))
+            .background(Color(0xE816171B))
             .padding(horizontal = 18.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.SpaceBetween,
     ) {

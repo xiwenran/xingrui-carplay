@@ -46,7 +46,6 @@ import com.shilapi.xcertplay.xingrui.dvr.DvrStorageResolver
 import com.shilapi.xcertplay.xingrui.dvr.SharedBdstarEvsPipeline
 import com.shilapi.xcertplay.xingrui.probe.LiveVehicleSignalsSnapshot
 import com.shilapi.xcertplay.xingrui.trip.ActiveVehicleGuard
-import com.shilapi.xcertplay.xingrui.trip.MaintenanceLedger
 import com.shilapi.xcertplay.xingrui.trip.NightOwlTripEngine
 import com.shilapi.xcertplay.xingrui.update.LanApkPushServer
 import com.shilapi.xcertplay.xingrui.vhal.VhalEventBus
@@ -132,6 +131,18 @@ class SteeringLongPressDetector(
 }
 
 /**
+ * 挂 P 档驻车（熄火推门前窗口）单次行程油耗与车位留证轻胶囊快照（仅单次行驶 >= 2.0 km 时弹出 5 秒）。
+ */
+data class ParkTripSummaryToast(
+    val distanceKm: Double,
+    val durationMinutes: Int,
+    val fuelUsedLiters: Double,
+    val litersPer100Km: Double?,
+    val hasParkingSnapshot: Boolean = false,
+    val createdAtMs: Long = System.currentTimeMillis(),
+)
+
+/**
  * 宿主界面一站式响应式快照（供 CarPlayHostActivity 与 XingruiSettingsScreen 订阅）。
  */
 data class CockpitUiSnapshot(
@@ -146,7 +157,6 @@ data class CockpitUiSnapshot(
     val latestTripRingSummary: String = "暂无行程记录",
     val latestDailyReportSummary: String = "待生成",
     val fuelCalibrationSummary: String = "默认 1.00",
-    val maintenanceSummary: String = "剩余 10,000 km",
     val currentOdometerKm: Double = 0.0,
     val dvrGalleryUrl: String? = null,
     val dvrRootSummary: String = "待开启 60fps 局域网秒看通道",
@@ -167,6 +177,7 @@ data class CockpitUiSnapshot(
     val longTermAvgFuelL100: Float? = null,
     val recentSegmentFuelBarsL100: List<Float> = emptyList(),
     val clusterMapEnabled: Boolean = true,
+    val isClusterProjectionOpen: Boolean = false,
     val turnBlindSpotEnabled: Boolean = true,
     val turnBlindSpotState: TurnBlindSpotController.TurnBlindSpotState =
         TurnBlindSpotController.TurnBlindSpotState(),
@@ -175,11 +186,13 @@ data class CockpitUiSnapshot(
     val isParkedSafeForVideo: Boolean = false,
     val usbDvrAutoRecordEnabled: Boolean = true,
     val usbDvrRecordingActive: Boolean = false,
+    val parkSummaryEnabled: Boolean = true,
+    val parkSummaryToast: ParkTripSummaryToast? = null,
 )
 
 /**
  * 星瑞 CarPlay v0.2.0 进程级座舱总装配协调器：
- * 将原生 ARM64 NEON Boom DSP、双通道舒适车控、夜猫子真实油耗日报与保养账本、主动护车灵动岛、
+ * 将原生 ARM64 NEON Boom DSP、双通道舒适车控、夜猫子真实油耗日报、主动护车灵动岛、
  * 60fps 记录仪局域网秒看与自动锁存、地库四向留证离线寻车、液晶仪表桥、360 零冲突切换与四角雷达
  * 统一挂载至两态零耗电电源总闸（VehiclePowerManager）与一键归还原车协调器（CarReturnCoordinator）。
  */
@@ -197,6 +210,8 @@ object XingruiCockpitCoordinator {
     private const val KEY_CLUSTER_MAP_ENABLED = "cluster_map_enabled"
     private const val KEY_TURN_BLIND_SPOT_ENABLED = "turn_blind_spot_enabled"
     private const val KEY_USB_DVR_AUTO_RECORD = "usb_dvr_auto_record_enabled"
+    private const val KEY_PARK_SUMMARY_ENABLED = "park_summary_enabled"
+    internal const val MIN_PARK_TOAST_DISTANCE_KM = 2.0
 
     // VHAL 属性常量（严格对齐 Android VehiclePropertyIds 与 SignalRegistry 实车真源）
     private const val VHAL_VEHICLE_SPEED = 0x11600207
@@ -253,6 +268,7 @@ object XingruiCockpitCoordinator {
     @Volatile private var clusterMapPrefEnabled = true
     @Volatile private var turnBlindSpotPrefEnabled = true
     @Volatile private var usbDvrAutoRecordPref = true
+    @Volatile private var parkSummaryPrefEnabled = true
     @Volatile private var speedSignalObservedFlag = false
     @Volatile private var gearSignalObservedFlag = false
 
@@ -263,7 +279,6 @@ object XingruiCockpitCoordinator {
     private var climateController: XingruiClimateController? = null
     private var audioCoordinator: CarAudioCoordinator? = null
     private var tripEngine: NightOwlTripEngine? = null
-    private var maintenanceLedger: MaintenanceLedger? = null
     private var vehicleGuard: ActiveVehicleGuard? = null
     private var incidentLocker: AutoIncidentLocker? = null
     private var dvrServer: DvrLanStreamServer? = null
@@ -423,6 +438,7 @@ object XingruiCockpitCoordinator {
             clusterMapPrefEnabled = prefs.getBoolean(KEY_CLUSTER_MAP_ENABLED, true)
             turnBlindSpotPrefEnabled = prefs.getBoolean(KEY_TURN_BLIND_SPOT_ENABLED, true)
             usbDvrAutoRecordPref = prefs.getBoolean(KEY_USB_DVR_AUTO_RECORD, true)
+            parkSummaryPrefEnabled = prefs.getBoolean(KEY_PARK_SUMMARY_ENABLED, true)
             avnOffPaused = false
             val audioCoord = CarAudioCoordinator(
                 volumeBackend = volBackend,
@@ -457,9 +473,6 @@ object XingruiCockpitCoordinator {
             val trip = NightOwlTripEngine(storageDir = tripStorage)
             tripEngine = trip
             val powerOnRes = runCatching { trip.onPowerOn(System.currentTimeMillis()) }.getOrNull()
-
-            val ledger = MaintenanceLedger(storageDir = tripStorage)
-            maintenanceLedger = ledger
 
             val guard = ActiveVehicleGuard(
                 onUnclosedLeakAlert = {
@@ -565,6 +578,7 @@ object XingruiCockpitCoordinator {
             synchronized(lock) {
                 strSleeping = false
                 avnOffPaused = false
+                _uiState.value = _uiState.value.copy(parkSummaryToast = null)
                 val settled = runCatching { tripEngine?.onPowerOn(System.currentTimeMillis())?.settledDailyReport }.getOrNull()
                 runCatching { flymeMediaBridge?.start() }
                 turnBlindSpotController?.setEnabled(turnBlindSpotPrefEnabled)
@@ -741,6 +755,7 @@ object XingruiCockpitCoordinator {
         if (!enabled) {
             runCatching { ctrl?.dismissProjectionKeepSessionBinding() }
         }
+        synchronized(lock) { refreshUiSnapshotLocked() }
     }
 
     fun setTurnBlindSpotEnabled(enabled: Boolean) {
@@ -769,6 +784,26 @@ object XingruiCockpitCoordinator {
         }
     }
 
+    fun setParkSummaryEnabled(enabled: Boolean) {
+        synchronized(lock) {
+            parkSummaryPrefEnabled = enabled
+            appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                ?.edit()?.putBoolean(KEY_PARK_SUMMARY_ENABLED, enabled)?.apply()
+            if (!enabled) {
+                _uiState.value = _uiState.value.copy(parkSummaryToast = null)
+            }
+            refreshUiSnapshotLocked()
+        }
+    }
+
+    fun dismissParkSummaryToast() {
+        synchronized(lock) {
+            if (_uiState.value.parkSummaryToast != null) {
+                _uiState.value = _uiState.value.copy(parkSummaryToast = null)
+            }
+        }
+    }
+
     /** 三指左滑飞屏 / 三指右滑收回飞屏：立即打开或归还正前方 10.2 寸全液晶仪表导航地图。 */
     fun triggerManualClusterFlyScreen(
         hostClassName: String,
@@ -785,7 +820,7 @@ object XingruiCockpitCoordinator {
             }
             clusterMapController
         } ?: return false
-        return if (flyToCluster) {
+        val ok = if (flyToCluster) {
             runCatching {
                 // 不硬覆盖 hasActiveNavigation：若当前正在导航则直接以真实导航模式飞屏，未导航则以手动巡航态飞屏
                 ctrl.openProjection(
@@ -802,6 +837,8 @@ object XingruiCockpitCoordinator {
                 true
             }.getOrDefault(false)
         }
+        synchronized(lock) { refreshUiSnapshotLocked() }
+        return ok
     }
 
     // ==================== Flyme 媒体中心语音切歌 & 10.2 寸仪表双屏协调 ====================
@@ -902,11 +939,13 @@ object XingruiCockpitCoordinator {
                 onSurfaceChanged = onSurfaceChanged,
             )
         }
+        synchronized(lock) { refreshUiSnapshotLocked() }
     }
 
     fun closeClusterProjection() {
         val ctrl = synchronized(lock) { clusterMapController } ?: return
         runCatching { ctrl.closeForStrSleepOrReturn() }
+        synchronized(lock) { refreshUiSnapshotLocked() }
     }
 
     fun onRouteGuidanceFrame(frame: Iap2Frame) {
@@ -914,6 +953,7 @@ object XingruiCockpitCoordinator {
             if (strSleeping) null else clusterMapController
         } ?: return
         runCatching { ctrl.onRouteGuidanceFrame(frame) }
+        synchronized(lock) { refreshUiSnapshotLocked() }
     }
 
     private fun buildHostLaunchPendingIntent(context: Context): PendingIntent? = runCatching {
@@ -1123,7 +1163,7 @@ object XingruiCockpitCoordinator {
         runCatching { old?.stop() }
     }
 
-    // ==================== 夜猫子真实油耗标定与保养账本 ====================
+    // ==================== 夜猫子真实油耗标定 ====================
 
     fun calibrateRefuelLiters(addedLiters: Double): Result<String> = runCatching {
         synchronized(lock) {
@@ -1141,22 +1181,6 @@ object XingruiCockpitCoordinator {
                 addedLiters,
                 snap.calibrationFactor,
             )
-        }
-    }
-
-    fun recordMaintenanceCompleted(oilSpec: String = "0W-20 全合成机油"): Result<String> = runCatching {
-        synchronized(lock) {
-            val ledger = maintenanceLedger ?: throw IllegalStateException("保养账本未初始化")
-            val odo = latestOdometerKm ?: 0.0
-            ledger.recordServiceDone(
-                odometerKm = odo,
-                timestampMs = System.currentTimeMillis(),
-                oilSpec = oilSpec,
-                note = "车机内一键登记保养",
-            )
-            refreshTripAndMaintenanceSummariesLocked(settledOnBoot = null)
-            refreshUiSnapshotLocked()
-            String.format(Locale.US, "已登记 %.0f km 保养完成，开启新 10,000km 倒数", odo)
         }
     }
 
@@ -1939,18 +1963,57 @@ object XingruiCockpitCoordinator {
                 audioCoordinator?.onVehicleStateChanged(gear = gearCode, speedMps = latestSpeedKmh / 3.6f)
                 publishTurnBlindSpotState(turnBlindSpotController?.onGearChanged(gearCode))
 
+                var triggerParkSnapshot = false
                 synchronized(lock) {
                     _uiState.value = _uiState.value.copy(isInReverseGear = (gear == VehicleGear.REVERSE))
-                    refreshUiSnapshotLocked()
                     if (gear == VehicleGear.PARK && prevGear != VehicleGear.PARK.rawCode) {
                         val rec = tripEngine?.onParkOrStrSleep(nowMs)
                         refreshTripAndMaintenanceSummariesLocked(
                             settledOnBoot = null,
                             justFinishedTrip = rec,
                         )
-                        evaluateGuardAndPublishLocked(nowMs, settledTripForBanner = rec)
+                        if (parkSummaryPrefEnabled && rec != null && rec.distanceKm >= MIN_PARK_TOAST_DISTANCE_KM) {
+                            val card = tripEngine?.buildRingCard(rec)
+                            if (card != null) {
+                                _uiState.value = _uiState.value.copy(
+                                    parkSummaryToast = ParkTripSummaryToast(
+                                        distanceKm = card.distanceKm,
+                                        durationMinutes = card.totalMinutes,
+                                        fuelUsedLiters = card.fuelUsedLiters,
+                                        litersPer100Km = card.litersPer100Km,
+                                        hasParkingSnapshot = false,
+                                        createdAtMs = nowMs,
+                                    ),
+                                )
+                            }
+                        }
+                        evaluateGuardAndPublishLocked(nowMs)
+                        triggerParkSnapshot = parkSummaryPrefEnabled && !strSleeping
                     } else if (gear == VehicleGear.DRIVE && prevGear == VehicleGear.PARK.rawCode) {
                         parkingRecorder.reset()
+                        if (_uiState.value.parkSummaryToast != null) {
+                            _uiState.value = _uiState.value.copy(parkSummaryToast = null)
+                        }
+                    }
+                    refreshUiSnapshotLocked()
+                }
+                if (triggerParkSnapshot) {
+                    val ctx = appContext
+                    val targetDir = cachedDvrResolution?.preferredRoot
+                    SharedBdstarEvsPipeline.captureSingleParkingQuadJpeg(targetBaseDvrDir = targetDir) { savedFile ->
+                        if (savedFile != null) {
+                            synchronized(lock) {
+                                val curToast = _uiState.value.parkSummaryToast
+                                if (curToast != null) {
+                                    _uiState.value = _uiState.value.copy(
+                                        parkSummaryToast = curToast.copy(hasParkingSnapshot = true),
+                                    )
+                                }
+                            }
+                            if (ctx != null) {
+                                refreshDvrStorageAsync(ctx)
+                            }
+                        }
                     }
                 }
             }
@@ -2233,28 +2296,10 @@ object XingruiCockpitCoordinator {
     }
 
     private fun pushClusterTelemetryQuietly() {
-        val bridge = clusterBridge ?: return
-        val fuelL = latestFuelLiters
-        val fuelPct = fuelL?.let { ((it / NightOwlTripEngine.DEFAULT_TANK_CAPACITY_LITERS) * 100.0).toInt().coerceIn(0, 100) }
-        val battV = latestBatteryRaw?.let { it / 10.0 }
-        val modeLabel = climateController?.state?.value?.driveMode?.label ?: "舒适"
-        runCatching {
-            bridge.pushDigitalTelemetry(
-                DimClusterBridge.ClusterDigitalTelemetry(
-                    fuelRemainingLiters = fuelL,
-                    fuelRemainingPercent = fuelPct,
-                    engineOilTempC = latestOilTempC,
-                    battery12vVolts = battV,
-                    driveModeLabel = modeLabel,
-                ),
-            )
-        }
+        // 已按 v0.3.1 决策移除非导航态向仪表推送油量/水温/电压数字文字（原车仪表自带，仅保留导航飞屏与 TBT）
     }
 
-    private fun evaluateGuardAndPublishLocked(
-        nowMs: Long,
-        settledTripForBanner: NightOwlTripEngine.SingleTripRecord? = null,
-    ) {
+    private fun evaluateGuardAndPublishLocked(nowMs: Long) {
         val guard = vehicleGuard ?: return
         val cState = climateController?.state?.value
         val alerts = guard.evaluate(
@@ -2299,22 +2344,6 @@ object XingruiCockpitCoordinator {
             if (_uiState.value.activeAlert?.kind == ActiveVehicleGuard.AlertKind.UNCLOSED_DOOR_OR_WINDOW) {
                 _uiState.value = _uiState.value.copy(activeAlert = null)
             }
-            if (settledTripForBanner != null && settledTripForBanner.distanceKm >= 0.2) {
-                val engine = tripEngine
-                if (engine != null) {
-                    val card = engine.buildRingCard(settledTripForBanner)
-                    val l100 = card.litersPer100Km?.let { String.format(Locale.US, "%.1f L/100km", it) } ?: card.subtitle
-                    _uiState.value = _uiState.value.copy(
-                        activeAlert = ActiveVehicleGuard.GuardAlert(
-                            kind = ActiveVehicleGuard.AlertKind.COLD_OIL_HIGH_RPM,
-                            severity = ActiveVehicleGuard.AlertSeverity.INFO,
-                            title = String.format(Locale.US, "本次行程 %.1f km · %d 分钟", card.distanceKm, card.totalMinutes),
-                            detail = String.format(Locale.US, "真实耗油 %.2f L（%s）", card.fuelUsedLiters, l100),
-                            timestampMs = nowMs,
-                        ),
-                    )
-                }
-            }
         }
     }
 
@@ -2325,7 +2354,6 @@ object XingruiCockpitCoordinator {
         justFinishedTrip: NightOwlTripEngine.SingleTripRecord? = null,
     ) {
         val engine = tripEngine
-        val ledger = maintenanceLedger
         var ringText = _uiState.value.latestTripRingSummary
         if (justFinishedTrip != null && engine != null) {
             val card = engine.buildRingCard(justFinishedTrip)
@@ -2373,8 +2401,6 @@ object XingruiCockpitCoordinator {
         }
 
         val odo = latestOdometerKm ?: 0.0
-        val maintText = ledger?.evaluate(odo, System.currentTimeMillis())?.summaryText
-            ?: _uiState.value.maintenanceSummary
 
         val realReportBars = recentReports
             .mapNotNull { it.avgLitersPer100Km?.toFloat() }
@@ -2402,7 +2428,6 @@ object XingruiCockpitCoordinator {
             latestTripRingSummary = ringText,
             latestDailyReportSummary = dailyText,
             fuelCalibrationSummary = calText,
-            maintenanceSummary = maintText,
             currentOdometerKm = odo,
             latestTripAvgFuelL100 = latestSettledTripAvgL100,
             todayAvgFuelL100 = latestReport?.avgLitersPer100Km?.toFloat(),
@@ -2460,6 +2485,7 @@ object XingruiCockpitCoordinator {
             anyDoorOrTrunkOpen = anyDoorOpen,
             recentSegmentFuelBarsL100 = effectiveBars,
             clusterMapEnabled = clusterMapPrefEnabled,
+            isClusterProjectionOpen = clusterMapController?.isProjectionRequestedOrOpen == true,
             turnBlindSpotEnabled = turnBlindSpotPrefEnabled,
             turnBlindSpotState = turnBlindSpotController?.state?.value ?: cur.turnBlindSpotState,
             isAvnOffPaused = avnOffPaused,
@@ -2474,6 +2500,7 @@ object XingruiCockpitCoordinator {
             },
             usbDvrAutoRecordEnabled = usbDvrAutoRecordPref,
             usbDvrRecordingActive = SharedBdstarEvsPipeline.isRecordingActive,
+            parkSummaryEnabled = parkSummaryPrefEnabled,
         )
     }
 

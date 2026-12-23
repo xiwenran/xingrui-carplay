@@ -82,44 +82,11 @@ object BdstarEvsSurfaceClient {
     val SOURCE_LEFT = UvRect(left = 0.5f, bottom = 0.0f, right = 0.0f, top = 0.5f)
     val SOURCE_RIGHT = UvRect(left = 1.0f, bottom = 0.0f, right = 0.5f, top = 0.5f)
 
-    /** 四路 360 共享流 OES 顶点着色器（传递未变换的原始 UV 给片元着色器完成前视象限矫正）。 */
-    const val EVS_VERTEX_SHADER = """
-attribute vec4 aPosition;
-attribute vec4 aTextureCoord;
-varying vec2 vRawTextureCoord;
-void main() {
-    gl_Position = aPosition;
-    vRawTextureCoord = aTextureCoord.xy;
-}
-"""
+    /** 四路 360 共享流 OES 顶点着色器（唯一真源指针 -> FisheyeUndistortShader）。 */
+    const val EVS_VERTEX_SHADER: String = FisheyeUndistortShader.VERTEX_SHADER
 
-    /**
-     * 四路 360 共享流 OES 片元着色器（0 CPU 像素拷贝）：
-     * 1) 对左上前视象限 (`coord.x < 0.5 && coord.y > 0.5`) 执行 `coord.x = 0.5 - coord.x` 水平镜像矫正；
-     * 2) 乘以 SurfaceTexture 实时 `uTexMatrix` 采样 `GL_TEXTURE_EXTERNAL_OES`；
-     * 3) 可选 `uDim` 亮度系数（默认 1.0 直出）。
-     */
-    const val EVS_FRAGMENT_SHADER = """
-#extension GL_OES_EGL_image_external : require
-precision mediump float;
-varying vec2 vRawTextureCoord;
-uniform mat4 uTexMatrix;
-uniform samplerExternalOES sTexture;
-uniform float uDim;
-
-vec4 sampleCamera(vec2 coord) {
-    if (coord.x < 0.5 && coord.y > 0.5) {
-        coord.x = 0.5 - coord.x;
-    }
-    vec2 sampleCoord = (uTexMatrix * vec4(coord, 0.0, 1.0)).xy;
-    return texture2D(sTexture, sampleCoord);
-}
-
-void main() {
-    vec4 color = sampleCamera(vRawTextureCoord);
-    gl_FragColor = vec4(color.rgb * uDim, 1.0);
-}
-"""
+    /** 四路 360 共享流 OES 片元着色器（唯一真源指针 -> FisheyeUndistortShader，含前视镜像与等距鱼眼反畸变）。 */
+    const val EVS_FRAGMENT_SHADER: String = FisheyeUndistortShader.FRAGMENT_SHADER
 
     /** 返回单个相机的精确源 UV 裁剪矩形。 */
     fun sourceRectFor(mode: EvsCameraViewMode): UvRect = when (mode) {

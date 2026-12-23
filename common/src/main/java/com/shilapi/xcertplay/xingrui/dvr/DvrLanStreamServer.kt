@@ -290,19 +290,28 @@ class DvrLanStreamServer(
                     val safeRelEncoded = encodePathSegments(item.relativePath)
                     val mediaUrl = "/dvr/$sessionToken/media/$safeRelEncoded"
                     val downloadUrl = "$mediaUrl?download=1"
-                    val badge = if (item.lockedEvent) "<span class=\"badge locked\">自动锁存</span>" else "<span class=\"badge\">普通分段</span>"
+                    val isParkSnap = item.extension == "jpg" &&
+                        item.relativePath.lowercase(Locale.US).startsWith("parkingsnapshots/")
+                    val badge = when {
+                        isParkSnap -> "<span class=\"badge park\">P 档车位四向留证</span>"
+                        item.lockedEvent -> "<span class=\"badge locked\">自动锁存</span>"
+                        else -> "<span class=\"badge\">普通分段</span>"
+                    }
                     val sizeMb = String.format(Locale.US, "%.2f MB", item.sizeBytes / (1024.0 * 1024.0))
                     val safeMediaUrlAttr = escapeHtml(mediaUrl)
                     val safeDownloadUrlAttr = escapeHtml(downloadUrl)
                     append("<div class=\"item\">")
                     append("<div class=\"meta\">$badge <span class=\"name\">$safeName</span> <span class=\"size\">$sizeMb</span></div>")
+                    if (isParkSnap) {
+                        append("<img class=\"snap\" src=\"$safeMediaUrlAttr\" loading=\"lazy\" alt=\"$safeName\" />")
+                    }
                     append("<div class=\"actions\">")
                     if (item.extension == "jpg") {
-                        append("<a class=\"btn\" href=\"$safeMediaUrlAttr\">查看原图</a>")
+                        append("<a class=\"btn primary\" href=\"$safeMediaUrlAttr\">查看高清原图</a>")
                     } else {
                         append("<button class=\"btn primary\" data-src=\"$safeMediaUrlAttr\" data-name=\"$safeName\">60fps 秒看</button>")
                     }
-                    append("<a class=\"btn\" href=\"$safeDownloadUrlAttr\">保存原片</a>")
+                    append("<a class=\"btn\" href=\"$safeDownloadUrlAttr\">保存至手机</a>")
                     append("</div></div>")
                 }
             }
@@ -327,6 +336,8 @@ class DvrLanStreamServer(
             .size{font-size:12px;color:#98a4b8;}
             .badge{font-size:11px;padding:2px 8px;border-radius:999px;background:#273042;color:#cfe0ff;}
             .badge.locked{background:#522026;color:#ff8a8a;}
+            .badge.park{background:#153e28;color:#5ce085;}
+            .snap{width:100%;border-radius:10px;margin:4px 0 10px;display:block;background:#000;}
             .actions{display:flex;gap:8px;}
             .btn{display:inline-block;padding:7px 12px;border-radius:999px;border:none;background:#262e3d;color:#f5f7fa;font-size:13px;text-decoration:none;cursor:pointer;}
             .btn.primary{background:#0a84ff;font-weight:600;}

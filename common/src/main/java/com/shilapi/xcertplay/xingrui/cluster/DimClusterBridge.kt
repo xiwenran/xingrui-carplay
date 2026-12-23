@@ -833,20 +833,24 @@ class ClusterRouteGuidanceParser {
         }
         body.optionalString(PARAM_CURRENT_ROAD_NAME)?.let { currentRoadName = it }
         body.optionalRaw(PARAM_DISTANCE_REMAINING)?.let { distanceRemainingM = readUnsignedBe(it) }
-        body.optionalRaw(PARAM_TIME_REMAINING)?.let { timeRemainingSec = readUnsignedBe(it) }
-        body.optionalRaw(PARAM_DISTANCE_TO_NEXT)?.let { distanceToNextM = readUnsignedBe(it) }
-        body.optionalRaw(PARAM_MANEUVER_ORDER)?.let { raw ->
-            val order = ArrayList<Int>(raw.size / 2)
-            var i = 0
-            while (i + 1 < raw.size) {
-                order.add(((raw[i].toInt() and 0xFF) shl 8) or (raw[i + 1].toInt() and 0xFF))
-                i += 2
+        (body.optionalRaw(PARAM_TIME_REMAINING_OFFICIAL) ?: body.optionalRaw(PARAM_TIME_REMAINING_LEGACY))
+            ?.let { timeRemainingSec = readUnsignedBe(it) }
+        (body.optionalRaw(PARAM_DISTANCE_TO_NEXT_OFFICIAL) ?: body.optionalRaw(PARAM_DISTANCE_TO_NEXT_LEGACY))
+            ?.let { distanceToNextM = readUnsignedBe(it) }
+        (body.optionalRaw(PARAM_MANEUVER_ORDER_OFFICIAL) ?: body.optionalRaw(PARAM_MANEUVER_ORDER_LEGACY))
+            ?.let { raw ->
+                val order = ArrayList<Int>(raw.size / 2)
+                var i = 0
+                while (i + 1 < raw.size) {
+                    order.add(((raw[i].toInt() and 0xFF) shl 8) or (raw[i + 1].toInt() and 0xFF))
+                    i += 2
+                }
+                activeManeuverOrder = order
             }
-            activeManeuverOrder = order
-        }
-        body.optionalRaw(PARAM_CURRENT_LANE_INDEX)?.let {
-            currentLaneIndex = readUnsignedBe(it).toInt()
-        }
+        (body.optionalRaw(PARAM_CURRENT_LANE_INDEX_OFFICIAL) ?: body.optionalRaw(PARAM_CURRENT_LANE_INDEX_LEGACY))
+            ?.let {
+                currentLaneIndex = readUnsignedBe(it).toInt()
+            }
         return snapshotLocked()
     }
 
@@ -855,7 +859,8 @@ class ClusterRouteGuidanceParser {
         val index = body.optionalU16(PARAM_MANEUVER_INDEX) ?: 0
         val maneuverType = body.optionalRaw(PARAM_MANEUVER_TYPE)?.firstOrNull()?.let { it.toInt() and 0xFF }
         val instruction = body.optionalString(PARAM_MANEUVER_INSTRUCTION)
-        val nextRoad = body.optionalString(PARAM_MANEUVER_NEXT_ROAD)
+        val nextRoad = body.optionalString(PARAM_MANEUVER_AFTER_ROAD_OFFICIAL)
+            ?: body.optionalString(PARAM_MANEUVER_NEXT_ROAD_LEGACY)
         val prev = maneuvers[index]
         maneuvers[index] = ManeuverSlot(
             maneuverType = maneuverType ?: prev?.maneuverType,
@@ -880,8 +885,13 @@ class ClusterRouteGuidanceParser {
         if (!active) {
             return DimClusterBridge.ClusterTbtState(active = false, status = DimClusterBridge.STATUS_UNNAVI)
         }
-        val activeSlot = activeManeuverOrder.firstNotNullOfOrNull { maneuvers[it] }
-            ?: maneuvers.values.firstOrNull()
+        // 当起点标记 (type == 11) 仍在列表首位且后续已有真实转弯项时，优先展示下一真实转弯箭头防错过首路口
+        val orderedSlots = activeManeuverOrder.mapNotNull { maneuvers[it] }
+        val activeSlot = if (orderedSlots.size >= 2 && orderedSlots[0].maneuverType == 11 && orderedSlots[1].maneuverType != 11) {
+            orderedSlots[1]
+        } else {
+            orderedSlots.firstOrNull() ?: maneuvers.values.firstOrNull()
+        }
         val mappedTurnId = ClusterTurnMapper.toVehicleTurnId(activeSlot?.maneuverType).let { id ->
             if (id == ClusterTurnMapper.UNCALIBRATED) ClusterTurnMapper.TURN_STRAIGHT else id
         }
@@ -915,20 +925,25 @@ class ClusterRouteGuidanceParser {
         const val MSG_ROUTE_GUIDANCE_MANEUVER_UPDATE = 0x5202
         const val MSG_ROUTE_GUIDANCE_LANE_UPDATE = 0x5204
 
-        // iAP2 RouteGuidanceUpdate (0x5201) standard parameter IDs
+        // iAP2 RouteGuidanceUpdate (0x5201) official TLV IDs (with backward-compatible test fallbacks)
         private const val PARAM_ROUTE_STATE = 1
         private const val PARAM_CURRENT_ROAD_NAME = 3
-        private const val PARAM_TIME_REMAINING = 6
+        private const val PARAM_TIME_REMAINING_OFFICIAL = 5
+        private const val PARAM_TIME_REMAINING_LEGACY = 6
         private const val PARAM_DISTANCE_REMAINING = 7
-        private const val PARAM_DISTANCE_TO_NEXT = 9
-        private const val PARAM_MANEUVER_ORDER = 11
-        private const val PARAM_CURRENT_LANE_INDEX = 13
+        private const val PARAM_DISTANCE_TO_NEXT_OFFICIAL = 10
+        private const val PARAM_DISTANCE_TO_NEXT_LEGACY = 9
+        private const val PARAM_MANEUVER_ORDER_OFFICIAL = 13
+        private const val PARAM_MANEUVER_ORDER_LEGACY = 11
+        private const val PARAM_CURRENT_LANE_INDEX_OFFICIAL = 16
+        private const val PARAM_CURRENT_LANE_INDEX_LEGACY = 13
 
-        // iAP2 RouteGuidanceManeuverUpdate (0x5202) standard parameter IDs
+        // iAP2 RouteGuidanceManeuverUpdate (0x5202) official TLV IDs
         private const val PARAM_MANEUVER_INDEX = 1
         private const val PARAM_MANEUVER_INSTRUCTION = 2
         private const val PARAM_MANEUVER_TYPE = 3
-        private const val PARAM_MANEUVER_NEXT_ROAD = 6
+        private const val PARAM_MANEUVER_AFTER_ROAD_OFFICIAL = 4
+        private const val PARAM_MANEUVER_NEXT_ROAD_LEGACY = 6
 
         // iAP2 LaneGuidanceInfoUpdate (0x5204) standard parameter IDs
         private const val PARAM_LANE_INDEX = 1

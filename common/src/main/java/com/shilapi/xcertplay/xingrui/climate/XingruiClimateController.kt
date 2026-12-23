@@ -209,7 +209,17 @@ class XingruiClimateController(
 
     fun setPreferredDriveMode(mode: XingruiVehicleActuator.DriveMode) = synchronized(lock) {
         updatePrefsLocked { it.copy(preferredDriveMode = mode) }
-        updateStateLocked { it.copy(preferredDriveMode = mode) }
+        val banner = if (prefs.driveModeCalibration.verifiedOnVehicle) {
+            "已存为启动默认「${mode.label}」"
+        } else {
+            "已记住「${mode.label}」（待 10s 信号校准后自动切换）"
+        }
+        updateStateLocked {
+            it.copy(
+                preferredDriveMode = mode,
+                lastStatusBanner = banner,
+            )
+        }
     }
 
     fun setAutoRestoreDriveModeOnIgnition(enabled: Boolean) = synchronized(lock) {
@@ -373,8 +383,12 @@ class XingruiClimateController(
     fun setFanDirection(direction: XingruiVehicleActuator.FanDirection): XingruiVehicleActuator.ActuatorResult =
         synchronized(lock) {
             val res = actuator.setFanDirection(direction)
-            if (res is XingruiVehicleActuator.ActuatorResult.Applied) {
-                markLocalWriteLocked(HvacFeedbackField.HVAC_POWER, HvacFeedbackField.FAN_DIRECTION)
+            val emulatorPreview = res is XingruiVehicleActuator.ActuatorResult.Failed &&
+                com.shilapi.xcertplay.xingrui.debug.XingruiEmulatorDetector.isRunningOnDesktopEmulator()
+            if (res is XingruiVehicleActuator.ActuatorResult.Applied || emulatorPreview) {
+                if (res is XingruiVehicleActuator.ActuatorResult.Applied) {
+                    markLocalWriteLocked(HvacFeedbackField.HVAC_POWER, HvacFeedbackField.FAN_DIRECTION)
+                }
                 updateStateLocked {
                     it.copy(
                         hvacPowerOn = true,

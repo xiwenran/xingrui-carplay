@@ -185,31 +185,32 @@ object XingruiDesignTokens {
     val SiriVerticalBrush: Brush = Brush.verticalGradient(SiriGradientColors)
 
     fun forMode(darkMode: Boolean): XingruiTokens = if (darkMode) {
-        // 夜间柔和通透深空毛玻璃（开启态依然为纯白高瓷胶囊 #FFFFFF）
+        // iOS 27 原生夜间深炭黑中性透景烟熏毛玻璃（零冷蓝偏色，与底部黑色原车栏及深色壁纸无缝融合）
         XingruiTokens(
             darkMode = true,
-            windowBg = Color(0xFF141821),
-            railBg = Color(0xCC1E2430),
+            windowBg = Color(0xFF141416),
+            railBg = Color(0xCC1E1E22),
             railActiveBg = PorcelainWhite,
-            cardBg = Color(0xD4222836),
-            cardBgBottom = Color(0xC41A1F2B),
-            popoverBg = Color(0xE0252C3B),
-            popoverBgBottom = Color(0xD41B212D),
-            subtleFill = Color(0x7A343D4F),
-            subtleHover = Color(0x993E485C),
+            cardBg = Color(0xD6202024),
+            cardBgBottom = Color(0xCC18181C),
+            // Android 9 无窗口级实时 Gaussian Blur，弹出式模态浮层采用 98% 高遮蔽率深炭磨砂基底，彻底隔绝底层地图文字串字
+            popoverBg = Color(0xFA242429),
+            popoverBgBottom = Color(0xF81B1B1F),
+            subtleFill = Color(0x28FFFFFF),
+            subtleHover = Color(0x36FFFFFF),
             activePillBg = PorcelainWhite,
             activePillText = PorcelainInkPrimary,
             activePillSubText = PorcelainInkSecondary,
-            hairline = Color(0x22FFFFFF),
-            topSpecular = Color(0x48FFFFFF),
-            rimBottom = Color(0x16FFFFFF),
-            tileRim = Color(0x28FFFFFF),
+            hairline = Color(0x1FFFFFFF),
+            topSpecular = Color(0x42FFFFFF),
+            rimBottom = Color(0x14FFFFFF),
+            tileRim = Color(0x24FFFFFF),
             activeRim = Color(0x55FFFFFF),
             accentBlue = AccentCoolBlue,
             accentBlueSoft = Color(0x290A84FF),
-            inkPrimary = Color(0xFFF5F7FA),
-            inkSecondary = Color(0xFFB6C0D0),
-            inkMuted = Color(0xFF8892A4),
+            inkPrimary = Color(0xFFF5F5F7),
+            inkSecondary = Color(0xFFAEAEB2),
+            inkMuted = Color(0xFF8E8E93),
             primaryBtnBg = PorcelainWhite,
             primaryBtnText = PorcelainInkPrimary,
             iosSwitchGreen = Color(0xFF30D158),
@@ -223,25 +224,26 @@ object XingruiDesignTokens {
             dangerSoftBg = Color(0x28FF453A),
         )
     } else {
-        // 1:1 复刻 Neon 定稿：iOS 26 冰霜纯白液态玻璃色板（#DFE9F5 冰蓝丝绸底 + 半透霜白面板 + 清透冰蓝玻璃槽 + #FFFFFF 高瓷胶囊）
+        // Apple HIG / iOS 27 标准纯净中性银白液态玻璃色板（零暖米黄、零刺眼冰蓝：#F2F2F7 苹果标准银灰底 + tertiarySystemFill + #FFFFFF 高瓷胶囊）
         XingruiTokens(
             darkMode = false,
-            windowBg = Color(0xFFDFE9F5),
-            railBg = Color(0xC4F4F8FE),
+            windowBg = Color(0xFFF2F2F7),
+            railBg = Color(0xD6F6F6F9),
             railActiveBg = PorcelainWhite,
-            cardBg = Color(0xDCF7FAFF),
-            cardBgBottom = Color(0xCCEAF2FC),
-            popoverBg = Color(0xF5FAFCFF),
-            popoverBgBottom = Color(0xEFF0F6FE),
-            subtleFill = Color(0x75C5D8F0),
-            subtleHover = Color(0x94BAD0EC),
+            cardBg = Color(0xDEFFFFFF),
+            cardBgBottom = Color(0xD6F7F7FA),
+            // 98% 高遮蔽率纯净苹果银白磨砂基底，百搭任意 CarPlay 墙纸与高德浅色地图，零发黄且防文字穿透
+            popoverBg = Color(0xFAF8F8FB),
+            popoverBgBottom = Color(0xF6F2F2F7),
+            subtleFill = Color(0x1F767680),
+            subtleHover = Color(0x2E767680),
             activePillBg = PorcelainWhite,
             activePillText = PorcelainInkPrimary,
             activePillSubText = PorcelainInkSecondary,
-            hairline = Color(0x161C2C48),
-            topSpecular = Color(0xF5FFFFFF),
-            rimBottom = Color(0x52FFFFFF),
-            tileRim = Color(0x9EFFFFFF),
+            hairline = Color(0x1A3C3C43),
+            topSpecular = Color(0xF0FFFFFF),
+            rimBottom = Color(0x4DFFFFFF),
+            tileRim = Color(0x88FFFFFF),
             activeRim = Color(0xFFFFFFFF),
             accentBlue = AccentCoolBlue,
             accentBlueSoft = Color(0x1F0A84FF),
@@ -320,12 +322,13 @@ private fun buildPrebakedCarPlaySilkWallpaper(darkMode: Boolean): ImageBitmap {
     val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
 
     if (darkMode) {
+        // iOS 27 纯净深空钛灰环境底（零偏色，与 Flyme 底栏黑底及任意夜间 CarPlay 墙纸无缝衔接）
         paint.shader = android.graphics.LinearGradient(
             0f, 0f, w.toFloat(), h.toFloat(),
             intArrayOf(
-                android.graphics.Color.rgb(18, 22, 31),
-                android.graphics.Color.rgb(26, 32, 44),
-                android.graphics.Color.rgb(17, 21, 29),
+                android.graphics.Color.rgb(18, 18, 21),
+                android.graphics.Color.rgb(26, 26, 30),
+                android.graphics.Color.rgb(17, 17, 20),
             ),
             floatArrayOf(0f, 0.52f, 1f),
             android.graphics.Shader.TileMode.CLAMP,
@@ -333,10 +336,10 @@ private fun buildPrebakedCarPlaySilkWallpaper(darkMode: Boolean): ImageBitmap {
         canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), paint)
 
         paint.shader = android.graphics.RadialGradient(
-            w * 0.18f, h * 0.20f, w * 0.55f,
+            w * 0.20f, h * 0.22f, w * 0.56f,
             intArrayOf(
-                android.graphics.Color.argb(65, 58, 108, 182),
-                android.graphics.Color.argb(0, 20, 25, 36),
+                android.graphics.Color.argb(46, 86, 88, 98),
+                android.graphics.Color.argb(0, 19, 19, 22),
             ),
             null,
             android.graphics.Shader.TileMode.CLAMP,
@@ -344,59 +347,59 @@ private fun buildPrebakedCarPlaySilkWallpaper(darkMode: Boolean): ImageBitmap {
         canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), paint)
 
         paint.shader = android.graphics.RadialGradient(
-            w * 0.82f, h * 0.24f, w * 0.52f,
+            w * 0.78f, h * 0.76f, w * 0.54f,
             intArrayOf(
-                android.graphics.Color.argb(48, 86, 110, 156),
-                android.graphics.Color.argb(0, 18, 22, 31),
+                android.graphics.Color.argb(42, 74, 78, 92),
+                android.graphics.Color.argb(0, 18, 18, 21),
             ),
             null,
             android.graphics.Shader.TileMode.CLAMP,
         )
         canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), paint)
     } else {
-        // 1:1 复刻 Neon 定稿冰霜浅景壁纸（纯净柔蓝 + 暖瓷白丝绸光晕，给半透明面板提供晶莹透光层次）
+        // Apple 标准纯净珍珠银白柔光环境底（彻底抽除暖米黄与高饱和冷蓝，百搭一切 CarPlay 投屏墙纸）
         paint.shader = android.graphics.LinearGradient(
             0f, 0f, w.toFloat(), h.toFloat(),
             intArrayOf(
-                android.graphics.Color.rgb(206, 225, 246),
-                android.graphics.Color.rgb(227, 238, 250),
-                android.graphics.Color.rgb(209, 224, 243),
+                android.graphics.Color.rgb(236, 237, 242),
+                android.graphics.Color.rgb(245, 245, 248),
+                android.graphics.Color.rgb(234, 235, 240),
             ),
-            floatArrayOf(0f, 0.50f, 1f),
+            floatArrayOf(0f, 0.52f, 1f),
             android.graphics.Shader.TileMode.CLAMP,
         )
         canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), paint)
 
-        // 左上冰蓝丝绸柔光带
+        // 左上珍珠纯白漫射高光带
         paint.shader = android.graphics.RadialGradient(
-            w * 0.16f, h * 0.20f, w * 0.58f,
+            w * 0.18f, h * 0.22f, w * 0.60f,
             intArrayOf(
-                android.graphics.Color.argb(140, 132, 190, 250),
-                android.graphics.Color.argb(0, 223, 233, 245),
-            ),
-            null,
-            android.graphics.Shader.TileMode.CLAMP,
-        )
-        canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), paint)
-
-        // 右上暖白瓷柔光带
-        paint.shader = android.graphics.RadialGradient(
-            w * 0.78f, h * 0.18f, w * 0.52f,
-            intArrayOf(
-                android.graphics.Color.argb(175, 255, 251, 245),
-                android.graphics.Color.argb(0, 225, 235, 247),
+                android.graphics.Color.argb(175, 255, 255, 255),
+                android.graphics.Color.argb(0, 242, 242, 247),
             ),
             null,
             android.graphics.Shader.TileMode.CLAMP,
         )
         canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), paint)
 
-        // 右下柔和晴空蓝柔光带
+        // 右上清透银白柔光带
         paint.shader = android.graphics.RadialGradient(
-            w * 0.72f, h * 0.86f, w * 0.56f,
+            w * 0.80f, h * 0.20f, w * 0.54f,
             intArrayOf(
-                android.graphics.Color.argb(120, 152, 198, 244),
-                android.graphics.Color.argb(0, 218, 230, 245),
+                android.graphics.Color.argb(150, 250, 251, 254),
+                android.graphics.Color.argb(0, 240, 241, 246),
+            ),
+            null,
+            android.graphics.Shader.TileMode.CLAMP,
+        )
+        canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), paint)
+
+        // 中下极淡银灰丝绸立体折痕
+        paint.shader = android.graphics.RadialGradient(
+            w * 0.54f, h * 0.90f, w * 0.52f,
+            intArrayOf(
+                android.graphics.Color.argb(76, 212, 215, 224),
+                android.graphics.Color.argb(0, 238, 239, 244),
             ),
             null,
             android.graphics.Shader.TileMode.CLAMP,
@@ -518,6 +521,9 @@ fun LiquidBentoTile(
     val sub = if (!active) tokens.inkSecondary else tokens.inkMuted
     val shadowTint = if (tokens.darkMode) Color(0x52000000) else Color(0x22122444)
 
+    val activeState by rememberUpdatedState(active)
+    val tokensState by rememberUpdatedState(tokens)
+
     Box(
         modifier = modifier
             .then(
@@ -534,10 +540,13 @@ fun LiquidBentoTile(
             )
             .clip(shape)
             .drawWithCache {
+                // 显式读取 State<T> 以确保 Compose CacheDrawModifierNode 在 active 或日夜 tokens 切换而尺寸不变时立即重建画刷
+                val isAct = activeState
+                val tks = tokensState
                 val rPx = cornerRadius.toPx()
                 val strokeW = 1.25.dp.toPx()
                 val half = strokeW / 2f
-                val fillBrush = if (active) {
+                val fillBrush = if (isAct) {
                     Brush.verticalGradient(
                         listOf(
                             Color(0xFFFFFFFF),
@@ -547,26 +556,26 @@ fun LiquidBentoTile(
                 } else {
                     Brush.linearGradient(
                         colors = listOf(
-                            tokens.subtleFill,
-                            tokens.subtleFill.copy(alpha = (tokens.subtleFill.alpha * 0.78f).coerceIn(0f, 1f)),
+                            tks.subtleFill,
+                            tks.subtleFill.copy(alpha = (tks.subtleFill.alpha * 0.78f).coerceIn(0f, 1f)),
                         ),
                         start = Offset.Zero,
                         end = Offset(size.width, size.height),
                     )
                 }
-                val rimBrush = if (active) {
+                val rimBrush = if (isAct) {
                     Brush.verticalGradient(
                         listOf(
                             Color.White,
-                            tokens.activeRim.copy(alpha = 0.75f),
+                            tks.activeRim.copy(alpha = 0.75f),
                         ),
                     )
                 } else {
                     Brush.linearGradient(
                         colors = listOf(
-                            tokens.tileRim,
-                            tokens.tileRim.copy(alpha = (tokens.tileRim.alpha * 0.35f).coerceIn(0f, 1f)),
-                            tokens.tileRim.copy(alpha = (tokens.tileRim.alpha * 0.75f).coerceIn(0f, 1f)),
+                            tks.tileRim,
+                            tks.tileRim.copy(alpha = (tks.tileRim.alpha * 0.35f).coerceIn(0f, 1f)),
+                            tks.tileRim.copy(alpha = (tks.tileRim.alpha * 0.75f).coerceIn(0f, 1f)),
                         ),
                         start = Offset.Zero,
                         end = Offset(size.width, size.height),
@@ -1517,14 +1526,14 @@ fun XingruiIosSwitch(
     modifier: Modifier = Modifier,
 ) {
     val thumbOffset by animateFloatAsState(
-        targetValue = if (checked) 30f else 0f,
+        targetValue = if (checked) 32f else 0f,
         animationSpec = tween(durationMillis = 160),
         label = "ios-switch-thumb",
     )
-    val offTrackColor = if (tokens.darkMode) Color(0xFF424A5A) else Color(0x8AC0D2EA)
+    val offTrackColor = if (tokens.darkMode) Color(0x47FFFFFF) else Color(0x3D787880)
     Box(
         modifier = modifier
-            .width(74.dp)
+            .width(76.dp)
             .height(44.dp)
             .clip(RoundedCornerShape(999.dp))
             .background(if (checked) tokens.iosSwitchGreen else offTrackColor)
@@ -1629,6 +1638,173 @@ fun XingruiStepperPill(
             contentAlignment = Alignment.Center,
         ) {
             Text(text = "+", color = tokens.inkPrimary, fontSize = 26.sp, fontWeight = FontWeight.Medium)
+        }
+    }
+}
+
+/** 仪表飞屏（双屏投射箭头）SF Symbol 风格矢量微图标。 */
+@Composable
+fun XingruiSfClusterFlyIcon(
+    tint: Color,
+    size: Dp = 32.dp,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.size(size)) {
+        val s = this.size.minDimension
+        val st = (s * 0.082f).coerceAtLeast(2f)
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(s * 0.12f, s * 0.20f),
+            size = Size(s * 0.76f, s * 0.56f),
+            cornerRadius = CornerRadius(s * 0.14f, s * 0.14f),
+            style = Stroke(width = st),
+        )
+        val arrow = Path().apply {
+            moveTo(s * 0.50f, s * 0.62f)
+            lineTo(s * 0.50f, s * 0.34f)
+            moveTo(s * 0.37f, s * 0.45f)
+            lineTo(s * 0.50f, s * 0.33f)
+            lineTo(s * 0.63f, s * 0.45f)
+        }
+        drawPath(arrow, tint, style = Stroke(width = st, cap = StrokeCap.Round, join = StrokeJoin.Round))
+    }
+}
+
+/** 360 全景环视光环 SF Symbol 风格矢量微图标。 */
+@Composable
+fun XingruiSfAvm360Icon(
+    tint: Color,
+    size: Dp = 32.dp,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.size(size)) {
+        val s = this.size.minDimension
+        val st = (s * 0.082f).coerceAtLeast(2f)
+        drawArc(
+            color = tint,
+            startAngle = 25f,
+            sweepAngle = 290f,
+            useCenter = false,
+            topLeft = Offset(s * 0.12f, s * 0.26f),
+            size = Size(s * 0.76f, s * 0.48f),
+            style = Stroke(width = st, cap = StrokeCap.Round),
+        )
+        drawCircle(color = tint, radius = s * 0.13f, center = Offset(s * 0.50f, s * 0.50f))
+    }
+}
+
+/**
+ * 全项目统一 iOS 27 Liquid Glass 模态确认卡片（彻底替代 Android 原生方框 Material3 AlertDialog）：
+ * 共享同一套日夜自适应中性透景毛玻璃、36dp 连续大圆角与满圆角胶囊动作按钮。
+ */
+@Composable
+fun XingruiIosGlassModal(
+    title: String,
+    tokens: XingruiTokens,
+    onDismiss: () -> Unit,
+    confirmText: String,
+    onConfirm: () -> Unit,
+    confirmEnabled: Boolean = true,
+    confirmDanger: Boolean = false,
+    dismissText: String? = "取消",
+    onExplicitDismissAction: (() -> Unit)? = null,
+    width: Dp = 660.dp,
+    body: @Composable () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(if (tokens.darkMode) Color(0x88000000) else Color(0x52141418))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onDismiss,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        LiquidGlassShell(
+            tokens = tokens,
+            isPopover = true,
+            cornerRadius = 36.dp,
+            modifier = Modifier
+                .width(width)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                ),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 32.dp, vertical = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp),
+            ) {
+                Text(
+                    text = title,
+                    color = tokens.inkPrimary,
+                    fontSize = 28.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+
+                body()
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(58.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    if (dismissText != null) {
+                        LiquidBentoTile(
+                            active = false,
+                            onClick = { (onExplicitDismissAction ?: onDismiss).invoke() },
+                            tokens = tokens,
+                            cornerRadius = 29.dp,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                        ) { fg, _ ->
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = dismissText,
+                                    color = if (onExplicitDismissAction != null) tokens.dangerRed else fg,
+                                    fontSize = 22.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
+
+                    val btnBg = when {
+                        !confirmEnabled -> tokens.subtleFill
+                        confirmDanger -> tokens.dangerRed
+                        else -> tokens.accentBlue
+                    }
+                    val btnFg = if (!confirmEnabled) tokens.inkMuted else Color.White
+
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(29.dp))
+                            .background(btnBg)
+                            .then(
+                                if (confirmEnabled) Modifier.clickable(onClick = onConfirm) else Modifier,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = confirmText,
+                            color = btnFg,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
         }
     }
 }

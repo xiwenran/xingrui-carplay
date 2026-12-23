@@ -1,13 +1,5 @@
 package com.shilapi.xcertplay.xingrui.dvr
 
-import android.content.Context
-import android.graphics.Matrix
-import android.graphics.SurfaceTexture
-import android.media.MediaMetadataRetriever
-import android.media.MediaPlayer
-import android.text.format.DateUtils
-import android.view.Surface
-import android.view.TextureView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -62,7 +54,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.shilapi.xcertplay.xingrui.LiquidBentoTile
 import com.shilapi.xcertplay.xingrui.LiquidSlidingSegmentTrack
-import com.shilapi.xcertplay.xingrui.VehicleProbeExporter
 import com.shilapi.xcertplay.xingrui.XingruiDesignTokens
 import com.shilapi.xcertplay.xingrui.XingruiTokens
 import kotlinx.coroutines.Dispatchers
@@ -71,9 +62,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Date
 import java.util.Locale
 
 enum class DvrMediaCategory(val label: String) {
@@ -99,16 +87,15 @@ data class DvrMediaClipItem(
     val isLocked: Boolean,
     val modifiedMs: Long,
     val isQuadDvrClip: Boolean,
+    val durationMeasured: Boolean = false,
 )
 
 /**
- * 1:1 复刻 Neon 定稿 `04_记录仪回放与视频_iOS液态玻璃定稿.png`：
- * - 顶栏：`[循环录像 | 紧急锁定 | U 盘视频]` 三段式纯白滑块胶囊轨 + 右侧 `手机快传` 胶囊按钮；
- * - 左侧 64% 大屏硬件视频回放器：
- *   - 支持 `TextureView` GPU `Matrix` 零拷贝裁剪切换 `前视 / 后视 / 左盲区 / 右盲区 / 四路同屏` 视角；
- *   - 底部内嵌纯白通透液态玻璃播放控制条（播放/暂停圆钮、`01:18 / 03:00` 等宽液面滑条、一键加锁移入 `XingruiLockedEvents`）；
- *   - `U 盘视频` 严格绑定真实 `P` 档驻车门禁（`isParkedSafeForVideo == true`），行车或未确认驻车时阻断娱乐视频画面保安全；
- * - 右侧 36% 自然中文时间片段大字卡片列表（全程零文件名、零程序员调试字眼）。
+ * iOS 27 原生规范行车记录仪回放、P 档车位四向留证与车载视频中心：
+ * 1) 零阻塞秒开列表：通过 [DvrClipRepository.scanCatalogFast] 纯元数据秒扫，彻底移除 95 个文件 MediaMetadataRetriever 阻塞；
+ * 2) 零卡顿后台切流 + GPU 鱼眼拉直矫正：复用唯一 [DvrGlVideoPlayerView]，切换右侧片段在后台线程异步 reset/prepareAsync，
+ *    主线程 0ms 停顿，并在左上角支持实时切换 `[鱼眼矫正]` 与 `前视 / 后视 / 左盲区 / 右盲区 / 四路同屏`；
+ * 3) P 档地库四向防剐蹭留证照统一并入顶栏「手机快传（含车位留证）」，零多余一级菜单。
  */
 @Composable
 fun XingruiDvrVideoCenterPane(
@@ -124,15 +111,18 @@ fun XingruiDvrVideoCenterPane(
     var selectedCategoryIdx by remember { mutableIntStateOf(0) }
     val selectedCategory = DvrMediaCategory.entries[selectedCategoryIdx]
     var selectedAngle by remember { mutableStateOf(DvrQuadViewAngle.FRONT) }
+    var fisheyeUndistort by remember { mutableStateOf(SharedBdstarEvsPipeline.fisheyeUndistortEnabled) }
 
     var allClips by remember { mutableStateOf<List<DvrMediaClipItem>>(emptyList()) }
+    var parkingSnapshotCount by remember { mutableIntStateOf(0) }
     var refreshNonce by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(refreshNonce, isEmulatorDemo) {
-        val loaded = withContext(Dispatchers.IO) {
-            loadLocalDvrAndUsbClips(context, isEmulatorDemo)
+        val catalog = withContext(Dispatchers.IO) {
+            DvrClipRepository.scanCatalogFast(context, isEmulatorDemo)
         }
-        allClips = loaded
+        allClips = catalog.clips
+        parkingSnapshotCount = catalog.parkingSnapshotCount
     }
 
     val filteredClips = remember(allClips, selectedCategory) {
@@ -151,58 +141,38 @@ fun XingruiDvrVideoCenterPane(
     }
 
     var isPlaying by remember(activeClip?.id) { mutableStateOf(true) }
+    var measuredDurationSec by remember(activeClip?.id) {
+        mutableIntStateOf((activeClip?.durationSec ?: 60).coerceAtLeast(1))
+    }
     var progressFraction by remember(activeClip?.id) {
         mutableFloatStateOf(if (activeClip?.file == null && isEmulatorDemo) 0.433f else 0f)
     }
-    var mediaPlayerRef by remember { mutableStateOf<MediaPlayer?>(null) }
-    var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
+    var glPlayerViewRef by remember { mutableStateOf<DvrGlVideoPlayerView?>(null) }
 
-    // 行车安全门禁：U 盘视频在非确认驻车 P 档时遮蔽画面但保留纯声音播放；记录仪回放在行车时自动暂停画面
     val videoBlockedByDriving = !isParkedSafeForVideo && !isEmulatorDemo
     val allowUsbAudioOnlyWhileDriving = videoBlockedByDriving && selectedCategory == DvrMediaCategory.USB_VIDEO
 
     LaunchedEffect(videoBlockedByDriving, selectedCategory) {
         if (videoBlockedByDriving && selectedCategory != DvrMediaCategory.USB_VIDEO) {
-            runCatching {
-                if (mediaPlayerRef?.isPlaying == true) mediaPlayerRef?.pause()
-            }
             isPlaying = false
         }
     }
 
-    // 硬件播放器进度同步（真实录像文件或行车纯音频播放时低频 250ms 刷新等宽计时）
-    LaunchedEffect(activeClip?.id, isPlaying, videoBlockedByDriving, allowUsbAudioOnlyWhileDriving) {
-        while (isActive && isPlaying && (!videoBlockedByDriving || allowUsbAudioOnlyWhileDriving)) {
-            val mp = mediaPlayerRef
-            if (mp != null && activeClip?.file != null) {
-                runCatching {
-                    val dur = mp.duration.coerceAtLeast(1)
-                    val pos = mp.currentPosition.coerceIn(0, dur)
-                    progressFraction = (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-                }
-            } else if (activeClip != null && activeClip.file == null && isEmulatorDemo) {
-                // 桌面模拟器演示片段时间轴体验
-                val step = 0.25f / activeClip.durationSec.coerceAtLeast(30)
-                val next = progressFraction + step
-                progressFraction = if (next >= 1f) 0f else next
-            }
+    // 模拟器无真文件时的演示进度步进
+    LaunchedEffect(activeClip?.id, isPlaying, videoBlockedByDriving, isEmulatorDemo) {
+        while (isActive && isPlaying && !videoBlockedByDriving && activeClip != null && activeClip.file == null && isEmulatorDemo) {
+            val step = 0.25f / activeClip.durationSec.coerceAtLeast(30)
+            val next = progressFraction + step
+            progressFraction = if (next >= 1f) 0f else next
             delay(250L)
         }
     }
 
-    LaunchedEffect(selectedAngle, activeClip?.isQuadDvrClip, textureViewRef) {
-        val tv = textureViewRef ?: return@LaunchedEffect
-        applyQuadCameraViewportTransform(
-            textureView = tv,
-            angle = if (activeClip?.isQuadDvrClip == true) selectedAngle else DvrQuadViewAngle.QUAD,
-        )
-    }
-
     Column(
         modifier = modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
-        // ==================== 顶栏：三段式纯白滑块轨 + 手机快传胶囊 ====================
+        // ==================== 顶栏：三段式胶囊轨 + 地库车位照与手机快传 ====================
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -213,66 +183,103 @@ fun XingruiDvrVideoCenterPane(
                 selectedIndex = selectedCategoryIdx,
                 onSelected = { idx -> selectedCategoryIdx = idx },
                 tokens = tokens,
-                trackHeight = 58.dp,
+                trackHeight = 56.dp,
                 trackPadding = 5.dp,
-                modifier = Modifier.width(464.dp),
+                modifier = Modifier.width(448.dp),
             ) { idx, isSelected ->
                 Text(
                     text = DvrMediaCategory.entries[idx].label,
                     color = if (isSelected) tokens.activePillText else tokens.inkSecondary,
-                    fontSize = 22.sp,
+                    fontSize = 21.sp,
                     fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                     maxLines = 1,
                 )
             }
 
-            LiquidBentoTile(
-                active = true,
-                onClick = onOpenPhoneQuickTransfer,
-                tokens = tokens,
-                cornerRadius = 29.dp,
-                modifier = Modifier.height(58.dp),
-            ) { fg, _ ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .padding(horizontal = 24.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    QrMiniBadgeIcon(tint = XingruiDesignTokens.AccentCoolBlue)
-                    Text(
-                        text = "手机快传",
-                        color = fg,
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                    )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (parkingSnapshotCount > 0) {
+                    LiquidBentoTile(
+                        active = false,
+                        onClick = onOpenPhoneQuickTransfer,
+                        tokens = tokens,
+                        cornerRadius = 28.dp,
+                        modifier = Modifier.height(56.dp),
+                    ) { fg, sub ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .padding(horizontal = 18.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(9.dp)
+                                    .clip(CircleShape)
+                                    .background(tokens.brandGreen),
+                            )
+                            Text(
+                                text = "车位留证 $parkingSnapshotCount 张",
+                                color = fg,
+                                fontSize = 19.sp,
+                                fontWeight = FontWeight.Medium,
+                                style = XingruiDesignTokens.TabularTextStyle,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+
+                LiquidBentoTile(
+                    active = true,
+                    onClick = onOpenPhoneQuickTransfer,
+                    tokens = tokens,
+                    cornerRadius = 28.dp,
+                    modifier = Modifier.height(56.dp),
+                ) { fg, _ ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .padding(horizontal = 22.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        QrMiniBadgeIcon(tint = tokens.accentBlue)
+                        Text(
+                            text = "手机快传",
+                            color = fg,
+                            fontSize = 21.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
 
-        // ==================== 主体：64% 主播放器视窗 + 36% 自然时间大字片段列表 ====================
+        // ==================== 主体：63% GPU 鱼眼矫正播放器 + 37% 清爽时间列表 ====================
         Row(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(20.dp),
+            horizontalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            // 左侧主播放器大视窗（圆角 28dp）
             Box(
                 modifier = Modifier
                     .weight(0.63f)
                     .fillMaxHeight()
                     .shadow(
-                        elevation = 10.dp,
-                        shape = RoundedCornerShape(28.dp),
-                        ambientColor = Color(0x2610203A),
-                        spotColor = Color(0x2610203A),
+                        elevation = 8.dp,
+                        shape = RoundedCornerShape(24.dp),
+                        ambientColor = Color(0x28000000),
+                        spotColor = Color(0x28000000),
                     )
-                    .clip(RoundedCornerShape(28.dp))
-                    .background(Color(0xFF1E293B))
-                    .border(1.2.dp, Color(0x88FFFFFF), RoundedCornerShape(28.dp)),
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(Color(0xFF14161B))
+                    .border(1.dp, tokens.hairline, RoundedCornerShape(24.dp)),
             ) {
                 if (activeClip == null) {
                     if (videoBlockedByDriving) {
@@ -281,43 +288,79 @@ fun XingruiDvrVideoCenterPane(
                         EmptyDvrStorageGuideOverlay(category = selectedCategory)
                     }
                 } else if (activeClip.file != null && (!videoBlockedByDriving || allowUsbAudioOnlyWhileDriving)) {
-                    RealHardwareVideoTexturePlayer(
-                        clip = activeClip,
-                        angle = if (activeClip.isQuadDvrClip) selectedAngle else DvrQuadViewAngle.QUAD,
-                        isPlaying = isPlaying,
-                        onPlayerReady = { mp -> mediaPlayerRef = mp },
-                        onTextureReady = { tv -> textureViewRef = tv },
-                        onCompleted = {
-                            isPlaying = false
-                            progressFraction = 1f
-                        },
+                    DisposableEffect(Unit) {
+                        onDispose {
+                            glPlayerViewRef?.releaseAllAsync()
+                            glPlayerViewRef = null
+                        }
+                    }
+                    AndroidView(
                         modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            DvrGlVideoPlayerView(
+                                context = ctx,
+                                onDurationAndPosition = { durMs, posMs, _ ->
+                                    val durSec = ((durMs + 500L) / 1000L).toInt().coerceAtLeast(1)
+                                    measuredDurationSec = durSec
+                                    progressFraction = (posMs.toFloat() / durMs.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+                                    // 同步回填列表显示时长，零额外文件扫描
+                                    allClips = allClips.map { item ->
+                                        if (item.id == activeClip.id && (!item.durationMeasured || item.durationSec != durSec)) {
+                                            item.copy(durationSec = durSec, durationMeasured = true)
+                                        } else {
+                                            item
+                                        }
+                                    }
+                                },
+                                onPlaybackCompleted = {
+                                    isPlaying = false
+                                    progressFraction = 1f
+                                },
+                            ).also { view ->
+                                glPlayerViewRef = view
+                                view.bindPlaybackState(
+                                    file = activeClip.file,
+                                    isQuadClip = activeClip.isQuadDvrClip,
+                                    angle = selectedAngle,
+                                    undistortEnabled = fisheyeUndistort,
+                                    shouldPlay = isPlaying,
+                                )
+                            }
+                        },
+                        update = { view ->
+                            view.bindPlaybackState(
+                                file = activeClip.file,
+                                isQuadClip = activeClip.isQuadDvrClip,
+                                angle = selectedAngle,
+                                undistortEnabled = fisheyeUndistort,
+                                shouldPlay = isPlaying && (!videoBlockedByDriving || allowUsbAudioOnlyWhileDriving),
+                            )
+                        },
                     )
                     if (videoBlockedByDriving) {
-                        // 行车态 U 盘视频：底层 MediaPlayer 继续输出纯声音，顶层全不透明安全遮罩完全屏蔽画面
                         DrivingVideoSafetyGateOverlay(category = selectedCategory, audioContinuing = isPlaying)
                     }
                 } else if (videoBlockedByDriving) {
                     DrivingVideoSafetyGateOverlay(category = selectedCategory, audioContinuing = false)
                 } else {
-                    // 桌面模拟器高清白天城市林荫大道实景演示画布（1:1 对齐图 04）
                     DaylightUrbanAvenueSceneCanvas(
                         angle = selectedAngle,
+                        undistort = fisheyeUndistort,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
 
-                // 左上角：液态玻璃视角切换条（仅记录仪四路片段显示）
+                // 左上角：视角切换胶囊 + 右上角：鱼眼矫正开关胶囊
                 if (!videoBlockedByDriving && activeClip != null && activeClip.isQuadDvrClip) {
                     Row(
                         modifier = Modifier
                             .align(Alignment.TopStart)
-                            .padding(16.dp)
+                            .padding(14.dp)
                             .clip(RoundedCornerShape(999.dp))
-                            .background(Color(0x52182842))
-                            .border(1.dp, Color(0x52FFFFFF), RoundedCornerShape(999.dp))
+                            .background(Color(0x8C1C1C1E))
+                            .border(0.8.dp, Color(0x38FFFFFF), RoundedCornerShape(999.dp))
                             .padding(4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
                         DvrQuadViewAngle.entries.forEach { angle ->
                             val active = selectedAngle == angle
@@ -326,55 +369,70 @@ fun XingruiDvrVideoCenterPane(
                                     .clip(RoundedCornerShape(999.dp))
                                     .background(if (active) Color.White else Color.Transparent)
                                     .clickable { selectedAngle = angle }
-                                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                                    .padding(horizontal = 13.dp, vertical = 6.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
                                     text = angle.label,
-                                    color = if (active) Color(0xFF1C1C1E) else Color(0xFFF2F6FC),
-                                    fontSize = 17.sp,
+                                    color = if (active) Color(0xFF1C1C1E) else Color(0xFFF2F2F7),
+                                    fontSize = 16.sp,
                                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                                     maxLines = 1,
                                 )
                             }
                         }
                     }
+
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(14.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (fisheyeUndistort) Color.White else Color(0x8C1C1C1E))
+                            .border(0.8.dp, Color(0x38FFFFFF), RoundedCornerShape(999.dp))
+                            .clickable {
+                                val next = !fisheyeUndistort
+                                fisheyeUndistort = next
+                                SharedBdstarEvsPipeline.setFisheyeUndistort(next)
+                            }
+                            .padding(horizontal = 15.dp, vertical = 9.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (fisheyeUndistort) "鱼眼矫正" else "原始广角",
+                            color = if (fisheyeUndistort) Color(0xFF1C1C1E) else Color(0xFFF2F2F7),
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
                 }
 
-                // 底部内嵌纯白通透液态玻璃播放控制栏
+                // 底部内嵌 iOS 27 通透播放控制胶囊（大进度条支持驻车精细拖拽 scrubbing）
                 if ((!videoBlockedByDriving || allowUsbAudioOnlyWhileDriving) && activeClip != null) {
-                    val totalSec = activeClip.durationSec.coerceAtLeast(1)
+                    val totalSec = measuredDurationSec.coerceAtLeast(activeClip.durationSec.coerceAtLeast(1))
                     val curSec = (progressFraction * totalSec).toInt().coerceIn(0, totalSec)
 
                     Row(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
-                            .padding(16.dp)
-                            .height(70.dp)
-                            .clip(RoundedCornerShape(35.dp))
-                            .background(Color(0xD9EEF4FC))
-                            .border(1.2.dp, Color(0xCCFFFFFF), RoundedCornerShape(35.dp))
-                            .padding(horizontal = 12.dp),
+                            .padding(14.dp)
+                            .height(66.dp)
+                            .clip(RoundedCornerShape(33.dp))
+                            .background(Color(0xA61C1C1E))
+                            .border(0.8.dp, Color(0x40FFFFFF), RoundedCornerShape(33.dp))
+                            .padding(horizontal = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        // 播放 / 暂停纯白圆钮
                         Box(
                             modifier = Modifier
-                                .size(50.dp)
-                                .shadow(4.dp, CircleShape, ambientColor = Color(0x22000000))
+                                .size(46.dp)
                                 .clip(CircleShape)
                                 .background(Color.White)
                                 .clickable {
-                                    val nextPlay = !isPlaying
-                                    isPlaying = nextPlay
-                                    runCatching {
-                                        val mp = mediaPlayerRef
-                                        if (mp != null) {
-                                            if (nextPlay) mp.start() else mp.pause()
-                                        }
-                                    }
+                                    isPlaying = !isPlaying
                                 },
                             contentAlignment = Alignment.Center,
                         ) {
@@ -383,46 +441,38 @@ fun XingruiDvrVideoCenterPane(
 
                         Text(
                             text = formatMmSs(curSec),
-                            color = Color(0xFF1C1C1E),
-                            fontSize = 19.sp,
+                            color = Color.White,
+                            fontSize = 18.sp,
                             fontWeight = FontWeight.Medium,
                             style = XingruiDesignTokens.TabularTextStyle,
                             maxLines = 1,
                         )
 
-                        // 纯白液面可拖拽进度滑轨
                         PlayerScrubBar(
                             fraction = progressFraction,
                             onSeek = { targetF ->
                                 val f = targetF.coerceIn(0f, 1f)
                                 progressFraction = f
-                                runCatching {
-                                    val mp = mediaPlayerRef
-                                    if (mp != null && activeClip.file != null) {
-                                        val dur = mp.duration.coerceAtLeast(1)
-                                        mp.seekTo((dur * f).toInt())
-                                    }
-                                }
+                                glPlayerViewRef?.seekToFraction(f)
                             },
                             modifier = Modifier.weight(1f),
                         )
 
                         Text(
                             text = formatMmSs(totalSec),
-                            color = Color(0xFF636366),
-                            fontSize = 19.sp,
+                            color = Color(0xFFB8B8BF),
+                            fontSize = 18.sp,
                             fontWeight = FontWeight.Normal,
                             style = XingruiDesignTokens.TabularTextStyle,
                             maxLines = 1,
                         )
 
-                        // 右侧加锁保护圆钮（点击将录像移入/复制到 XingruiLockedEvents）
                         if (selectedCategory != DvrMediaCategory.USB_VIDEO) {
                             Box(
                                 modifier = Modifier
-                                    .size(50.dp)
+                                    .size(46.dp)
                                     .clip(CircleShape)
-                                    .background(if (activeClip.isLocked) Color.White else Color(0x88FFFFFF))
+                                    .background(if (activeClip.isLocked) Color.White else Color(0x33FFFFFF))
                                     .clickable {
                                         val srcFile = activeClip.file
                                         if (srcFile != null) {
@@ -431,13 +481,8 @@ fun XingruiDvrVideoCenterPane(
                                                 refreshNonce += 1
                                             }
                                         } else {
-                                            // 模拟器演示片段状态即时切换
                                             allClips = allClips.map { item ->
-                                                if (item.id == activeClip.id) {
-                                                    item.copy(isLocked = !item.isLocked)
-                                                } else {
-                                                    item
-                                                }
+                                                if (item.id == activeClip.id) item.copy(isLocked = !item.isLocked) else item
                                             }
                                         }
                                     },
@@ -445,7 +490,7 @@ fun XingruiDvrVideoCenterPane(
                             ) {
                                 LockGlyph(
                                     locked = activeClip.isLocked,
-                                    tint = if (activeClip.isLocked) XingruiDesignTokens.AccentWarmOrange else Color(0xFF1C1C1E),
+                                    tint = if (activeClip.isLocked) XingruiDesignTokens.AccentWarmOrange else Color.White,
                                 )
                             }
                         }
@@ -453,13 +498,13 @@ fun XingruiDvrVideoCenterPane(
                 }
             }
 
-            // 右侧大字自然时间片段列表（36% 宽）
+            // 右侧 iOS 27 通透分组时间列表
             Column(
                 modifier = Modifier
                     .weight(0.37f)
                     .fillMaxHeight()
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (filteredClips.isEmpty()) {
                     LiquidBentoTile(
@@ -469,7 +514,7 @@ fun XingruiDvrVideoCenterPane(
                         cornerRadius = 24.dp,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(110.dp),
+                            .height(106.dp),
                     ) { fg, sub ->
                         Column(
                             modifier = Modifier
@@ -480,7 +525,7 @@ fun XingruiDvrVideoCenterPane(
                             Text(
                                 text = "暂无${selectedCategory.label}",
                                 color = fg,
-                                fontSize = 24.sp,
+                                fontSize = 23.sp,
                                 fontWeight = FontWeight.Medium,
                             )
                             Spacer(Modifier.height(4.dp))
@@ -527,7 +572,7 @@ private fun DvrClipListRow(
         cornerRadius = 24.dp,
         modifier = Modifier
             .fillMaxWidth()
-            .height(98.dp),
+            .height(92.dp),
     ) { fg, sub ->
         Row(
             modifier = Modifier
@@ -536,13 +581,12 @@ private fun DvrClipListRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            // 迷你圆角道路光影缩略图
             RoadMiniThumbnail(
                 warmSunset = clip.isLocked,
                 modifier = Modifier
-                    .width(62.dp)
-                    .height(46.dp)
-                    .clip(RoundedCornerShape(11.dp)),
+                    .width(58.dp)
+                    .height(44.dp)
+                    .clip(RoundedCornerShape(10.dp)),
             )
 
             Column(
@@ -552,7 +596,7 @@ private fun DvrClipListRow(
                 Text(
                     text = clip.displayTitle,
                     color = fg,
-                    fontSize = 25.sp,
+                    fontSize = 24.sp,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                     style = XingruiDesignTokens.TabularTextStyle,
                     maxLines = 1,
@@ -570,17 +614,13 @@ private fun DvrClipListRow(
                                 .background(XingruiDesignTokens.AccentWarmOrange),
                         )
                     }
-                    val mins = (clip.durationSec / 60).coerceAtLeast(1)
-                    val subLabel = if (clip.isLocked) {
-                        "已锁定 · ${mins} 分钟"
-                    } else {
-                        "${mins} 分钟"
-                    }
+                    val subLabel = buildClipSubtitle(clip)
                     Text(
                         text = subLabel,
                         color = sub,
                         fontSize = 18.sp,
                         fontWeight = FontWeight.Normal,
+                        style = XingruiDesignTokens.TabularTextStyle,
                         maxLines = 1,
                     )
                 }
@@ -589,131 +629,24 @@ private fun DvrClipListRow(
             if (selected) {
                 PlayingBarsBadge(
                     active = isPlaying,
-                    tint = XingruiDesignTokens.AccentCoolBlue,
+                    tint = tokens.accentBlue,
                 )
             }
         }
     }
 }
 
-@Composable
-private fun RealHardwareVideoTexturePlayer(
-    clip: DvrMediaClipItem,
-    angle: DvrQuadViewAngle,
-    isPlaying: Boolean,
-    onPlayerReady: (MediaPlayer?) -> Unit,
-    onTextureReady: (TextureView?) -> Unit,
-    onCompleted: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val filePath = clip.file?.absolutePath ?: return
-    var playerHolder by remember(filePath) { mutableStateOf<MediaPlayer?>(null) }
-
-    DisposableEffect(filePath) {
-        onDispose {
-            onPlayerReady(null)
-            runCatching {
-                playerHolder?.stop()
-            }
-            runCatching {
-                playerHolder?.release()
-            }
-            playerHolder = null
+private fun buildClipSubtitle(clip: DvrMediaClipItem): String {
+    val timeText = when {
+        clip.durationMeasured && clip.durationSec >= 60 && clip.durationSec % 60 == 0 -> "${clip.durationSec / 60} 分钟"
+        clip.durationMeasured && clip.durationSec > 0 -> formatMmSs(clip.durationSec)
+        clip.category == DvrMediaCategory.USB_VIDEO && clip.file != null -> {
+            val mb = (clip.file.length() / (1024.0 * 1024.0)).coerceAtLeast(0.1)
+            String.format(Locale.US, "%.0f MB", mb)
         }
+        else -> "${(clip.durationSec / 60).coerceAtLeast(1)} 分钟"
     }
-
-    AndroidView(
-        modifier = modifier,
-        factory = { ctx ->
-            TextureView(ctx).apply {
-                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                        applyQuadCameraViewportTransform(this@apply, angle)
-                        openMediaPlayerForSurface(
-                            filePath = filePath,
-                            surface = Surface(st),
-                            autoPlay = isPlaying,
-                            onReady = { mp ->
-                                playerHolder = mp
-                                onPlayerReady(mp)
-                            },
-                            onDone = onCompleted,
-                        )
-                    }
-
-                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
-                        applyQuadCameraViewportTransform(this@apply, angle)
-                    }
-
-                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                        onPlayerReady(null)
-                        runCatching { playerHolder?.release() }
-                        playerHolder = null
-                        return true
-                    }
-
-                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
-                }
-                onTextureReady(this)
-            }
-        },
-        update = { tv ->
-            applyQuadCameraViewportTransform(tv, angle)
-        },
-    )
-}
-
-private fun openMediaPlayerForSurface(
-    filePath: String,
-    surface: Surface,
-    autoPlay: Boolean,
-    onReady: (MediaPlayer) -> Unit,
-    onDone: () -> Unit,
-) {
-    runCatching {
-        val mp = MediaPlayer()
-        mp.setDataSource(filePath)
-        mp.setSurface(surface)
-        mp.setOnPreparedListener { prepared ->
-            onReady(prepared)
-            if (autoPlay) prepared.start()
-        }
-        mp.setOnCompletionListener { onDone() }
-        mp.prepareAsync()
-    }.onFailure {
-        runCatching { surface.release() }
-    }
-}
-
-/**
- * 零拷贝 GPU 合成矩阵变换：对 `1920×800` 2×2 田字格记录仪视频实时放大裁剪任意单路象限。
- */
-private fun applyQuadCameraViewportTransform(
-    textureView: TextureView,
-    angle: DvrQuadViewAngle,
-) {
-    val w = textureView.width.toFloat()
-    val h = textureView.height.toFloat()
-    if (w <= 1f || h <= 1f) return
-    val m = Matrix()
-    when (angle) {
-        DvrQuadViewAngle.QUAD -> {
-            m.reset()
-        }
-        DvrQuadViewAngle.FRONT -> {
-            m.setScale(2f, 2f, 0f, 0f)
-        }
-        DvrQuadViewAngle.REAR -> {
-            m.setScale(2f, 2f, w, 0f)
-        }
-        DvrQuadViewAngle.LEFT -> {
-            m.setScale(2f, 2f, 0f, h)
-        }
-        DvrQuadViewAngle.RIGHT -> {
-            m.setScale(2f, 2f, w, h)
-        }
-    }
-    textureView.setTransform(m)
+    return if (clip.isLocked) "已锁定 · $timeText" else timeText
 }
 
 @Composable
@@ -725,7 +658,7 @@ private fun PlayerScrubBar(
     val safe = fraction.coerceIn(0f, 1f)
     Box(
         modifier = modifier
-            .height(28.dp)
+            .height(30.dp)
             .pointerInput(Unit) {
                 detectHorizontalDragGestures { change, _ ->
                     change.consume()
@@ -744,9 +677,9 @@ private fun PlayerScrubBar(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(8.dp)
+                .height(9.dp)
                 .clip(RoundedCornerShape(99.dp))
-                .background(Color(0x381C1C1E)),
+                .background(Color(0x40FFFFFF)),
         ) {
             Box(
                 modifier = Modifier
@@ -769,7 +702,7 @@ private fun DrivingVideoSafetyGateOverlay(
             .fillMaxSize()
             .background(
                 Brush.verticalGradient(
-                    listOf(Color(0xFF1F2B3E), Color(0xFF151E2C)),
+                    listOf(Color(0xFF1E2026), Color(0xFF141519)),
                 ),
             )
             .padding(36.dp),
@@ -783,7 +716,7 @@ private fun DrivingVideoSafetyGateOverlay(
                 "行车安全保护中"
             },
             color = Color.White,
-            fontSize = 30.sp,
+            fontSize = 29.sp,
             fontWeight = FontWeight.SemiBold,
         )
         Spacer(Modifier.height(10.dp))
@@ -793,8 +726,8 @@ private fun DrivingVideoSafetyGateOverlay(
             } else {
                 "挂 P 档驻车后即可在大屏查看记录仪录像回放"
             },
-            color = Color(0xFFB8C4D8),
-            fontSize = 21.sp,
+            color = Color(0xFFB0B3BC),
+            fontSize = 20.sp,
             fontWeight = FontWeight.Normal,
         )
     }
@@ -807,7 +740,7 @@ private fun EmptyDvrStorageGuideOverlay(category: DvrMediaCategory) {
             .fillMaxSize()
             .background(
                 Brush.verticalGradient(
-                    listOf(Color(0xFF24344D), Color(0xFF182334)),
+                    listOf(Color(0xFF202229), Color(0xFF15161B)),
                 ),
             )
             .padding(36.dp),
@@ -821,7 +754,7 @@ private fun EmptyDvrStorageGuideOverlay(category: DvrMediaCategory) {
                 DvrMediaCategory.USB_VIDEO -> "U 盘未发现可播放的 MP4 视频"
             },
             color = Color.White,
-            fontSize = 28.sp,
+            fontSize = 27.sp,
             fontWeight = FontWeight.SemiBold,
         )
         Spacer(Modifier.height(10.dp))
@@ -831,140 +764,112 @@ private fun EmptyDvrStorageGuideOverlay(category: DvrMediaCategory) {
                 DvrMediaCategory.LOCKED_INCIDENT -> "急刹碰撞或手动点锁图标的录像将永久保存在此"
                 DvrMediaCategory.USB_VIDEO -> "将 MP4 视频放入 U 盘根目录或 Video 文件夹即可驻车播放"
             },
-            color = Color(0xFFC2CEE0),
-            fontSize = 20.sp,
+            color = Color(0xFFB0B3BC),
+            fontSize = 19.sp,
             fontWeight = FontWeight.Normal,
         )
     }
 }
 
-/**
- * 1:1 复刻图 04 的白天城市林荫大道前视宽幅光影画面（供桌面模拟器联调验收）。
- */
 @Composable
 private fun DaylightUrbanAvenueSceneCanvas(
     angle: DvrQuadViewAngle,
+    undistort: Boolean,
     modifier: Modifier = Modifier,
 ) {
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
-        val horizonY = h * 0.54f
-
-        // 晴空天际渐变
-        drawRect(
-            brush = Brush.verticalGradient(
-                colors = listOf(
-                    Color(0xFF4F8ED6),
-                    Color(0xFF83B8EB),
-                    Color(0xFFC7E0F6),
-                    Color(0xFFEAF1F8),
-                ),
-                startY = 0f,
-                endY = horizonY,
-            ),
-            size = Size(w, horizonY),
-        )
-
-        // 右上柔和午后阳光散射
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(Color(0xCCFFFDF6), Color(0x33FFF3D8), Color.Transparent),
-                center = Offset(w * 0.78f, h * 0.24f),
-                radius = w * 0.42f,
-            ),
-            radius = w * 0.42f,
-            center = Offset(w * 0.78f, h * 0.24f),
-        )
-
-        // 远方城市天际建筑轮廓
-        val buildings = listOf(
-            Triple(0.36f, 0.34f, 0.055f),
-            Triple(0.43f, 0.29f, 0.065f),
-            Triple(0.51f, 0.37f, 0.048f),
-            Triple(0.57f, 0.27f, 0.070f),
-            Triple(0.65f, 0.33f, 0.058f),
-        )
-        buildings.forEach { (xRatio, topRatio, wRatio) ->
-            drawRect(
-                color = Color(0x88CFDFF0),
-                topLeft = Offset(w * xRatio, h * topRatio),
-                size = Size(w * wRatio, horizonY - h * topRatio),
+        if (angle == DvrQuadViewAngle.QUAD) {
+            val hw = w * 0.5f
+            val hh = h * 0.5f
+            val cells = listOf(
+                Offset(0f, 0f) to "前视",
+                Offset(hw, 0f) to "后视",
+                Offset(0f, hh) to "左盲区",
+                Offset(hw, hh) to "右盲区",
+            )
+            cells.forEach { (origin, _) ->
+                drawSingleDemoRoad(origin.x, origin.y, hw, hh, showCar = origin.y == 0f, undistort = undistort)
+            }
+            drawLine(Color(0x55FFFFFF), Offset(hw, 0f), Offset(hw, h), strokeWidth = 1.5f)
+            drawLine(Color(0x55FFFFFF), Offset(0f, hh), Offset(w, hh), strokeWidth = 1.5f)
+        } else {
+            drawSingleDemoRoad(
+                ox = 0f,
+                oy = 0f,
+                w = w,
+                h = h,
+                showCar = angle != DvrQuadViewAngle.LEFT && angle != DvrQuadViewAngle.RIGHT,
+                undistort = undistort,
             )
         }
+    }
+}
 
-        // 两侧自然林荫绿地与柏油宽幅大道
-        drawRect(
-            color = Color(0xFF2F4F3A),
-            topLeft = Offset(0f, horizonY),
-            size = Size(w, h - horizonY),
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawSingleDemoRoad(
+    ox: Float,
+    oy: Float,
+    w: Float,
+    h: Float,
+    showCar: Boolean,
+    undistort: Boolean,
+) {
+    val horizonY = oy + h * 0.52f
+    drawRect(
+        brush = Brush.verticalGradient(
+            colors = listOf(Color(0xFF4C86C9), Color(0xFF88B8E6), Color(0xFFDCEBF7)),
+            startY = oy,
+            endY = horizonY,
+        ),
+        topLeft = Offset(ox, oy),
+        size = Size(w, horizonY - oy),
+    )
+    drawRect(
+        color = Color(0xFF33523D),
+        topLeft = Offset(ox, horizonY),
+        size = Size(w, oy + h - horizonY),
+    )
+    val roadPath = Path().apply {
+        moveTo(ox + w * 0.45f, horizonY)
+        lineTo(ox + w * 0.55f, horizonY)
+        lineTo(ox + w * 0.96f, oy + h)
+        lineTo(ox + w * 0.04f, oy + h)
+        close()
+    }
+    drawPath(
+        path = roadPath,
+        brush = Brush.verticalGradient(
+            colors = listOf(Color(0xFF75808E), Color(0xFF424A55), Color(0xFF282E36)),
+            startY = horizonY,
+            endY = oy + h,
+        ),
+    )
+    if (undistort) {
+        drawLine(Color(0xFFE5B842), Offset(ox + w * 0.484f, horizonY), Offset(ox + w * 0.15f, oy + h), strokeWidth = 3.5f)
+        drawLine(Color(0xCCFFFFFF), Offset(ox + w * 0.540f, horizonY), Offset(ox + w * 0.87f, oy + h), strokeWidth = 3.5f)
+    } else {
+        val curved = Path().apply {
+            moveTo(ox + w * 0.484f, horizonY)
+            quadraticBezierTo(ox + w * 0.24f, oy + h * 0.72f, ox + w * 0.12f, oy + h)
+        }
+        drawPath(curved, Color(0xFFE5B842), style = Stroke(width = 3.5f))
+    }
+    if (showCar) {
+        val carCx = ox + w * 0.54f
+        val carY = oy + h * 0.66f
+        drawRoundRect(
+            color = Color(0xFFE8EEF5),
+            topLeft = Offset(carCx - w * 0.062f, carY + h * 0.025f),
+            size = Size(w * 0.124f, h * 0.056f),
+            cornerRadius = CornerRadius(12f, 12f),
         )
-
-        val roadPath = Path().apply {
-            moveTo(w * 0.45f, horizonY)
-            lineTo(w * 0.55f, horizonY)
-            lineTo(w * 0.96f, h)
-            lineTo(w * 0.04f, h)
-            close()
-        }
-        drawPath(
-            path = roadPath,
-            brush = Brush.verticalGradient(
-                colors = listOf(Color(0xFF7D8997), Color(0xFF47515D), Color(0xFF2A313B)),
-                startY = horizonY,
-                endY = h,
-            ),
+        drawRoundRect(
+            color = Color(0xFF334155),
+            topLeft = Offset(carCx - w * 0.046f, carY),
+            size = Size(w * 0.092f, h * 0.034f),
+            cornerRadius = CornerRadius(10f, 10f),
         )
-
-        // 两侧林荫树冠层次
-        drawCircle(Color(0xFF3A6444), radius = w * 0.22f, center = Offset(w * 0.06f, h * 0.42f))
-        drawCircle(Color(0xFF497853), radius = w * 0.16f, center = Offset(w * 0.18f, h * 0.49f))
-        drawCircle(Color(0xFF3A6444), radius = w * 0.23f, center = Offset(w * 0.94f, h * 0.41f))
-        drawCircle(Color(0xFF4D7D57), radius = w * 0.16f, center = Offset(w * 0.82f, h * 0.49f))
-
-        // 车道标线（左侧双黄线 + 中间白色虚线 + 右侧边线）
-        drawLine(Color(0xFFE5B842), Offset(w * 0.482f, horizonY), Offset(w * 0.14f, h), strokeWidth = 4f)
-        drawLine(Color(0xFFE5B842), Offset(w * 0.488f, horizonY), Offset(w * 0.165f, h), strokeWidth = 4f)
-        drawLine(Color(0xCCFFFFFF), Offset(w * 0.542f, horizonY), Offset(w * 0.88f, h), strokeWidth = 4f)
-        for (seg in 0..3) {
-            val t0 = 0.12f + seg * 0.22f
-            val t1 = t0 + 0.12f
-            val y0 = horizonY + (h - horizonY) * t0
-            val y1 = horizonY + (h - horizonY) * t1
-            val x0 = w * (0.515f + 0.04f * t0)
-            val x1 = w * (0.515f + 0.04f * t1)
-            drawLine(Color(0xDDFFFFFF), Offset(x0, y0), Offset(x1, y1), strokeWidth = 5f, cap = StrokeCap.Round)
-        }
-
-        // 前方银白色轿车立体剪影
-        if (angle != DvrQuadViewAngle.LEFT && angle != DvrQuadViewAngle.RIGHT) {
-            val carCx = w * 0.55f
-            val carY = h * 0.67f
-            drawRoundRect(
-                color = Color(0x55000000),
-                topLeft = Offset(carCx - w * 0.068f, carY + h * 0.082f),
-                size = Size(w * 0.136f, h * 0.024f),
-                cornerRadius = CornerRadius(12f, 12f),
-            )
-            drawRoundRect(
-                color = Color(0xFFE8EEF5),
-                topLeft = Offset(carCx - w * 0.064f, carY + h * 0.026f),
-                size = Size(w * 0.128f, h * 0.058f),
-                cornerRadius = CornerRadius(14f, 14f),
-            )
-            drawRoundRect(
-                color = Color(0xFF334155),
-                topLeft = Offset(carCx - w * 0.048f, carY),
-                size = Size(w * 0.096f, h * 0.036f),
-                cornerRadius = CornerRadius(12f, 12f),
-            )
-            drawRoundRect(
-                color = Color(0xFFEF4444),
-                topLeft = Offset(carCx - w * 0.056f, carY + h * 0.040f),
-                size = Size(w * 0.112f, h * 0.009f),
-                cornerRadius = CornerRadius(4f, 4f),
-            )
-        }
     }
 }
 
@@ -979,9 +884,9 @@ private fun RoadMiniThumbnail(
         drawRect(
             brush = Brush.verticalGradient(
                 colors = if (warmSunset) {
-                    listOf(Color(0xFF6E92C4), Color(0xFFF3C59B))
+                    listOf(Color(0xFF6E8DB8), Color(0xFFEBBF98))
                 } else {
-                    listOf(Color(0xFF5D9CE3), Color(0xFFBFE0F8))
+                    listOf(Color(0xFF5D94D4), Color(0xFFC2DCF2))
                 },
                 startY = 0f,
                 endY = h * 0.55f,
@@ -989,7 +894,7 @@ private fun RoadMiniThumbnail(
             size = Size(w, h * 0.55f),
         )
         drawRect(
-            color = Color(0xFF3B6647),
+            color = Color(0xFF3B6146),
             topLeft = Offset(0f, h * 0.55f),
             size = Size(w, h * 0.45f),
         )
@@ -1000,14 +905,14 @@ private fun RoadMiniThumbnail(
             lineTo(w * 0.08f, h)
             close()
         }
-        drawPath(road, Color(0xFF475260))
+        drawPath(road, Color(0xFF454E5B))
         drawLine(Color.White, Offset(w * 0.5f, h * 0.62f), Offset(w * 0.5f, h * 0.92f), strokeWidth = 2f)
     }
 }
 
 @Composable
 private fun PlayPauseGlyph(isPlaying: Boolean, tint: Color) {
-    Canvas(modifier = Modifier.size(20.dp)) {
+    Canvas(modifier = Modifier.size(19.dp)) {
         val s = size.minDimension
         if (isPlaying) {
             val barW = s * 0.22f
@@ -1027,7 +932,7 @@ private fun PlayPauseGlyph(isPlaying: Boolean, tint: Color) {
 
 @Composable
 private fun LockGlyph(locked: Boolean, tint: Color) {
-    Canvas(modifier = Modifier.size(22.dp)) {
+    Canvas(modifier = Modifier.size(21.dp)) {
         val s = size.minDimension
         val stroke = (s * 0.10f).coerceAtLeast(2f)
         drawRoundRect(
@@ -1051,7 +956,7 @@ private fun LockGlyph(locked: Boolean, tint: Color) {
 
 @Composable
 private fun QrMiniBadgeIcon(tint: Color) {
-    Canvas(modifier = Modifier.size(22.dp)) {
+    Canvas(modifier = Modifier.size(21.dp)) {
         val s = size.minDimension
         val cell = s * 0.38f
         val r = CornerRadius(cell * 0.25f, cell * 0.25f)
@@ -1065,7 +970,7 @@ private fun QrMiniBadgeIcon(tint: Color) {
 
 @Composable
 private fun PlayingBarsBadge(active: Boolean, tint: Color) {
-    Canvas(modifier = Modifier.size(22.dp)) {
+    Canvas(modifier = Modifier.size(21.dp)) {
         val w = size.width
         val h = size.height
         val barW = w * 0.18f
@@ -1088,43 +993,6 @@ private fun formatMmSs(totalSec: Int): String {
     return String.format(Locale.US, "%02d:%02d", m, s)
 }
 
-private fun formatNaturalClipTitle(file: File, category: DvrMediaCategory): String {
-    if (category == DvrMediaCategory.USB_VIDEO) {
-        return file.nameWithoutExtension.take(22).ifBlank { "车载视频" }
-    }
-    val ts = parseTimestampFromDvrName(file.name) ?: file.lastModified()
-    val cal = Calendar.getInstance().apply { timeInMillis = ts }
-    val nowCal = Calendar.getInstance()
-    val timePart = SimpleDateFormat("HH:mm", Locale.CHINA).format(Date(ts))
-    return when {
-        DateUtils.isToday(ts) -> "今天 $timePart"
-        cal.get(Calendar.YEAR) == nowCal.get(Calendar.YEAR) &&
-            cal.get(Calendar.DAY_OF_YEAR) == nowCal.get(Calendar.DAY_OF_YEAR) - 1 -> "昨天 $timePart"
-        else -> SimpleDateFormat("MM月dd日 HH:mm", Locale.CHINA).format(Date(ts))
-    }
-}
-
-private fun parseTimestampFromDvrName(name: String): Long? {
-    val regex = Regex("(\\d{8})_(\\d{6})")
-    val m = regex.find(name) ?: return null
-    return runCatching {
-        SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).parse("${m.groupValues[1]}_${m.groupValues[2]}")?.time
-    }.getOrNull()
-}
-
-private fun probeClipDurationSeconds(file: File): Int {
-    val retriever = MediaMetadataRetriever()
-    return try {
-        retriever.setDataSource(file.absolutePath)
-        val ms = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 60_000L
-        ((ms + 500L) / 1000L).toInt().coerceAtLeast(1)
-    } catch (_: Throwable) {
-        60
-    } finally {
-        runCatching { retriever.release() }
-    }
-}
-
 private fun toggleClipLockOnDisk(file: File, currentlyLocked: Boolean) {
     runCatching {
         val parent = file.parentFile ?: return
@@ -1135,7 +1003,6 @@ private fun toggleClipLockOnDisk(file: File, currentlyLocked: Boolean) {
                 file.copyTo(dest, overwrite = false)
             }
         } else if (parent.name == AutoIncidentLocker.LOCKED_DIR_NAME) {
-            // 仅移除 XingruiLockedEvents 锁定副本（原循环切片不受影响；若无原片则移回上级循环目录）
             val upper = parent.parentFile
             if (upper != null && upper.canWrite()) {
                 val backFile = File(upper, file.name)
@@ -1147,115 +1014,4 @@ private fun toggleClipLockOnDisk(file: File, currentlyLocked: Boolean) {
             }
         }
     }
-}
-
-private fun loadLocalDvrAndUsbClips(
-    context: Context,
-    isEmulatorDemo: Boolean,
-): List<DvrMediaClipItem> {
-    val result = mutableListOf<DvrMediaClipItem>()
-    val resolution = runCatching { DvrStorageResolver.resolveAsyncSafe(context) }.getOrNull()
-    val dvrRoot = SharedBdstarEvsPipeline.resolveWritableExternalUsbDvrDir(context)
-        ?: resolution?.preferredRoot
-
-    // 1) 扫描循环录像与 XingruiLockedEvents 紧急锁定录像
-    if (dvrRoot != null && dvrRoot.exists() && dvrRoot.canRead()) {
-        dvrRoot.listFiles()
-            ?.filter {
-                it.isFile &&
-                    !it.name.startsWith(".") &&
-                    (it.name.endsWith(".mp4", true) || it.name.endsWith(".ts", true))
-            }
-            ?.sortedByDescending { it.lastModified() }
-            ?.take(40)
-            ?.forEach { f ->
-                val lockedByName = f.name.contains("lock", true) || f.name.contains("event", true)
-                val cat = if (lockedByName) DvrMediaCategory.LOCKED_INCIDENT else DvrMediaCategory.LOOP_DVR
-                result += DvrMediaClipItem(
-                    id = f.absolutePath,
-                    file = f,
-                    category = cat,
-                    displayTitle = formatNaturalClipTitle(f, cat),
-                    durationSec = probeClipDurationSeconds(f),
-                    isLocked = lockedByName,
-                    modifiedMs = f.lastModified(),
-                    isQuadDvrClip = true,
-                )
-            }
-
-        val lockedDir = File(dvrRoot, AutoIncidentLocker.LOCKED_DIR_NAME)
-        if (lockedDir.exists() && lockedDir.canRead()) {
-            lockedDir.listFiles()
-                ?.flatMap { node ->
-                    if (node.isDirectory) node.listFiles()?.toList().orEmpty() else listOf(node)
-                }
-                ?.filter {
-                    it.isFile &&
-                        !it.name.startsWith(".") &&
-                        (it.name.endsWith(".mp4", true) || it.name.endsWith(".ts", true))
-                }
-                ?.sortedByDescending { it.lastModified() }
-                ?.take(30)
-                ?.forEach { f ->
-                    result += DvrMediaClipItem(
-                        id = f.absolutePath,
-                        file = f,
-                        category = DvrMediaCategory.LOCKED_INCIDENT,
-                        displayTitle = formatNaturalClipTitle(f, DvrMediaCategory.LOCKED_INCIDENT),
-                        durationSec = probeClipDurationSeconds(f),
-                        isLocked = true,
-                        modifiedMs = f.lastModified(),
-                        isQuadDvrClip = true,
-                    )
-                }
-        }
-    }
-
-    // 2) 扫描外置 U 盘上的影视 / 普通 MP4 视频（排除 XingruiDVR 记录仪目录）
-    val usbRoots = VehicleProbeExporter.detectReadableUsbDirs(context)
-    for (usb in usbRoots) {
-        val videoDirs = listOf(usb, File(usb, "Video"), File(usb, "Movies"))
-        for (vDir in videoDirs) {
-            if (!vDir.exists() || !vDir.isDirectory || !vDir.canRead()) continue
-            vDir.listFiles()
-                ?.filter {
-                    it.isFile &&
-                        !it.name.startsWith(".") &&
-                        !it.name.startsWith("dvr_", true) &&
-                        it.name.endsWith(".mp4", true)
-                }
-                ?.sortedByDescending { it.lastModified() }
-                ?.take(25)
-                ?.forEach { f ->
-                    if (result.none { it.id == f.absolutePath }) {
-                        result += DvrMediaClipItem(
-                            id = f.absolutePath,
-                            file = f,
-                            category = DvrMediaCategory.USB_VIDEO,
-                            displayTitle = formatNaturalClipTitle(f, DvrMediaCategory.USB_VIDEO),
-                            durationSec = probeClipDurationSeconds(f),
-                            isLocked = false,
-                            modifiedMs = f.lastModified(),
-                            isQuadDvrClip = false,
-                        )
-                    }
-                }
-        }
-    }
-
-    // 3) 桌面模拟器联调验收态（无外置盘真录像时展示图 04 同款清爽时间列表供交互验证）
-    if (result.isEmpty() && isEmulatorDemo) {
-        val now = System.currentTimeMillis()
-        result += listOf(
-            DvrMediaClipItem("demo-1", null, DvrMediaCategory.LOOP_DVR, "今天 18:42", 180, false, now, true),
-            DvrMediaClipItem("demo-2", null, DvrMediaCategory.LOOP_DVR, "今天 18:39", 60, true, now - 180_000L, true),
-            DvrMediaClipItem("demo-3", null, DvrMediaCategory.LOOP_DVR, "今天 18:36", 180, false, now - 360_000L, true),
-            DvrMediaClipItem("demo-4", null, DvrMediaCategory.LOOP_DVR, "今天 18:33", 180, false, now - 540_000L, true),
-            DvrMediaClipItem("demo-5", null, DvrMediaCategory.LOOP_DVR, "今天 18:30", 180, false, now - 720_000L, true),
-            DvrMediaClipItem("demo-lock-1", null, DvrMediaCategory.LOCKED_INCIDENT, "今天 18:39", 60, true, now - 180_000L, true),
-            DvrMediaClipItem("demo-usb-1", null, DvrMediaCategory.USB_VIDEO, "环海公路旅拍记录", 240, false, now - 900_000L, false),
-        )
-    }
-
-    return result
 }

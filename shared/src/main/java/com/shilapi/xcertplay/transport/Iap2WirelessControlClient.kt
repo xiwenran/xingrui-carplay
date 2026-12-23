@@ -55,7 +55,7 @@ class Iap2WirelessControlClient(
         } else {
             deadlineAfter(bringUpTimeoutMillis)
         }
-        Iap2IdentificationClient(session).identify(
+        val acceptedIdentification = Iap2IdentificationClient(session).identify(
             controlIdentification,
             requireRemaining(bringUpDeadlineNanos),
         )
@@ -66,7 +66,9 @@ class Iap2WirelessControlClient(
         stage = Iap2WirelessControlStage.AUTHENTICATED
         onProgress("iap2 authentication accepted")
 
-        for (subscription in Iap2WiredControlClient.subscriptions()) {
+        val rgCompId = acceptedIdentification.routeGuidanceComponentId
+            .takeIf { acceptedIdentification.routeGuidanceDisplayEnabled }
+        for (subscription in Iap2WiredControlClient.subscriptions(rgCompId)) {
             sendDuringBringUp(subscription, bringUpDeadlineNanos)
         }
         stage = Iap2WirelessControlStage.SUBSCRIBED

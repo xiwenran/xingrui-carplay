@@ -275,7 +275,7 @@ object Iap2ControlMessages {
         optionalVoid(5, maxNonSiphoningCurrentExceeded)
     }
 
-    fun subscriptions(): List<Iap2Frame> = listOf(
+    fun subscriptions(routeGuidanceComponentId: Int? = null): List<Iap2Frame> = listOf(
         Iap2Messages.build(Iap2Endpoints.START_NOW_PLAYING_UPDATES) {
             group(0) {
                 listOf(1, 4, 6, 12, 26).forEach(::void)
@@ -284,7 +284,14 @@ object Iap2ControlMessages {
                 listOf(0, 1, 2, 3, 7).forEach(::void)
             }
         },
-        Iap2Messages.build(Iap2Endpoints.START_ROUTE_GUIDANCE_UPDATES) {},
+        Iap2Messages.build(Iap2Endpoints.START_ROUTE_GUIDANCE_UPDATES) {
+            if (routeGuidanceComponentId != null) {
+                u16(0, routeGuidanceComponentId)
+                void(1) // ShowSourceName
+                void(2) // ShowSourceSupportsRouteGuidance
+                void(3) // SupportsExitInfo
+            }
+        },
         Iap2Messages.build(Iap2Endpoints.START_POWER_UPDATES) {
             void(4)
             void(5)

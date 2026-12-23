@@ -110,6 +110,8 @@ class ClusterMapPresentationController(
     private var userDismissedDuringCurrentNav = false
 
     val isProjectionOpen: Boolean get() = synchronized(lock) { activePresentation != null }
+    val isProjectionRequestedOrOpen: Boolean
+        get() = synchronized(lock) { activePresentation != null || projectionRequested }
     val currentDisplayMetrics: ClusterDisplayMetrics? get() = synchronized(lock) { activeMetrics }
 
     /**
@@ -192,9 +194,24 @@ class ClusterMapPresentationController(
         )
     }
 
-    /** 基于当前探测到的仪表真实尺寸构建 AirPlay 副屏配置（SCREEN_TYPE_ALT = 111, 30fps）。 */
-    fun buildAirPlayClusterConfig(): AirPlayDisplayConfig? =
-        resolveDashboardDisplay()?.toAirPlayDisplayConfig()
+    /**
+     * 基于当前探测到的仪表真实尺寸构建 AirPlay 副屏配置（SCREEN_TYPE_ALT = 111, 30fps）：
+     * - 25 款星瑞实车冷启动未点亮 DimSwitch 前 DisplayManager 尚未挂载 "DashboardMapDisplay"；
+     * - 因此当 autoOpenOnNavigation 启用且 dimBridge.isAvailable 为 true 时，固定预声明 1920x720@30fps 副屏，
+     *   确保 AirPlay 握手阶段成功协商 altScreen + uiContext，开始导航或三指飞屏时立即可出流。
+     */
+    fun buildAirPlayClusterConfig(): AirPlayDisplayConfig? {
+        resolveDashboardDisplay()?.let { return it.toAirPlayDisplayConfig() }
+        val enabled = synchronized(lock) { autoOpenOnNavigation }
+        if (!enabled || !dimBridge.isAvailable) return null
+        return AirPlayDisplayConfig(
+            widthPixels = FALLBACK_CLUSTER_WIDTH_PX,
+            heightPixels = FALLBACK_CLUSTER_HEIGHT_PX,
+            fps = CLUSTER_FPS,
+            primaryInputDevice = 0,
+            initialUrl = AirPlayInfoPlist.DEFAULT_CLUSTER_INITIAL_URL,
+        )
+    }
 
     /**
      * 打开正前方 10.2 寸液晶仪表飞屏：

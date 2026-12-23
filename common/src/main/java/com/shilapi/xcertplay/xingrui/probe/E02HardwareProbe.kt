@@ -9,6 +9,7 @@ import android.hardware.camera2.CameraManager
 import android.hardware.display.DisplayManager
 import android.os.Environment
 import android.view.Display
+import com.shilapi.xcertplay.vehicle.profile.PropertyKey
 import com.shilapi.xcertplay.xingrui.core.LogSanitizer
 import com.shilapi.xcertplay.xingrui.vhal.SignalRegistry
 import java.io.File
@@ -587,7 +588,8 @@ object E02HardwareProbe {
             cls.fields.forEach { field ->
                 if (field.type == Int::class.javaPrimitiveType && Modifier.isStatic(field.modifiers)) {
                     val nameUpper = field.name.uppercase(Locale.US)
-                    if (ADAPT_FOCUS_KEYWORDS.any { it in nameUpper }) {
+                    // IDriveMode 接口下全部静态常量无条件纳入（防止 DM_FUNC_* 等缩写被漏筛）
+                    if (shortCls == "IDriveMode" || ADAPT_FOCUS_KEYWORDS.any { it in nameUpper }) {
                         val id = runCatching { field.getInt(null) }.getOrNull() ?: return@forEach
                         discovered.getOrPut(id) { mutableListOf() }.add("$shortCls.${field.name}")
                     }
@@ -703,6 +705,62 @@ object E02HardwareProbe {
             intNoArea != null -> "int=$intNoArea"
             else -> null
         }
+    }
+
+    /**
+     * 供 4 档自由顺序按键快照标定调用的亿咖通 AdaptAPI 驾驶模式只读快采：
+     * 无条件覆盖 IDriveMode 全部静态常量及 IVehicle 中含 DRIVE / MODE / DM_ 的函数，与 VHAL 同帧对比。
+     */
+    fun sampleAdaptDriveModeSnapshotReadOnly(
+        context: Context,
+    ): Map<PropertyKey, DriveModeCaptureSession.ExtraSample> {
+        val out = LinkedHashMap<PropertyKey, DriveModeCaptureSession.ExtraSample>()
+        val carClass = runCatching { Class.forName(ObfuscatedVault.ecarxCarClass) }.getOrNull() ?: return out
+        val carInstance = runCatching {
+            carClass.getMethod("create", Context::class.java).invoke(null, context.applicationContext)
+        }.getOrNull() ?: return out
+
+        try {
+            connectAdaptApiIfSupported(carInstance, timeoutMs = 1_200L)
+            val carFunc = invokeFirstNoArg(carInstance, listOf("getICarFunction", "getCarFunction")) ?: return out
+            val targetIfaces = listOf(
+                ObfuscatedVault.ecarxApi("car.vehicle.IDriveMode"),
+                ObfuscatedVault.ecarxApi("car.vehicle.IVehicle"),
+            )
+            val candidateIds = LinkedHashMap<Int, MutableList<String>>()
+            for (ifaceName in targetIfaces) {
+                val cls = runCatching { Class.forName(ifaceName) }.getOrNull() ?: continue
+                val shortCls = ifaceName.substringAfterLast('.')
+                cls.fields.forEach { field ->
+                    if (field.type == Int::class.javaPrimitiveType && Modifier.isStatic(field.modifiers)) {
+                        val upper = field.name.uppercase(Locale.US)
+                        if (shortCls == "IDriveMode" || "DRIVE" in upper || "MODE" in upper || upper.startsWith("DM_")) {
+                            val id = runCatching { field.getInt(null) }.getOrNull() ?: return@forEach
+                            candidateIds.getOrPut(id) { mutableListOf() }.add("$shortCls.${field.name}")
+                        }
+                    }
+                }
+            }
+            for ((funcId, names) in candidateIds) {
+                for (area in listOf(0, 1)) {
+                    val v = readAdaptFunction(carFunc, funcId, area)
+                    if (v != null && !v.contains("-2147483648")) {
+                        val pseudoKey = PropertyKey(
+                            propertyId = funcId,
+                            areaId = DriveModeCaptureSession.ADAPT_PSEUDO_AREA_MASK or area,
+                        )
+                        out[pseudoKey] = DriveModeCaptureSession.ExtraSample(
+                            formattedValue = v,
+                            access = 3,
+                            names = names.distinct(),
+                        )
+                    }
+                }
+            }
+        } finally {
+            runCatching { carInstance.javaClass.getMethod("disconnect").invoke(carInstance) }
+        }
+        return out
     }
 
     /** 6) 内置 DCIM 与常见行车记录仪存储目录只读权限探测 */

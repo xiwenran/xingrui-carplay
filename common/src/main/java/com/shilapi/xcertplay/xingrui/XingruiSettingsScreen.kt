@@ -24,10 +24,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -67,6 +64,7 @@ import com.shilapi.xcertplay.xingrui.probe.LiveVehicleSignalsSnapshot
 import com.shilapi.xcertplay.xingrui.update.LanApkInstaller
 import com.shilapi.xcertplay.xingrui.update.LanApkPushServer
 import com.shilapi.xcertplay.xingrui.update.UsbSelfUpdateHelper
+import com.shilapi.xcertplay.xingrui.vhal.XingruiVehicleActuator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -124,6 +122,8 @@ data class XingruiSettingsState(
     val liveSignals: LiveVehicleSignalsSnapshot,
     val driveModeCaptureStatus: String,
     val driveModeSnapshotCount: Int,
+    val capturedDriveModeLabels: List<String> = emptyList(),
+    val capturingDriveModeLabel: String? = null,
     val burstCaptureRunning: Boolean = false,
     val burstCaptureStatus: String = "未抓取",
     val latestCapturedKeyText: String,
@@ -181,6 +181,7 @@ data class XingruiSettingsActions(
     val onToggleAutoBrightness: (Boolean) -> Unit = {},
     val onSetScreenBrightnessPercent: (Int) -> Unit = {},
     val onCyclePreferredDriveMode: () -> Unit = {},
+    val onSelectPreferredDriveMode: (XingruiVehicleActuator.DriveMode) -> Unit = {},
     val onToggleAutoSeatComfort: (Boolean) -> Unit = {},
     val onToggleAutoRecircStrategy: (Boolean) -> Unit = {},
     val onToggleNightEyeShield: (Boolean) -> Unit = {},
@@ -205,13 +206,13 @@ data class XingruiSettingsActions(
     val onStartParkingGuideQr: () -> Unit = {},
     val onStopParkingGuideQr: () -> Unit = {},
     val onCalibrateRefuel: (Double) -> Unit = {},
-    val onRecordMaintenanceDone: () -> Unit = {},
     val onSelectPairedPhone: (PairedIphoneRegistry.PairedIphoneItem) -> Unit = {},
     val onClusterMapEnabledChange: (Boolean) -> Unit = {},
     val onTurnBlindSpotChange: (Boolean) -> Unit = {},
     val onSetBoomBandOffset: (bandIndex: Int, offsetDb: Float) -> Unit = { _, _ -> },
     val onResetBoomBandOffsets: () -> Unit = {},
     val onToggleUsbDvrAutoRecord: (Boolean) -> Unit = {},
+    val onToggleParkSummaryEnabled: (Boolean) -> Unit = {},
     val onSetSeatPresetLinkTempEnabled: (Boolean) -> Unit = {},
     val onStepDefaultSeatVentLevel: (Int) -> Unit = {},
     val onStepDefaultSeatVentTemp: (Float) -> Unit = {},
@@ -461,152 +462,149 @@ fun XingruiSettingsScreen(
             }
         }
 
-        // 手机快传二维码弹窗
+        // 手机快传二维码弹窗（统一 iOS 27 Liquid Glass 模态卡片）
         if (showDvrQrModal) {
             val dvrUrl = state.cockpit.dvrGalleryUrl
-            AlertDialog(
-                onDismissRequest = { showDvrQrModal = false },
-                title = { Text("手机扫码免流量快传", fontWeight = FontWeight.SemiBold) },
-                text = {
-                    if (dvrUrl != null) {
-                        QrDisplayStrip(
-                            title = "打开手机相机扫码即可浏览与保存原片",
-                            url = dvrUrl,
-                            wifiSsid = state.cockpit.active5GhzWifiSsid,
-                            wifiPass = state.cockpit.active5GhzWifiPassphrase,
-                            tokens = tokens,
-                        )
-                    } else {
-                        Text("正在准备 5GHz 局域网快传通道，请确认已插入记录仪 U 盘。")
+            XingruiIosGlassModal(
+                title = "手机扫码免流量快传",
+                tokens = tokens,
+                onDismiss = { showDvrQrModal = false },
+                confirmText = "完成",
+                onConfirm = { showDvrQrModal = false },
+                dismissText = if (dvrUrl != null) "关闭快传" else null,
+                onExplicitDismissAction = if (dvrUrl != null) {
+                    {
+                        actions.onStopDvrLanQr()
+                        showDvrQrModal = false
                     }
+                } else {
+                    null
                 },
-                confirmButton = {
-                    TextButton(onClick = { showDvrQrModal = false }) {
-                        Text("完成", fontWeight = FontWeight.SemiBold)
-                    }
-                },
-                dismissButton = {
-                    if (dvrUrl != null) {
-                        TextButton(
-                            onClick = {
-                                actions.onStopDvrLanQr()
-                                showDvrQrModal = false
-                            },
-                        ) {
-                            Text("关闭快传", color = tokens.dangerRed)
-                        }
-                    }
-                },
-            )
+                width = 820.dp,
+            ) {
+                if (dvrUrl != null) {
+                    QrDisplayStrip(
+                        title = "打开手机相机扫码即可浏览回放与车位留证原图",
+                        url = dvrUrl,
+                        wifiSsid = state.cockpit.active5GhzWifiSsid,
+                        wifiPass = state.cockpit.active5GhzWifiPassphrase,
+                        tokens = tokens,
+                    )
+                } else {
+                    Text(
+                        text = "正在准备 5GHz 局域网快传通道，请确认已插入记录仪 U 盘。",
+                        color = tokens.inkSecondary,
+                        fontSize = 21.sp,
+                    )
+                }
+            }
         }
 
-        // 1) 一键退出确认弹窗
+        // 1) 一键退出确认弹窗（统一 iOS 27 Liquid Glass 模态卡片）
         if (showExitConfirmDialog) {
             var pauseAutoStart by remember { mutableStateOf(false) }
-            AlertDialog(
-                onDismissRequest = { showExitConfirmDialog = false },
-                title = { Text("退出并返回原车系统？", fontWeight = FontWeight.SemiBold) },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("将立即释放无线热点、音频通道、仪表飞屏与摄像头句柄，恢复原车状态。")
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { pauseAutoStart = !pauseAutoStart },
-                        ) {
-                            Checkbox(checked = pauseAutoStart, onCheckedChange = { pauseAutoStart = it })
-                            Text("下次启动车辆时不自动打开")
-                        }
-                    }
+            XingruiIosGlassModal(
+                title = "退出并返回原车系统？",
+                tokens = tokens,
+                onDismiss = { showExitConfirmDialog = false },
+                confirmText = "确认退出",
+                confirmDanger = true,
+                onConfirm = {
+                    showExitConfirmDialog = false
+                    actions.onOneClickRestoreExit(pauseAutoStart)
                 },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            showExitConfirmDialog = false
-                            actions.onOneClickRestoreExit(pauseAutoStart)
-                        },
-                    ) {
-                        Text("确认退出", color = tokens.dangerRed, fontWeight = FontWeight.SemiBold)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Text(
+                        text = "将立即释放无线热点、音频通道、仪表飞屏与摄像头句柄，恢复原车状态。",
+                        color = tokens.inkSecondary,
+                        fontSize = 20.sp,
+                    )
+                    SettingsGroupCard(tokens = tokens) {
+                        IosSettingToggleRow(
+                            title = "下次启动车辆时不自动打开",
+                            tagText = if (pauseAutoStart) "仅本次暂停" else "保持自动",
+                            checked = pauseAutoStart,
+                            onCheckedChange = { pauseAutoStart = it },
+                            tokens = tokens,
+                        )
                     }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showExitConfirmDialog = false }) {
-                        Text("取消")
-                    }
-                },
-            )
+                }
+            }
         }
 
         // 2) 在线 GitHub Release SHA-256 升级确认弹窗
         val pendingRel = state.pendingRelease
         if (pendingRel != null) {
-            AlertDialog(
-                onDismissRequest = actions.onDismissPendingUpdate,
-                title = { Text("发现新版本 ${pendingRel.tagName}", fontWeight = FontWeight.SemiBold) },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("安装包：${pendingRel.apkName}")
+            XingruiIosGlassModal(
+                title = "发现新版本 ${pendingRel.tagName}",
+                tokens = tokens,
+                onDismiss = {
+                    if (state.downloadingProgress == null) actions.onDismissPendingUpdate()
+                },
+                confirmText = if (state.downloadingProgress != null) "下载中 ${state.downloadingProgress}%" else "下载并安装",
+                confirmEnabled = state.downloadingProgress == null,
+                onConfirm = actions.onInstallPendingUpdate,
+                dismissText = if (state.downloadingProgress == null) "稍后" else null,
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("安装包：${pendingRel.apkName}", color = tokens.inkPrimary, fontSize = 20.sp)
+                    Text(
+                        text = "SHA-256：${pendingRel.expectedSha256}",
+                        color = tokens.inkSecondary,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 15.sp,
+                    )
+                    if (state.downloadingProgress != null) {
                         Text(
-                            text = "SHA-256：${pendingRel.expectedSha256}",
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 14.sp,
+                            text = "正在下载并校验：${state.downloadingProgress}%",
+                            color = tokens.accentBlue,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.SemiBold,
                         )
-                        if (state.downloadingProgress != null) {
-                            Text("正在下载并校验：${state.downloadingProgress}%", fontWeight = FontWeight.SemiBold)
-                        } else {
-                            Text(pendingRel.notes.take(260))
-                        }
+                    } else {
+                        Text(
+                            text = pendingRel.notes.take(260),
+                            color = tokens.inkSecondary,
+                            fontSize = 18.sp,
+                        )
                     }
-                },
-                confirmButton = {
-                    TextButton(
-                        enabled = state.downloadingProgress == null,
-                        onClick = actions.onInstallPendingUpdate,
-                    ) {
-                        Text("下载并安装", fontWeight = FontWeight.SemiBold)
-                    }
-                },
-                dismissButton = {
-                    TextButton(
-                        enabled = state.downloadingProgress == null,
-                        onClick = actions.onDismissPendingUpdate,
-                    ) {
-                        Text("稍后")
-                    }
-                },
-            )
+                }
+            }
         }
 
         // 3) 5GHz 局域网推送 APK 车机人工核验 SHA-256 弹窗
         val pendingLan = state.pendingLanApk
         if (pendingLan != null) {
-            AlertDialog(
-                onDismissRequest = actions.onRejectLanApkInstall,
-                title = { Text("核对局域网推送安装包", fontWeight = FontWeight.SemiBold) },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("包名：${pendingLan.packageName}")
-                        Text("版本：v${pendingLan.versionName} (${pendingLan.versionCode})")
-                        Text(
-                            text = "SHA-256：\n${pendingLan.sha256}",
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 14.sp,
-                        )
-                        Text("核对版本与摘要无误后点击「确认安装」。")
-                    }
-                },
-                confirmButton = {
-                    TextButton(onClick = actions.onConfirmLanApkInstall) {
-                        Text("确认安装", fontWeight = FontWeight.SemiBold)
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = actions.onRejectLanApkInstall) {
-                        Text("取消", color = tokens.dangerRed)
-                    }
-                },
-            )
+            XingruiIosGlassModal(
+                title = "核对局域网推送安装包",
+                tokens = tokens,
+                onDismiss = actions.onRejectLanApkInstall,
+                confirmText = "确认安装",
+                onConfirm = actions.onConfirmLanApkInstall,
+                dismissText = "取消",
+                onExplicitDismissAction = actions.onRejectLanApkInstall,
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("包名：${pendingLan.packageName}", color = tokens.inkPrimary, fontSize = 20.sp)
+                    Text(
+                        text = "版本：v${pendingLan.versionName} (${pendingLan.versionCode})",
+                        color = tokens.inkPrimary,
+                        fontSize = 20.sp,
+                    )
+                    Text(
+                        text = "SHA-256：\n${pendingLan.sha256}",
+                        color = tokens.inkSecondary,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 15.sp,
+                    )
+                    Text(
+                        text = "核对版本与摘要无误后点击「确认安装」。",
+                        color = tokens.inkSecondary,
+                        fontSize = 18.sp,
+                    )
+                }
+            }
         }
     }
 }
@@ -938,6 +936,63 @@ private fun SettingsAutomationDualScreenPane(
     val cs = state.climateState
     PanePageTitle("智能与双屏", tokens)
 
+    PaneSectionTitle("启动默认驾驶模式", tokens)
+    SettingsGroupCard(tokens = tokens) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp, vertical = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            val driveModes = XingruiVehicleActuator.DriveMode.entries
+            val curModeIdx = driveModes.indexOf(cs.preferredDriveMode).coerceAtLeast(0)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "车辆启动偏爱模式",
+                    color = tokens.inkPrimary,
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                Text(
+                    text = cs.lastStatusBanner ?: "默认「${cs.preferredDriveMode.label}」",
+                    color = tokens.inkSecondary,
+                    fontSize = 18.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            XingruiSegmentedBar(
+                options = driveModes.map { it.label },
+                selectedIndex = curModeIdx,
+                onSelected = { idx ->
+                    val target = driveModes[idx]
+                    actions.onSelectPreferredDriveMode(target)
+                },
+                tokens = tokens,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        SettingsHairline(tokens)
+        IosSettingToggleRow(
+            title = "启动车辆自动恢复默认模式",
+            tagText = if (cs.autoRestoreDriveModeOnIgnition) "点火单次" else "仅手动",
+            checked = cs.autoRestoreDriveModeOnIgnition,
+            onCheckedChange = actions.onToggleAutoRestoreDriveMode,
+            tokens = tokens,
+        )
+        SettingsHairline(tokens)
+        DriveModeStepCaptureBlock(
+            state = state,
+            actions = actions,
+            tokens = tokens,
+        )
+    }
+
+    PaneSectionTitle("双屏飞屏与行车辅助", tokens)
     SettingsGroupCard(tokens = tokens) {
         IosSettingToggleRow(
             title = "正前方仪表屏高德导航飞屏（支持三指左滑飞屏）",
@@ -960,6 +1015,14 @@ private fun SettingsAutomationDualScreenPane(
             tagText = if (state.cockpit.usbDvrRecordingActive) "录制中" else "自动就绪",
             checked = state.cockpit.usbDvrAutoRecordEnabled,
             onCheckedChange = actions.onToggleUsbDvrAutoRecord,
+            tokens = tokens,
+        )
+        SettingsHairline(tokens)
+        IosSettingToggleRow(
+            title = "挂 P 档驻车油耗与地库车位留证提醒",
+            tagText = "≥ 2 km 轻弹窗",
+            checked = state.cockpit.parkSummaryEnabled,
+            onCheckedChange = actions.onToggleParkSummaryEnabled,
             tokens = tokens,
         )
     }
@@ -1026,20 +1089,152 @@ private fun SettingsAutomationDualScreenPane(
         )
         SettingsHairline(tokens)
         IosSettingToggleRow(
-            title = "下雨自动关严车窗与天窗",
-            tagText = "雨量感应",
-            checked = cs.autoCloseWindowsOnRain,
-            onCheckedChange = actions.onToggleAutoCloseWindowsOnRain,
-            tokens = tokens,
-        )
-        SettingsHairline(tokens)
-        IosSettingToggleRow(
             title = "低速拥堵自动切内循环",
             tagText = "< 20 km/h",
             checked = cs.autoRecircStrategyEnabled,
             onCheckedChange = actions.onToggleAutoRecircStrategy,
             tokens = tokens,
         )
+    }
+}
+
+@Composable
+private fun DriveModeStepCaptureBlock(
+    state: XingruiSettingsState,
+    actions: XingruiSettingsActions,
+    tokens: XingruiTokens,
+) {
+    val recorded = state.capturedDriveModeLabels
+    val count = recorded.size
+    val allFourDone = count >= 4
+    val defaultHint = "先点车子当前所在档位作 ① 号基准，再去原车每切一档点对应按钮（顺序不限）"
+    val subtitle = state.driveModeCaptureStatus.ifBlank { defaultHint }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 24.dp, vertical = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = "4 档驾驶模式按键记录（已录 ${count.coerceAtMost(4)} / 4 档）",
+                    color = tokens.inkPrimary,
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = subtitle,
+                    color = if (allFourDone) tokens.brandGreenText else tokens.inkSecondary,
+                    fontSize = 18.sp,
+                    fontWeight = if (allFourDone) FontWeight.Medium else FontWeight.Normal,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (count > 0) {
+                    LiquidBentoTile(
+                        active = false,
+                        onClick = actions.onClearDriveModeCapture,
+                        tokens = tokens,
+                        cornerRadius = 23.dp,
+                        modifier = Modifier.height(46.dp),
+                    ) { fg, _ ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .padding(horizontal = 18.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("重录", color = fg, fontSize = 19.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+                if (allFourDone) {
+                    SmallPillButton(
+                        label = "导出 U 盘",
+                        onClick = actions.onExportProbe,
+                        tokens = tokens,
+                    )
+                }
+            }
+        }
+
+        val orderBadges = listOf("①", "②", "③", "④")
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            XingruiVehicleActuator.DriveMode.entries.forEach { mode ->
+                val label = mode.label
+                val orderIdx = recorded.indexOf(label)
+                val isRecorded = orderIdx >= 0
+                val isBusy = state.capturingDriveModeLabel == label
+
+                LiquidBentoTile(
+                    active = isRecorded,
+                    onClick = {
+                        if (state.capturingDriveModeLabel == null) {
+                            actions.onCaptureDriveModeStep(label)
+                        }
+                    },
+                    tokens = tokens,
+                    cornerRadius = 27.dp,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(56.dp),
+                ) { fg, _ ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
+                    ) {
+                        if (isRecorded) {
+                            Box(
+                                modifier = Modifier
+                                    .size(9.dp)
+                                    .clip(CircleShape)
+                                    .background(tokens.iosSwitchGreen),
+                            )
+                        }
+                        val display = when {
+                            isBusy -> "记录中…"
+                            orderIdx == 0 -> "${orderBadges[0]} $label · 基准"
+                            orderIdx in 1..3 -> "${orderBadges[orderIdx]} $label ✓"
+                            isRecorded -> "$label ✓"
+                            else -> "记录 · $label"
+                        }
+                        Text(
+                            text = display,
+                            color = fg,
+                            fontSize = 20.sp,
+                            fontWeight = if (isRecorded) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1129,8 +1324,8 @@ private fun SettingsDisplayPane(
 
     SettingsGroupCard(tokens = tokens) {
         IosSettingToggleRow(
-            title = "导航同屏右侧分屏卡片",
-            tagText = if (state.quickCapsuleEnabled) "默认开启" else "全屏地图",
+            title = "右侧边缘隐形快捷车控拉手",
+            tagText = if (state.quickCapsuleEnabled) "已启用" else "仅三指手势",
             checked = state.quickCapsuleEnabled,
             onCheckedChange = actions.onQuickCapsuleChange,
             tokens = tokens,
@@ -1267,56 +1462,51 @@ private fun SettingsWirelessAndUpdatePane(
 
     val confirmUsbCandidate = pendingUsbApk
     if (confirmUsbCandidate != null) {
-        AlertDialog(
-            onDismissRequest = { pendingUsbApk = null },
-            title = { Text("确认从 U 盘升级至 v${confirmUsbCandidate.versionName}", fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("安装包：${confirmUsbCandidate.fileName}")
-                    Text("当前版本：v${state.versionName}  →  目标版本：v${confirmUsbCandidate.versionName}")
-                    Text(
-                        text = "SHA-256：\n${confirmUsbCandidate.sha256}",
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 13.5.sp,
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val target = confirmUsbCandidate
-                        pendingUsbApk = null
-                        usbScanStatusText = "正在从 U 盘写入升级包 v${target.versionName}…"
-                        usbScope.launch {
-                            val outcome = withContext(Dispatchers.IO) {
-                                LanApkInstaller.installConfirmedApk(usbContext, target.file) { ok, msg ->
-                                    usbScope.launch(Dispatchers.Main) {
-                                        usbScanStatusText = if (ok) "升级完成，正在重开新版" else msg
-                                    }
-                                }
-                            }
-                            when (outcome) {
-                                is LanApkInstaller.InstallOutcome.Failed -> {
-                                    usbScanStatusText = outcome.message
-                                }
-                                LanApkInstaller.InstallOutcome.NeedsInstallPermission -> {
-                                    usbScanStatusText = "请先授予未知来源应用安装权限后再试"
-                                }
-                                is LanApkInstaller.InstallOutcome.SessionCommitted,
-                                LanApkInstaller.InstallOutcome.FallbackInstallerLaunched -> Unit
+        XingruiIosGlassModal(
+            title = "确认从 U 盘升级至 v${confirmUsbCandidate.versionName}",
+            tokens = tokens,
+            onDismiss = { pendingUsbApk = null },
+            confirmText = "确认安装",
+            onConfirm = {
+                val target = confirmUsbCandidate
+                pendingUsbApk = null
+                usbScanStatusText = "正在从 U 盘写入升级包 v${target.versionName}…"
+                usbScope.launch {
+                    val outcome = withContext(Dispatchers.IO) {
+                        LanApkInstaller.installConfirmedApk(usbContext, target.file) { ok, msg ->
+                            usbScope.launch(Dispatchers.Main) {
+                                usbScanStatusText = if (ok) "升级完成，正在重开新版" else msg
                             }
                         }
-                    },
-                ) {
-                    Text("确认安装", fontWeight = FontWeight.SemiBold)
+                    }
+                    when (outcome) {
+                        is LanApkInstaller.InstallOutcome.Failed -> {
+                            usbScanStatusText = outcome.message
+                        }
+                        LanApkInstaller.InstallOutcome.NeedsInstallPermission -> {
+                            usbScanStatusText = "请先授予未知来源应用安装权限后再试"
+                        }
+                        is LanApkInstaller.InstallOutcome.SessionCommitted,
+                        LanApkInstaller.InstallOutcome.FallbackInstallerLaunched -> Unit
+                    }
                 }
             },
-            dismissButton = {
-                TextButton(onClick = { pendingUsbApk = null }) {
-                    Text("取消")
-                }
-            },
-        )
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("安装包：${confirmUsbCandidate.fileName}", color = tokens.inkPrimary, fontSize = 20.sp)
+                Text(
+                    text = "当前版本：v${state.versionName}  →  目标版本：v${confirmUsbCandidate.versionName}",
+                    color = tokens.inkPrimary,
+                    fontSize = 20.sp,
+                )
+                Text(
+                    text = "SHA-256：\n${confirmUsbCandidate.sha256}",
+                    color = tokens.inkSecondary,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 14.5.sp,
+                )
+            }
+        }
     }
 
     PaneSectionTitle("软件升级与维护", tokens)
@@ -1442,11 +1632,12 @@ private fun SettingsGroupCard(
     tokens: XingruiTokens,
     content: @Composable () -> Unit,
 ) {
+    val shape = RoundedCornerShape(26.dp)
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(26.dp))
-            .background(tokens.subtleFill.copy(alpha = if (tokens.darkMode) 0.72f else 0.65f))
+            .clip(shape)
+            .background(tokens.cardBg)
             .padding(vertical = 4.dp),
     ) {
         content()
@@ -1458,7 +1649,7 @@ private fun SettingsHairline(tokens: XingruiTokens) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 24.dp)
+            .padding(start = 24.dp, end = 20.dp)
             .height(0.8.dp)
             .background(tokens.hairline),
     )

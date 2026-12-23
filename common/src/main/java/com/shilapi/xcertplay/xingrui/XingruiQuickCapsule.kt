@@ -8,30 +8,19 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,45 +29,29 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.shilapi.xcertplay.xingrui.audio.BoomPreset
 import com.shilapi.xcertplay.xingrui.climate.ClimateCockpitState
 import com.shilapi.xcertplay.xingrui.climate.ClimateDrawerActions
-import com.shilapi.xcertplay.xingrui.climate.SeatComfortPresetCapsule
-import com.shilapi.xcertplay.xingrui.climate.buildSeatPresetSubtitle
-import com.shilapi.xcertplay.xingrui.climate.resolvePrimaryAirflowIndex
 import com.shilapi.xcertplay.xingrui.cockpit.CockpitUiSnapshot
-import com.shilapi.xcertplay.xingrui.vhal.XingruiVehicleActuator
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import java.util.Locale
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-private val QUICK_SOUND_PRESETS = listOf(
-    BoomPreset.FLAT_BYPASS to "原声",
-    BoomPreset.MOVIE to "影院",
-    BoomPreset.POP to "流行",
-    BoomPreset.VOCAL_CLARITY to "人声",
-)
-
 /**
- * 1:1 复刻 Neon 定稿 `02_CarPlay分屏_滑动调温与车况定稿.png`：
- * - 分屏态右侧两张纯净冰霜白液态玻璃卡（446dp 宽 + 14dp 边距 = 613.3px <= 624px safeArea，0 像素遮挡 CarPlay 地图）；
- * - 上卡（空调）：整条左右滑动调温胶囊 + 整条左右滑动风量胶囊 + 从左滑到右三段式「吹窗 | 吹面 | 吹脚」胶囊轨（右上角保留「车控」与「全屏」）；
- * - 下卡（座舱）：零仪表重复项（彻底移除胎压/油量/水温大卡与假续航、移除多余小齿轮），上方并排「座椅通风 + 座椅加热」预设联动胶囊，下方四段滑动音效快捷轨 `[ 原声 | 影院 | 流行 | 人声 ]`。
+ * 100% 纯净全屏 CarPlay 右侧边缘隐形车控微拉手（已彻底移除遮挡 App 列表与地图的右侧常驻分屏大卡片）：
+ * - 行车与导航期 0 像素遮挡 CarPlay 图标和地图控件；
+ * - 最右侧边缘垂直居中仅保留一枚 24×84dp 半透明细微指示条，3 秒静止自动退至 22% 极低干扰透明度；
+ * - 轻点直接呼出方案 A 居中快捷车控浮层（停手 4 秒自动消失）。
  */
 @Composable
 fun XingruiQuickCapsuleOverlay(
     darkMode: Boolean = false,
-    splitCardsVisible: Boolean = true,
+    splitCardsVisible: Boolean = false,
     onToggleSplitMapFullscreen: () -> Unit = {},
     climateState: ClimateCockpitState = ClimateCockpitState(),
     climateActions: ClimateDrawerActions = ClimateDrawerActions(),
@@ -99,358 +72,53 @@ fun XingruiQuickCapsuleOverlay(
 ) {
     ProvideXingruiDensity {
         val tokens = remember(darkMode) { XingruiDesignTokens.forMode(darkMode) }
+        var handleIdle by remember { mutableStateOf(false) }
+
+        LaunchedEffect(Unit) {
+            handleIdle = false
+            delay(3_000L)
+            handleIdle = true
+        }
+
+        val handleAlpha by animateFloatAsState(
+            targetValue = if (handleIdle) 0.22f else 0.78f,
+            animationSpec = tween(durationMillis = 360),
+            label = "edge-handle-alpha",
+        )
+        val edgeShape = RoundedCornerShape(
+            topStart = 16.dp,
+            bottomStart = 16.dp,
+            topEnd = 3.dp,
+            bottomEnd = 3.dp,
+        )
 
         Box(modifier = modifier.fillMaxSize()) {
-            // 1) 全屏导航态：顶部 0 遮挡，仅最右侧边缘垂直居中留一枚半透明细小拉手
-            if (!splitCardsVisible) {
-                var handleIdle by remember { mutableStateOf(false) }
-                LaunchedEffect(splitCardsVisible) {
-                    handleIdle = false
-                    delay(3_200L)
-                    handleIdle = true
-                }
-                val handleAlpha by animateFloatAsState(
-                    targetValue = if (handleIdle) 0.28f else 0.85f,
-                    animationSpec = tween(durationMillis = 360),
-                    label = "edge-handle-alpha",
-                )
-                val edgeShape = RoundedCornerShape(
-                    topStart = 18.dp,
-                    bottomStart = 18.dp,
-                    topEnd = 4.dp,
-                    bottomEnd = 4.dp,
-                )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .alpha(handleAlpha)
+                    .width(24.dp)
+                    .height(84.dp)
+                    .clip(edgeShape)
+                    .background(tokens.popoverBg)
+                    .border(0.8.dp, tokens.hairline, edgeShape)
+                    .clickable {
+                        if (onOpenClimateDrawer != null) {
+                            onOpenClimateDrawer()
+                        } else {
+                            onToggleSplitMapFullscreen()
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
                 Box(
                     modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .alpha(handleAlpha)
-                        .width(30.dp)
-                        .height(92.dp)
-                        .clip(edgeShape)
-                        .background(tokens.popoverBg)
-                        .clickable { onToggleSplitMapFullscreen() },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .width(4.dp)
-                            .height(34.dp)
-                            .clip(RoundedCornerShape(99.dp))
-                            .background(tokens.inkPrimary.copy(alpha = 0.62f)),
-                    )
-                }
+                        .width(3.5.dp)
+                        .height(30.dp)
+                        .clip(RoundedCornerShape(99.dp))
+                        .background(tokens.inkPrimary.copy(alpha = 0.58f)),
+                )
             }
-
-            // 2) 分屏态右侧两张纯净冰霜白液态玻璃卡
-            if (splitCardsVisible) {
-                val effectiveFan = if (climateState.hvacPowerOn) climateState.fanSpeed.coerceIn(0, 7) else 0
-                val airflowIndex = resolvePrimaryAirflowIndex(climateState.fanDirection)
-
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .padding(
-                            top = XingruiDesignTokens.EdgePadDp,
-                            bottom = XingruiDesignTokens.EdgePadDp,
-                            end = XingruiDesignTokens.EdgePadDp,
-                        )
-                        .width(446.dp)
-                        .fillMaxHeight()
-                        .pointerInput(Unit) {
-                            awaitPointerEventScope {
-                                while (true) {
-                                    val ev = awaitPointerEvent(PointerEventPass.Final)
-                                    ev.changes.forEach { if (!it.isConsumed) it.consume() }
-                                }
-                            }
-                        },
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    // ==================== 上卡：空调滑动卡 ====================
-                    LiquidGlassShell(
-                        tokens = tokens,
-                        cornerRadius = 36.dp,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1.16f),
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 24.dp, vertical = 20.dp),
-                            verticalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            // 卡片顶栏：空调 + [车控] [全屏]
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = "空调",
-                                    color = tokens.inkPrimary,
-                                    fontSize = 27.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                )
-
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    SplitHeaderCapsuleButton(
-                                        label = "车控",
-                                        onClick = { onOpenClimateDrawer?.invoke() },
-                                        tokens = tokens,
-                                    )
-                                    SplitHeaderCapsuleButton(
-                                        label = "全屏",
-                                        onClick = onToggleSplitMapFullscreen,
-                                        tokens = tokens,
-                                    )
-                                }
-                            }
-
-                            // 1) 温度整条左右滑动纯白液面大胶囊（16.0°–32.0°）
-                            val tempFraction = ((climateState.driverTempC - 16.0f) / 16.0f).coerceIn(0f, 1f)
-                            LiquidHorizontalCapsuleSlider(
-                                title = "温度",
-                                valueText = String.format(Locale.US, "%.1f°", climateState.driverTempC),
-                                fraction = tempFraction,
-                                onFractionChange = { f ->
-                                    val q = (((16.0f + f * 16.0f) * 2f).roundToInt() / 2f).coerceIn(16.0f, 32.0f)
-                                    climateActions.onSetDriverTemp(q)
-                                },
-                                tokens = tokens,
-                                height = 82.dp,
-                                titleSize = 26.sp,
-                                valueSize = 34.sp,
-                                previewValueText = { f ->
-                                    val q = (((16.0f + f * 16.0f) * 2f).roundToInt() / 2f).coerceIn(16.0f, 32.0f)
-                                    String.format(Locale.US, "%.1f°", q)
-                                },
-                                leadingIcon = {
-                                    XingruiSfSunIcon(tint = XingruiDesignTokens.AccentSunAmber, size = 34.dp)
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-
-                            // 2) 风量整条左右滑动纯白液面大胶囊（0 关–7 档）
-                            val fanFraction = (effectiveFan / 7f).coerceIn(0f, 1f)
-                            LiquidHorizontalCapsuleSlider(
-                                title = "风量",
-                                valueText = if (effectiveFan == 0) "已关" else "${effectiveFan}档",
-                                fraction = fanFraction,
-                                onFractionChange = { f ->
-                                    val lvl = (f * 7f).roundToInt().coerceIn(0, 7)
-                                    climateActions.onSetFanSpeed(lvl)
-                                },
-                                tokens = tokens,
-                                height = 82.dp,
-                                titleSize = 26.sp,
-                                valueSize = 34.sp,
-                                previewValueText = { f ->
-                                    val lvl = (f * 7f).roundToInt().coerceIn(0, 7)
-                                    if (lvl == 0) "已关" else "${lvl}档"
-                                },
-                                leadingIcon = {
-                                    XingruiSfFanIcon(
-                                        tint = if (effectiveFan == 0) tokens.inkMuted else XingruiDesignTokens.AccentIceBlue,
-                                        size = 34.dp,
-                                    )
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-
-                            // 3) 吹风模式三段式从左滑到右胶囊轨（吹窗 | 吹面 | 吹脚）
-                            LiquidSlidingSegmentTrack(
-                                count = 3,
-                                selectedIndex = airflowIndex,
-                                onSelected = { idx ->
-                                    val dir = when (idx) {
-                                        0 -> XingruiVehicleActuator.FanDirection.WINDSHIELD
-                                        1 -> XingruiVehicleActuator.FanDirection.FACE
-                                        else -> XingruiVehicleActuator.FanDirection.FOOT
-                                    }
-                                    climateActions.onSetFanDirection(dir)
-                                },
-                                tokens = tokens,
-                                trackHeight = 82.dp,
-                                trackPadding = 6.dp,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) { idx, isSelected ->
-                                val label = when (idx) {
-                                    0 -> "吹窗"
-                                    1 -> "吹面"
-                                    else -> "吹脚"
-                                }
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                ) {
-                                    XingruiSfAirflowIcon(
-                                        modeIndex = idx,
-                                        tint = if (isSelected) XingruiDesignTokens.AccentCoolBlue else tokens.inkSecondary,
-                                        size = 28.dp,
-                                    )
-                                    Text(
-                                        text = label,
-                                        color = if (isSelected) tokens.activePillText else tokens.inkSecondary,
-                                        fontSize = 22.sp,
-                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                                        maxLines = 1,
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    // ==================== 下卡：舒适与常用音效快捷卡（无胎压/油量重复、无小齿轮） ====================
-                    LiquidGlassShell(
-                        tokens = tokens,
-                        cornerRadius = 36.dp,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(0.94f),
-                    ) {
-                        val currentPreset = cockpitSnapshot.boomConfig.preset
-                        val selectedSoundIdx = QUICK_SOUND_PRESETS.indexOfFirst { it.first == currentPreset }
-                            .let { if (it >= 0) it else 0 }
-
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 24.dp, vertical = 20.dp),
-                            verticalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = "座舱",
-                                color = tokens.inkPrimary,
-                                fontSize = 27.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                            )
-
-                            // 上方：并排 2 颗预设联动大圆角胶囊（座椅通风 + 座椅加热）
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(106.dp),
-                                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            ) {
-                                val ventSubtitle = buildSeatPresetSubtitle(
-                                    activeLevel = climateState.driverSeatVentLevel,
-                                    defaultLevel = climateState.defaultSeatVentLevel,
-                                    linkedTempC = climateState.defaultSeatVentTempC,
-                                    linkTemp = climateState.seatPresetLinkTempEnabled,
-                                )
-                                SeatComfortPresetCapsule(
-                                    title = "座椅通风",
-                                    subtitle = ventSubtitle,
-                                    active = climateState.driverSeatVentLevel > 0,
-                                    activeTone = XingruiTileTone.PRIMARY_BLUE,
-                                    onClick = { climateActions.onQuickToggleSeatVentPreset() },
-                                    onLongClick = {
-                                        val next = (climateState.driverSeatVentLevel + 1) % 4
-                                        climateActions.onSetDriverSeatVent(next)
-                                    },
-                                    tokens = tokens,
-                                    compact = true,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxHeight(),
-                                ) {
-                                    XingruiSfSeatVentIcon(
-                                        tint = XingruiDesignTokens.AccentIceBlue,
-                                        size = 38.dp,
-                                    )
-                                }
-
-                                val heatSubtitle = buildSeatPresetSubtitle(
-                                    activeLevel = climateState.driverSeatHeatLevel,
-                                    defaultLevel = climateState.defaultSeatHeatLevel,
-                                    linkedTempC = climateState.defaultSeatHeatTempC,
-                                    linkTemp = climateState.seatPresetLinkTempEnabled,
-                                )
-                                SeatComfortPresetCapsule(
-                                    title = "座椅加热",
-                                    subtitle = heatSubtitle,
-                                    active = climateState.driverSeatHeatLevel > 0,
-                                    activeTone = XingruiTileTone.WARM_ORANGE,
-                                    onClick = { climateActions.onQuickToggleSeatHeatPreset() },
-                                    onLongClick = {
-                                        val next = (climateState.driverSeatHeatLevel + 1) % 4
-                                        climateActions.onSetDriverSeatHeat(next)
-                                    },
-                                    tokens = tokens,
-                                    compact = true,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxHeight(),
-                                ) {
-                                    XingruiSfSeatHeatIcon(
-                                        tint = XingruiDesignTokens.AccentWarmOrange,
-                                        size = 38.dp,
-                                    )
-                                }
-                            }
-
-                            // 下方：常用音效四段滑动切换轨 [ 原声 | 影院 | 流行 | 人声 ]
-                            LiquidSlidingSegmentTrack(
-                                count = QUICK_SOUND_PRESETS.size,
-                                selectedIndex = selectedSoundIdx,
-                                onSelected = { idx ->
-                                    val targetPreset = QUICK_SOUND_PRESETS.getOrNull(idx)?.first ?: return@LiquidSlidingSegmentTrack
-                                    onSelectQuickBoomPreset?.invoke(targetPreset)
-                                },
-                                tokens = tokens,
-                                trackHeight = 82.dp,
-                                trackPadding = 6.dp,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) { idx, isSelected ->
-                                Text(
-                                    text = QUICK_SOUND_PRESETS[idx].second,
-                                    color = if (isSelected) tokens.activePillText else tokens.inkSecondary,
-                                    fontSize = 23.sp,
-                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SplitHeaderCapsuleButton(
-    label: String,
-    onClick: () -> Unit,
-    tokens: XingruiTokens,
-) {
-    LiquidBentoTile(
-        active = false,
-        onClick = onClick,
-        tokens = tokens,
-        cornerRadius = 21.dp,
-        modifier = Modifier.height(42.dp),
-    ) { fg, _ ->
-        Box(
-            modifier = Modifier
-                .fillMaxHeight()
-                .padding(horizontal = 16.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = label,
-                color = fg,
-                fontSize = 19.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-            )
         }
     }
 }

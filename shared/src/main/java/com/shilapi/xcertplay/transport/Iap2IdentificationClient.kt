@@ -59,6 +59,10 @@ data class Iap2IdentificationConfig(
     /** USB-IF identity used by StartHID; defaults match this app's existing AirPlay HID identity. */
     val hidVendorIdentifier: Int = 2,
     val hidProductIdentifier: Int = 1,
+    /** Advertises RouteGuidanceDisplayComponent (param 30) and 0x5204 LaneGuidanceInformation for 10.2" cluster TBT. */
+    val routeGuidanceDisplayEnabled: Boolean = false,
+    val routeGuidanceComponentId: Int = DEFAULT_ROUTE_GUIDANCE_COMPONENT_ID,
+    val routeGuidanceDisplayName: String = "Instrument Cluster",
 ) {
     constructor(
         name: String,
@@ -106,6 +110,14 @@ data class Iap2IdentificationConfig(
         }
         require(hidVendorIdentifier in 0..0xffff) { "hidVendorIdentifier must fit in u16" }
         require(hidProductIdentifier in 0..0xffff) { "hidProductIdentifier must fit in u16" }
+        require(routeGuidanceComponentId in 0..0xffff) { "routeGuidanceComponentId must fit in u16" }
+        require(routeGuidanceDisplayName.isNotBlank() && '\u0000' !in routeGuidanceDisplayName) {
+            "routeGuidanceDisplayName must be non-blank without NUL"
+        }
+    }
+
+    companion object {
+        const val DEFAULT_ROUTE_GUIDANCE_COMPONENT_ID = 0x0F0E
     }
 }
 
@@ -131,9 +143,16 @@ sealed class Iap2IdentificationException(message: String) : IOException(message)
  * CarPlay, subscription, power, media, or UI service.
  */
 class Iap2IdentificationClient(private val session: Iap2Session) {
-    /** Waits for link negotiation, then completes the 1D00/1D01/1D02 exchange. */
+    /**
+     * Waits for link negotiation, then completes the 1D00/1D01/1D02 exchange.
+     * If the iPhone rejects optional components (such as RouteGuidanceDisplayComponent param 30) with 0x1D03,
+     * automatically strips the rejected optional feature and retries once on the next 0x1D00 prompt.
+     */
     @Throws(IphoneUsbException::class, Iap2IdentificationException::class)
-    fun identify(config: Iap2IdentificationConfig, timeoutMillis: Long = DEFAULT_TIMEOUT_MILLIS) {
+    fun identify(
+        config: Iap2IdentificationConfig,
+        timeoutMillis: Long = DEFAULT_TIMEOUT_MILLIS,
+    ): Iap2IdentificationConfig {
         require(timeoutMillis in 1..MAXIMUM_TIMEOUT_MILLIS) {
             "timeoutMillis must be in 1..$MAXIMUM_TIMEOUT_MILLIS"
         }
@@ -142,19 +161,51 @@ class Iap2IdentificationClient(private val session: Iap2Session) {
             throw IphoneUsbException.TimedOut("Timed out waiting for iAP2 control session readiness")
         }
 
+        var activeConfig = config
+        var retriedAfterReject = false
         while (true) {
             val frame = session.recv(remainingMillis(deadlineNanos))
                 ?: throw IphoneUsbException.TimedOut("Timed out waiting for iAP2 identification")
             when (frame.messageId) {
-                START_IDENTIFICATION -> session.send(identificationInformation(config), remainingMillis(deadlineNanos))
-                IDENTIFICATION_ACCEPTED -> return
+                START_IDENTIFICATION -> session.send(
+                    identificationInformation(activeConfig),
+                    remainingMillis(deadlineNanos),
+                )
+                IDENTIFICATION_ACCEPTED -> return activeConfig
                 IDENTIFICATION_REJECTED -> {
                     val rejected = Iap2BodyReader.of(frame).list().mapTo(LinkedHashSet()) { it.id }
+                    val stripped = stripRejectedOptionalFeatures(activeConfig, rejected)
+                    if (!retriedAfterReject && stripped != activeConfig) {
+                        retriedAfterReject = true
+                        activeConfig = stripped
+                        continue
+                    }
                     throw Iap2IdentificationException.Rejected(rejected, frame.payload)
                 }
                 else -> throw Iap2IdentificationException.UnexpectedMessage(frame.messageId)
             }
         }
+    }
+
+    private fun stripRejectedOptionalFeatures(
+        current: Iap2IdentificationConfig,
+        rejectedIds: Set<Int>,
+    ): Iap2IdentificationConfig {
+        var next = current
+        if (current.routeGuidanceDisplayEnabled &&
+            (ROUTE_GUIDANCE_DISPLAY_GROUP_ID in rejectedIds || 6 in rejectedIds || 7 in rejectedIds || rejectedIds.isEmpty())
+        ) {
+            next = next.copy(routeGuidanceDisplayEnabled = false)
+        }
+        if (current.vehicleStatusCapabilities.isNotEmpty() &&
+            (20 in rejectedIds || 21 in rejectedIds)
+        ) {
+            next = next.copy(vehicleStatusCapabilities = emptySet())
+        }
+        if (current.locationInformationEnabled && 22 in rejectedIds) {
+            next = next.copy(locationInformationEnabled = false)
+        }
+        return next
     }
 
     companion object {
@@ -179,7 +230,8 @@ class Iap2IdentificationClient(private val session: Iap2Session) {
                 MESSAGES_RECEIVED_FROM_PHONE + START_LOCATION_INFORMATION + STOP_LOCATION_INFORMATION
             } else {
                 MESSAGES_RECEIVED_FROM_PHONE
-            }) + if (config.vehicleStatusCapabilities.isNotEmpty()) setOf(Iap2VehicleStatus.START, Iap2VehicleStatus.STOP) else emptySet()
+            }) + (if (config.routeGuidanceDisplayEnabled) intArrayOf(LANE_GUIDANCE_INFORMATION) else intArrayOf()) +
+                if (config.vehicleStatusCapabilities.isNotEmpty()) setOf(Iap2VehicleStatus.START, Iap2VehicleStatus.STOP) else emptySet()
             return Iap2Messages.build(Iap2Endpoints.IDENTIFICATION_INFORMATION) {
                 string(0, config.name)
                 string(1, config.modelIdentifier)
@@ -268,6 +320,19 @@ class Iap2IdentificationClient(private val session: Iap2Session) {
                         void(5)
                     }
                 }
+                if (config.routeGuidanceDisplayEnabled) {
+                    group(ROUTE_GUIDANCE_DISPLAY_GROUP_ID) {
+                        u16(0, config.routeGuidanceComponentId)
+                        string(1, config.routeGuidanceDisplayName)
+                        u16(2, 0x0100) // maxCurrentRoadNameLength
+                        u16(3, 0x0100) // maxDestinationRoadNameLength
+                        u16(4, 0x0100) // maxAfterManeuverRoadNameLength
+                        u16(5, 0x0100) // maxManeuverDescriptionLength
+                        u16(6, 6)      // maxGuidanceManeuverStorageCapacity
+                        u16(7, 0x0100) // maxLaneGuidanceDescriptionLength
+                        u16(8, 6)      // maxLaneGuidanceStorageCapacity
+                    }
+                }
             }
         }
 
@@ -308,6 +373,8 @@ class Iap2IdentificationClient(private val session: Iap2Session) {
             0x6801, // DeviceHIDReport (phone→accessory reply required once StartHID is declared)
         )
         private const val POWER_SOURCE_UPDATE = 0xae03
+        private const val LANE_GUIDANCE_INFORMATION = 0x5204
+        const val ROUTE_GUIDANCE_DISPLAY_GROUP_ID = 30
         private const val ACCESSORY_WIFI_CONFIGURATION_INFORMATION = 0x5703
         private const val LOCATION_INFORMATION = 0xfffb
         private const val START_LOCATION_INFORMATION = 0xfffa

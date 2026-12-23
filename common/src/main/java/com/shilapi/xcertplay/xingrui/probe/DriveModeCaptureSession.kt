@@ -15,6 +15,12 @@ import java.util.Locale
  * - 自动对比多组快照锁定唯一跳变的属性 ID、[RW] 权限、areaId 与精确整数映射值。
  */
 class DriveModeCaptureSession {
+    data class ExtraSample(
+        val formattedValue: String,
+        val access: Int = 3,
+        val names: List<String> = emptyList(),
+    )
+
     data class CapturedSnapshot(
         val label: String,
         val capturedAtMillis: Long,
@@ -40,6 +46,7 @@ class DriveModeCaptureSession {
         label: String,
         backend: VehiclePropertyBackend,
         catalog: PropertyCatalog,
+        extraSamples: Map<PropertyKey, ExtraSample> = emptyMap(),
     ): CapturedSnapshot {
         val values = LinkedHashMap<PropertyKey, String>()
         val accessById = LinkedHashMap<Int, Int>()
@@ -59,6 +66,13 @@ class DriveModeCaptureSession {
                 }
             }
         }
+        for ((key, extra) in extraSamples) {
+            values[key] = extra.formattedValue
+            accessById[key.propertyId] = extra.access
+            if (extra.names.isNotEmpty()) {
+                namesById[key.propertyId] = extra.names
+            }
+        }
         val snap = CapturedSnapshot(
             label = label,
             capturedAtMillis = System.currentTimeMillis(),
@@ -70,9 +84,19 @@ class DriveModeCaptureSession {
         return snap
     }
 
+    /**
+     * 按档位名自由顺序记录（Upsert）：
+     * - 车主可先点当前所处档位（如「运动」）作为 ① 号基准，再按任意顺序切去「经济」「智能」「舒适」逐个点按；
+     * - 若同一档位重复点击，原地覆盖刷新该档快照而不产生重复脏条目。
+     */
     internal fun addSnapshot(snapshot: CapturedSnapshot) {
         synchronized(lock) {
-            snapshots.add(snapshot)
+            val existingIdx = snapshots.indexOfFirst { it.label == snapshot.label }
+            if (existingIdx >= 0) {
+                snapshots[existingIdx] = snapshot
+            } else {
+                snapshots.add(snapshot)
+            }
         }
     }
 
@@ -107,6 +131,7 @@ class DriveModeCaptureSession {
                 val access = accessById[key.propertyId] ?: 0
                 val names = namesById[key.propertyId].orEmpty()
                 val joined = names.joinToString("|").uppercase(Locale.US)
+                val isAdaptPseudo = (key.areaId and ADAPT_PSEUDO_AREA_MASK) != 0
                 val isVendorDriveModeZone = (key.propertyId ushr 16) == 0x2140
                 val isSeatOrMirror = ("SEAT" in joined || "MIRROR" in joined) && "POS" in joined
                 diffs.add(
@@ -116,7 +141,7 @@ class DriveModeCaptureSession {
                         names = names,
                         valuesByLabel = timeline,
                         distinctCount = distinct.size,
-                        isDriveModeCandidate = isVendorDriveModeZone && (access and 2) != 0,
+                        isDriveModeCandidate = (isVendorDriveModeZone && (access and 2) != 0) || isAdaptPseudo,
                         isSeatOrMirrorPos = isSeatOrMirror,
                     ),
                 )
@@ -143,8 +168,15 @@ class DriveModeCaptureSession {
             val diffs = computeDiffs()
             appendLine("检测到值发生跳变的属性总数: ${diffs.size}")
             diffs.forEach { diff ->
-                val hex = String.format(Locale.US, "0x%08X", diff.key.propertyId)
-                val areaHex = String.format(Locale.US, "0x%X", diff.key.areaId)
+                val isAdapt = (diff.key.areaId and ADAPT_PSEUDO_AREA_MASK) != 0
+                val idLabel = if (isAdapt) {
+                    val realArea = diff.key.areaId and ADAPT_PSEUDO_AREA_MASK.inv()
+                    "AdaptAPI[${diff.key.propertyId} / 0x${diff.key.propertyId.toUInt().toString(16)}] area=$realArea"
+                } else {
+                    val hex = String.format(Locale.US, "0x%08X", diff.key.propertyId)
+                    val areaHex = String.format(Locale.US, "0x%X", diff.key.areaId)
+                    "$hex area=$areaHex"
+                }
                 val accessStr = when (diff.access) {
                     1 -> "R"
                     2 -> "W"
@@ -158,12 +190,14 @@ class DriveModeCaptureSession {
                 }
                 val nameStr = diff.names.takeIf { it.isNotEmpty() }?.joinToString("|") ?: "VENDOR"
                 val pairs = diff.valuesByLabel.entries.joinToString(" -> ") { "${it.key}=${it.value}" }
-                appendLine("- $tag $hex area=$areaHex [$accessStr] $nameStr :: $pairs")
+                appendLine("- $tag $idLabel [$accessStr] $nameStr :: $pairs")
             }
         }.trimEnd()
     }
 
     companion object {
+        const val ADAPT_PSEUDO_AREA_MASK = 0x4000_0000
+
         internal fun isCaptureCandidate(prop: PropertyDescriptor): Boolean {
             if (!prop.readable) return false
             val isVendorInt = (prop.propertyId ushr 28) == 0x2 &&

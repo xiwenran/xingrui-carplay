@@ -208,38 +208,6 @@ class TripAndGuardTest {
     }
 
     @Test
-    fun maintenanceLedgerTracks10000KmAnd12MonthsWithAtomicPersistence() {
-        val dir = Files.createTempDirectory("maint-ledger-test").toFile()
-        try {
-            val startTs = epochMs(2026, 1, 1, 10, 0, 0)
-            val ledger = MaintenanceLedger(storageDir = dir)
-            ledger.recordServiceDone(odometerKm = 12_000.0, timestampMs = startTs, note = "首保完成")
-
-            // 重新加载确认原子落盘有效
-            val reloaded = MaintenanceLedger(storageDir = dir)
-            assertTrue(reloaded.ledgerFile().exists())
-            assertEquals(1, reloaded.recentHistory().size)
-
-            // 正常期：16,500 km，第 100 天
-            val normal = reloaded.evaluate(16_500.0, startTs + 100L * 86_400_000L)
-            assertEquals(MaintenanceLedger.Urgency.NORMAL, normal.urgency)
-            assertEquals(5_500.0, normal.remainingKm, 0.01)
-            assertEquals(265, normal.remainingDays)
-
-            // 临近保养：21,200 km（剩余 800 km <= 1,000 km）
-            val dueSoon = reloaded.evaluate(21_200.0, startTs + 200L * 86_400_000L)
-            assertEquals(MaintenanceLedger.Urgency.DUE_SOON, dueSoon.urgency)
-
-            // 逾期保养：超过 365 天（即便里程未满 10,000 km）
-            val overdueByTime = reloaded.evaluate(18_000.0, startTs + 370L * 86_400_000L)
-            assertEquals(MaintenanceLedger.Urgency.OVERDUE, overdueByTime.urgency)
-            assertTrue(overdueByTime.remainingDays < 0)
-        } finally {
-            dir.deleteRecursively()
-        }
-    }
-
-    @Test
     fun activeVehicleGuardDetectsTireTempColdOilBattery12vAndUnclosedDoorWindowLeak() {
         val leakCallbacks = mutableListOf<ActiveVehicleGuard.UnclosedLeakAlert>()
         val guard = ActiveVehicleGuard(

@@ -1,6 +1,7 @@
 package com.shilapi.xcertplay.xingrui.dvr
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -68,6 +69,8 @@ object SharedBdstarEvsPipeline {
     @Volatile private var previewWidth: Int = 0
     @Volatile private var previewHeight: Int = 0
     @Volatile private var previewMode: EvsCameraViewMode = EvsCameraViewMode.QUAD_ALL
+    @Volatile var fisheyeUndistortEnabled: Boolean = true
+        private set
     @Volatile private var previewStateListener: ((EvsStreamUiState) -> Unit)? = null
     @Volatile private var latestStreamState: EvsStreamUiState = EvsStreamUiState.PROBING
 
@@ -127,6 +130,39 @@ object SharedBdstarEvsPipeline {
                 publishStreamState(EvsStreamUiState.PAUSED_AVNOFF)
             }
             syncPipelineRunStateLocked()
+        }
+    }
+
+    fun setFisheyeUndistort(enabled: Boolean) {
+        fisheyeUndistortEnabled = enabled
+    }
+
+    /**
+     * 挂 P 档单次地库四向防剐蹭留证抓拍（100% 复用本单消费者管线，严禁另起 bdstar 消费者）：
+     * - 仅在挂 P 档触发单次：在现有 GL 线程建立一次性 1280x534 FBO 渲染去鱼眼四路同屏帧，
+     *   单次 glReadPixels (<4ms) 后立即销毁 FBO，移交低优后台线程原子落盘 .jpg 至 `<dvrRoot>/ParkingSnapshots/`；
+     * - 文件直入 DvrLanStreamServer 纯 .mp4/.ts/.jpg 只读白名单，手机扫码即可查看与保存原图。
+     */
+    fun captureSingleParkingQuadJpeg(
+        targetBaseDvrDir: File? = externalWritableDvrDir,
+        onSaved: (File?) -> Unit = {},
+    ) {
+        if (strSleeping.get()) {
+            onSaved(null)
+            return
+        }
+        val baseDir = targetBaseDvrDir ?: externalWritableDvrDir
+        if (baseDir == null || !baseDir.exists() || !baseDir.canWrite()) {
+            onSaved(null)
+            return
+        }
+        val (h, session) = synchronized(lock) { workerHandler to engineSession }
+        if (h == null || session == null) {
+            onSaved(null)
+            return
+        }
+        h.post {
+            session.captureQuadSnapshotOnGlThread(baseDir, onSaved)
         }
     }
 
@@ -274,6 +310,8 @@ object SharedBdstarEvsPipeline {
         private var uTexMatLoc: Int = -1
         private var uTexLoc: Int = -1
         private var uDimLoc: Int = -1
+        private var uUndistortLoc: Int = -1
+        private var uFlipFrontLoc: Int = -1
 
         @Volatile private var inputTexture: SurfaceTexture? = null
         @Volatile private var inputSurface: Surface? = null
@@ -383,7 +421,13 @@ object SharedBdstarEvsPipeline {
                 val h = previewHeight.coerceAtLeast(16)
                 if (EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
                     lastPreviewMs = now
-                    drawOesTiles(w, h, previewMode, texMatrix)
+                    drawOesTiles(
+                        width = w,
+                        height = h,
+                        mode = previewMode,
+                        matrix = texMatrix,
+                        applyUndistort = fisheyeUndistortEnabled,
+                    )
                     EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
                 }
             }
@@ -405,11 +449,13 @@ object SharedBdstarEvsPipeline {
                         EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)
                     ) {
                         lastRecordFrameMs = now
+                        // 写入外置盘的原始取证录像保留完整 180° 广角不裁剪，回放时由 DvrGlVideoPlayerView GPU 实时去鱼眼
                         drawOesTiles(
-                            BdstarEvsSurfaceClient.DVR_WIDTH,
-                            BdstarEvsSurfaceClient.DVR_HEIGHT,
-                            EvsCameraViewMode.QUAD_ALL,
-                            texMatrix,
+                            width = BdstarEvsSurfaceClient.DVR_WIDTH,
+                            height = BdstarEvsSurfaceClient.DVR_HEIGHT,
+                            mode = EvsCameraViewMode.QUAD_ALL,
+                            matrix = texMatrix,
+                            applyUndistort = false,
                         )
                         EGLExt.eglPresentationTimeANDROID(
                             eglDisplay,
@@ -423,7 +469,13 @@ object SharedBdstarEvsPipeline {
             }
         }
 
-        private fun drawOesTiles(width: Int, height: Int, mode: EvsCameraViewMode, matrix: FloatArray) {
+        private fun drawOesTiles(
+            width: Int,
+            height: Int,
+            mode: EvsCameraViewMode,
+            matrix: FloatArray,
+            applyUndistort: Boolean,
+        ) {
             GLES20.glViewport(0, 0, width, height)
             GLES20.glClearColor(0.05f, 0.06f, 0.08f, 1.0f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
@@ -433,6 +485,8 @@ object SharedBdstarEvsPipeline {
             GLES20.glUniform1i(uTexLoc, 0)
             GLES20.glUniformMatrix4fv(uTexMatLoc, 1, false, matrix, 0)
             GLES20.glUniform1f(uDimLoc, 1.0f)
+            if (uUndistortLoc >= 0) GLES20.glUniform1f(uUndistortLoc, if (applyUndistort) 1.0f else 0.0f)
+            if (uFlipFrontLoc >= 0) GLES20.glUniform1f(uFlipFrontLoc, 1.0f)
 
             val tiles = BdstarEvsSurfaceClient.tilesForMode(mode)
             for (tile in tiles) {
@@ -450,6 +504,111 @@ object SharedBdstarEvsPipeline {
             GLES20.glDisableVertexAttribArray(aPosLoc)
             GLES20.glDisableVertexAttribArray(aUvLoc)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+        }
+
+        fun captureQuadSnapshotOnGlThread(baseDvrDir: File, onSaved: (File?) -> Unit) {
+            if (closed || strSleeping.get() || !recovery.isStreaming || eglDisplay == EGL14.EGL_NO_DISPLAY) {
+                onSaved(null)
+                return
+            }
+            if (!EGL14.eglMakeCurrent(eglDisplay, pbufferSurface, pbufferSurface, eglContext)) {
+                onSaved(null)
+                return
+            }
+            val snapW = 1280
+            val snapH = 534
+            val fbo = IntArray(1)
+            val tex = IntArray(1)
+            var rgbaBuf: ByteBuffer? = null
+            try {
+                GLES20.glGenFramebuffers(1, fbo, 0)
+                GLES20.glGenTextures(1, tex, 0)
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex[0])
+                GLES20.glTexImage2D(
+                    GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, snapW, snapH, 0,
+                    GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null,
+                )
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo[0])
+                GLES20.glFramebufferTexture2D(
+                    GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+                    GLES20.GL_TEXTURE_2D, tex[0], 0,
+                )
+                if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) == GLES20.GL_FRAMEBUFFER_COMPLETE) {
+                    drawOesTiles(
+                        width = snapW,
+                        height = snapH,
+                        mode = EvsCameraViewMode.QUAD_ALL,
+                        matrix = texMatrix,
+                        applyUndistort = true,
+                    )
+                    val buf = ByteBuffer.allocateDirect(snapW * snapH * 4).order(ByteOrder.nativeOrder())
+                    GLES20.glReadPixels(0, 0, snapW, snapH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
+                    buf.rewind()
+                    rgbaBuf = buf
+                }
+            } catch (_: Throwable) {
+                rgbaBuf = null
+            } finally {
+                runCatching { GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0) }
+                runCatching { GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0) }
+                if (fbo[0] != 0) runCatching { GLES20.glDeleteFramebuffers(1, fbo, 0) }
+                if (tex[0] != 0) runCatching { GLES20.glDeleteTextures(1, tex, 0) }
+            }
+
+            val captured = rgbaBuf
+            if (captured == null) {
+                onSaved(null)
+                return
+            }
+
+            Thread(
+                {
+                    val saved = runCatching {
+                        val snapDir = File(baseDvrDir, DvrClipRepository.PARKING_SNAPSHOTS_DIR_NAME)
+                        if (!snapDir.exists() && !snapDir.mkdirs()) return@runCatching null
+                        val rowBytes = snapW * 4
+                        val flipped = ByteBuffer.allocateDirect(snapW * snapH * 4).order(ByteOrder.nativeOrder())
+                        val rowTmp = ByteArray(rowBytes)
+                        for (y in (snapH - 1) downTo 0) {
+                            captured.position(y * rowBytes)
+                            captured.get(rowTmp, 0, rowBytes)
+                            flipped.put(rowTmp, 0, rowBytes)
+                        }
+                        flipped.rewind()
+                        val bmp = Bitmap.createBitmap(snapW, snapH, Bitmap.Config.ARGB_8888)
+                        bmp.copyPixelsFromBuffer(flipped)
+                        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                        val tmpFile = File(snapDir, ".park_${stamp}.jpg.tmp")
+                        val finalFile = File(snapDir, "park_${stamp}.jpg")
+                        tmpFile.outputStream().use { fos ->
+                            bmp.compress(Bitmap.CompressFormat.JPEG, 88, fos)
+                            fos.flush()
+                            runCatching { fos.fd.sync() }
+                        }
+                        bmp.recycle()
+                        if (tmpFile.exists() && tmpFile.length() > 1024L && tmpFile.renameTo(finalFile)) {
+                            // 仅保留最近 24 张驻车四向留证照
+                            snapDir.listFiles()
+                                ?.filter { it.isFile && it.name.startsWith("park_") && it.name.endsWith(".jpg") }
+                                ?.sortedByDescending { it.lastModified() }
+                                ?.drop(24)
+                                ?.forEach { runCatching { it.delete() } }
+                            finalFile
+                        } else {
+                            runCatching { tmpFile.delete() }
+                            null
+                        }
+                    }.getOrNull()
+                    onSaved(saved)
+                },
+                "xingrui-park-quad-jpeg",
+            ).apply {
+                priority = Thread.MIN_PRIORITY + 1
+                isDaemon = true
+                start()
+            }
         }
 
         private fun startNewEncoderSegment(dir: File) {
@@ -692,6 +851,8 @@ object SharedBdstarEvsPipeline {
             uTexMatLoc = GLES20.glGetUniformLocation(programId, "uTexMatrix")
             uTexLoc = GLES20.glGetUniformLocation(programId, "sTexture")
             uDimLoc = GLES20.glGetUniformLocation(programId, "uDim")
+            uUndistortLoc = GLES20.glGetUniformLocation(programId, "uUndistort")
+            uFlipFrontLoc = GLES20.glGetUniformLocation(programId, "uFlipFrontQuad")
 
             val texIds = IntArray(1)
             GLES20.glGenTextures(1, texIds, 0)

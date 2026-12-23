@@ -109,9 +109,13 @@ object VehicleProbeExporter {
         return null
     }
 
-    /** 后台线程调用：执行一次只读驾驶模式 / 座椅 / 后视镜坐标快照捕获并纳入 Diff。 */
+    /** 后台线程调用：按车主点击的当前所处档位名（顺序完全自由）执行一次 VHAL + AdaptAPI 只读快照捕获并纳入 Diff。 */
     fun captureDriveModeSnapshot(context: Context, label: String): Result<String> = runCatching {
-        val backend = AndroidCarPropertyBackend(context.applicationContext)
+        val appCtx = context.applicationContext
+        val adaptExtras = runCatching {
+            E02HardwareProbe.sampleAdaptDriveModeSnapshotReadOnly(appCtx)
+        }.getOrDefault(emptyMap())
+        val backend = AndroidCarPropertyBackend(appCtx)
         try {
             check(backend.connect()) { "CarPropertyService 连接失败：${backend.availabilityReason ?: "unknown"}" }
             val deadline = System.currentTimeMillis() + 1_500L
@@ -120,13 +124,30 @@ object VehicleProbeExporter {
             }
             check(backend.isConnected) { "CarPropertyService 连接超时" }
             val catalog = backend.discoverProperties()
-            val snap = driveModeCaptureSession.captureFromBackend(label, backend, catalog)
-            val diffs = driveModeCaptureSession.computeDiffs()
-            val driveCandidates = diffs.count { it.isDriveModeCandidate }
-            "已采集「$label」（${snap.values.size} 项），累计 ${driveModeCaptureSession.snapshotCount()} 组快照，" +
-                "发现 ${diffs.size} 项跳变（驾驶模式候选 $driveCandidates 项）"
+            driveModeCaptureSession.captureFromBackend(label, backend, catalog, adaptExtras)
+            formatFriendlyDriveModeProgress()
         } finally {
             runCatching { backend.close() }
+        }
+    }
+
+    internal fun formatFriendlyDriveModeProgress(): String {
+        val labels = driveModeCaptureSession.snapshotLabels()
+        val count = labels.size
+        val chain = labels.joinToString(" → ")
+        return when {
+            count == 0 -> "先点一下车子当前正处于的档位作为 ① 号基准，再每切一档点对应按钮（顺序不限）"
+            count == 1 -> "已记基准 ①「${labels.first()}」，请去原车切到下一档后再回来点对应按钮"
+            count < 4 -> {
+                val diffs = driveModeCaptureSession.computeDiffs()
+                val cands = diffs.count { it.isDriveModeCandidate }
+                "已记 $count/4（$chain）· 捕获 $cands 项候选跳变，请继续切剩余 ${4 - count} 档"
+            }
+            else -> {
+                val diffs = driveModeCaptureSession.computeDiffs()
+                val cands = diffs.count { it.isDriveModeCandidate }
+                "✓ 4 档已全部录齐（$chain）！锁定 $cands 项候选信号，点右侧「导出 U 盘」即可保存"
+            }
         }
     }
 
