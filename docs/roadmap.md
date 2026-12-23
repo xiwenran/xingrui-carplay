@@ -4,7 +4,11 @@
 
 ## 当前主线
 
-- 🚧 **`v0.2.5`「10 秒 360 触发 & 驾驶模式 4 档」四通道实时信号抓手安全与兼容性加固（分支 `feat/v0.2-foundation-ci`）**：在 `v0.2.4`（`0f0bc9e`）新增零常驻纯只读 `SignalBurstRecorder.kt` 基础上，完成 4 项冷眼代码审计阻断修复：① 接入 `STRMODE` 熄火 `<=100ms` 断电总闸与 `Activity.onDestroy()` 瞬时中止（打断轮询睡眠、强杀 `logcat`/`dumpsys` 子进程并释放全部句柄）；② 亿咖通 AdaptAPI `registerFunctionValueWatcher` 兼容 `int[]` / `(int, watcher)` / `(watcher)` 三重载并如实记录状态（不再静默失败）；③ 子进程 reader 切换线程安全列表并补齐 `unregisterConnectWatcher` 防泄漏；④ VHAL 基线改为 `0x21xxxxxx` 厂商私有段绝对优先排序，避免被标准属性挤占 420 项预算。
+- ✅ **`v0.3.0` iOS 26 纯白液态玻璃 UI 重塑、10.2" 仪表高德三指飞屏、单消费者四路 360 录像回放与 FineTune 音效（分支 `feat/v0.2-foundation-ci`，全量单测与 1920×1080 实机渲染截图核验通过，待实车上车核验）**：
+  - ✅ **正前方 10.2" 液晶仪表高德地图自动 + 三指飞屏**：移除 `DISPLAY_FEATURE_KNOBS` 消除高德四角方向标；实装 `ClusterMapPresentationController` + `DimClusterBridge`（`SCREEN_TYPE_ALT=111` 30fps `"DashboardMapDisplay"` + TBT 路口转向 + 单句歌词，平时保持原车默认仪表，**仅开始导航自动飞屏到正前方小屏、结束导航自动退回原车仪表**，同时保留原车同款**三指左滑手动飞屏 / 三指右滑收回**，`STRMODE <=100ms` 无损归还）。
+  - ✅ **单消费者 `bdstar.render.engine` 四路 360 盲区与 U 盘自动循环录像 + 大屏视频回放**：`SharedBdstarEvsPipeline` 单一 EGL14 OES 消费源零冲突分发至 `<35 km/h` 转向盲区浮窗（要求有效新鲜车速样本）与外置 USB `MediaCodec` H.264 循环录像（内置 eMMC 零写入、跳过 `XingruiLockedEvents`、`STRMODE <=35ms` 极速断电释放）；上线大屏原生「记录仪与视频」中心（支持四路/单路 GPU `Matrix` 裁剪回放、一键加锁、手机快传，以及真实 `P` 档 + `0 km/h` 驻车门禁保护的 U 盘 MP4 视频播放）。
+  - ✅ **方向盘切歌、音量、「你好星瑞」语音播控与左右滑动跟手度全链路提速**：接入 `ecarx.xsf.MEDIA_CENTER_SERVICE`（`SOURCE_TYPE_ONLINE=6` + `isSupportVrCtrlPlayStatus=true` + 350ms 去重），配合 AirPlay HID + `iAP2 0x6802` 50ms 脉冲双路唤醒休眠态 QQ 音乐；开启 Android `requestUnbufferedDispatch` 零缓冲触控直通、2 帧滑动测速窗口与多指固定槽位映射、Wi-Fi WMM `DSCP EF` 高优通道与预编译零分配 `bplist` 触控报文，并将 E02 MTK 120Hz 视频硬解等待周期从 `8ms` 收紧至 `1.5ms`、移除左上角 1/8 单指边缘误吞。
+  - ✅ **iOS 26 纯白液态玻璃与原生 CarPlay 大字号体系 + 自研《星瑞安装助手》2 步极简安装**：默认浅色冰霜液态玻璃 + 真实 `Regular / Medium / SemiBold` 三字重与原生 CarPlay 大字号；点击 CarPlay 左侧「星瑞」车标直达 5 项设置与记录仪中心（三指下拉呼出无 `✕` 居中车控卡）；全滑动调温/调风/吹风三段轨（`吹窗 → 吹面 → 吹脚`），上线「座椅通风 / 座椅加热」一键默认档位 + 联动空调温度预设；移除与前仪表重复的胎压/油量/水温大面积图卡与「行程与保养」页；`FineTune` 12 组官方 10 段 EQ 预设 + 分屏 4 组常用音效快切条；新增超轻量纯白 `:installer` 模块《星瑞安装助手》（`<100KB`、`AOSP platform` 签名、成对整包 OTA `update.zip` 自动替换旧 `DeviceManager.apk` 并配原厂无痕还原卸载包）与设置页「从车载 U 盘一键升级」。
 
 ## 实车采样已核实结论与剩余对账项
 
@@ -46,6 +50,7 @@
 
 ## 已关闭与已完成索引
 
+- ✅ **`v0.2.5` 四通道实时信号抓手安全加固与实车 `v0.2` 探针采集**（`b087bd8`，2026-12-22）：完成 `STRMODE <=100ms` 瞬时中止加固并采集回传 `xingrui_probe_v02_20261222_214356.txt`。
 - ✅ **原车免拆公签通道与 Mac 制盘诊断工具箱落地**（2026-12-19）：完成 `DeviceManager` 公签安装、一键制盘脚本与 Obsidian 操作指南沉淀。
 - ✅ **`v0.1.0` 首轮实车上车采样与无线根因定位**（`95a87d8`，2026-12-20）：验证 `640dp` 密度适配，导出 79 KB 实车诊断报告，锁定普通 UID `10045` 被吉利 Android 9 `WifiService` 拦截 `CHANGE_WIFI_STATE` 根因。
 - ✅ **`v0.2.3` CarPlay 触摸防粘滞、三层极简弹窗架构、门窗提醒 3 次封顶、MiSans 字体与 R8 防逆向加固**（`09efb62`，2026-12-21）：3 轮独立审查闭环，安装包瘦身 81% 至 `9.5 MB`，通过 GitHub Actions `50830315218` 系统共签交付。

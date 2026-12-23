@@ -41,7 +41,7 @@ object CarPlayTouchMapper {
         for (index in 0 until count) {
             contacts.add(
                 AirPlayContact(
-                    id = index,
+                    id = event.getPointerId(index),
                     x = ((event.getX(index) - rect[0]) / rect[2]).coerceIn(0.0, 1.0),
                     y = ((event.getY(index) - rect[1]) / rect[3]).coerceIn(0.0, 1.0),
                     down = !allUp && index != liftedIndex,
@@ -49,5 +49,47 @@ object CarPlayTouchMapper {
             )
         }
         return contacts
+    }
+
+    /**
+     * 提取单次 MotionEvent 的触控帧序列：当 ACTION_MOVE 携带系统历史采样点时，
+     * 附带紧邻的最后 1 个历史采样点 + 当前采样点，确保 iOS 桌面翻页与地图甩动获得真实瞬时脱手速度。
+     */
+    fun contactBatches(
+        event: MotionEvent,
+        viewWidth: Int,
+        viewHeight: Int,
+        streamWidth: Int = viewWidth,
+        streamHeight: Int = viewHeight,
+    ): List<List<AirPlayContact>> {
+        val width = viewWidth.coerceAtLeast(1)
+        val height = viewHeight.coerceAtLeast(1)
+        return contactBatches(
+            event,
+            contentRect(width, height, streamWidth.coerceAtLeast(1), streamHeight.coerceAtLeast(1)),
+        )
+    }
+
+    fun contactBatches(event: MotionEvent, rect: DoubleArray): List<List<AirPlayContact>> {
+        require(rect.size == 4 && rect[2] > 0 && rect[3] > 0)
+        if (event.actionMasked == MotionEvent.ACTION_MOVE && event.historySize > 0) {
+            val count = minOf(MAX_CONTACTS, event.pointerCount)
+            val histIdx = event.historySize - 1
+            val trailingHistory = ArrayList<AirPlayContact>(count)
+            for (index in 0 until count) {
+                trailingHistory.add(
+                    AirPlayContact(
+                        id = event.getPointerId(index),
+                        x = ((event.getHistoricalX(index, histIdx) - rect[0]) / rect[2]).coerceIn(0.0, 1.0),
+                        y = ((event.getHistoricalY(index, histIdx) - rect[1]) / rect[3]).coerceIn(0.0, 1.0),
+                        down = true,
+                    ),
+                )
+            }
+            val current = contacts(event, rect)
+            return if (current.isEmpty()) listOf(trailingHistory) else listOf(trailingHistory, current)
+        }
+        val current = contacts(event, rect)
+        return if (current.isEmpty()) emptyList() else listOf(current)
     }
 }

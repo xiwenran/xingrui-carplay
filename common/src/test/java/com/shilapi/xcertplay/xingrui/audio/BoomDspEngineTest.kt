@@ -333,4 +333,33 @@ class BoomDspEngineTest {
             assertTrue(channelRms(navBuf, left = true) > 0.05)
         }
     }
+
+    @Test
+    fun fineTuneTwelvePresetsAndLegacyAliasesMatchExactSpecification() {
+        assertEquals(12, BoomPreset.entries.size)
+        assertEquals((0..11).toList(), BoomPreset.entries.map { it.nativeId })
+
+        assertEquals(BoomPreset.MOVIE, BoomPreset.XINGRUI_BOOM)
+        assertEquals(BoomPreset.VOCAL_CLARITY, BoomPreset.VOCAL_PODCAST)
+        assertEquals(BoomPreset.BASS_BOOST, BoomPreset.DEEP_BASS)
+        assertEquals(1.22f, BoomPreset.MOVIE.defaultStereoWidth, 1e-5f)
+
+        val expected = mapOf(
+            BoomPreset.FLAT_BYPASS to floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
+            BoomPreset.LOUDNESS to floatArrayOf(5f, 4f, 2f, 0f, -2f, -2f, 0f, 2f, 4f, 5f),
+            BoomPreset.MOVIE to floatArrayOf(4f, 4f, 3f, -1f, -1f, 1f, 3f, 3f, 2f, 1f),
+            BoomPreset.LATE_NIGHT to floatArrayOf(-6f, -4f, -2f, 0f, 0f, 1f, 2f, 2f, 1f, 0f),
+            BoomPreset.POP to floatArrayOf(3f, 3f, 2f, 0f, -1f, 1f, 2f, 3f, 3f, 4f),
+            BoomPreset.BASS_BOOST to floatArrayOf(6f, 6f, 5f, -1f, 0f, 0f, 0f, 0f, 0f, 0f),
+            BoomPreset.ROCK to floatArrayOf(4f, 3f, 2f, 0f, -1f, 0f, 2f, 3f, 2f, 1f),
+            BoomPreset.ELECTRONIC to floatArrayOf(7f, 6f, 4f, 0f, -2f, -2f, 1f, 3f, 4f, 3f),
+            BoomPreset.RNB to floatArrayOf(4f, 4f, 3f, 1f, -1f, 0f, 2f, 3f, 3f, 2f),
+            BoomPreset.ACOUSTIC to floatArrayOf(0f, 1f, 2f, 2f, 1f, 0f, 1f, 2f, 2f, 1f),
+            BoomPreset.VOCAL_CLARITY to floatArrayOf(-4f, -2f, -1f, -3f, 0f, 2f, 4f, 4f, 1f, 0f),
+            BoomPreset.PODCAST to floatArrayOf(-6f, -4f, -2f, -1f, 0f, 2f, 4f, 3f, 1f, 0f),
+        )
+        expected.forEach { (preset, gains) ->
+            assertArrayEquals("Mismatch for ${preset.name}", gains, preset.copyBandGainsDb(), 1e-5f)
+        }
+    }
 }

@@ -43,8 +43,14 @@ object LanApkInstaller {
             return InstallOutcome.Failed("待安装 APK 文件不存在或不可读")
         }
         val appContext = context.applicationContext
+        val hasPrivilegedInstallGrant = android.os.Process.myUid() == android.os.Process.SYSTEM_UID ||
+            ContextCompat.checkSelfPermission(
+                appContext,
+                "android.permission.INSTALL_PACKAGES",
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+        if (!hasPrivilegedInstallGrant &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !appContext.packageManager.canRequestPackageInstalls()
         ) {
             val permIntent = Intent(

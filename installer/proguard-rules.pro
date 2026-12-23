@@ -1,0 +1,4 @@
+-keep class com.xili.xingrui.installer.InstallerMainActivity { *; }
+-keep class com.xili.xingrui.installer.StrSleepAdbReceiver { *; }
+-keep class com.xili.xingrui.installer.InstallStatusReceiver { *; }
+-dontwarn android.os.SystemProperties

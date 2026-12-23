@@ -95,12 +95,15 @@ class XingruiVehicleActuator(
 
     /**
      * 驾驶模式四档白名单校准表：仅允许 4 个互异的官方实车整数枚举值，严禁写入未校准整数。
+     * 实车标定安全门禁：`verifiedOnVehicle` 默认为 `false`——在实车完成唯一可写属性与 4 档枚举标定前，
+     * 严禁向未确认的 `0x2140A595` 发送 VHAL 写指令！
      */
     data class DriveModeCalibration(
         val ecoValue: Int,
         val comfortValue: Int,
         val sportValue: Int,
         val smartValue: Int,
+        val verifiedOnVehicle: Boolean = false,
     ) {
         init {
             val all = setOf(ecoValue, comfortValue, sportValue, smartValue)
@@ -130,6 +133,7 @@ class XingruiVehicleActuator(
                 comfortValue = 2,
                 sportValue = 3,
                 smartValue = 4,
+                verifiedOnVehicle = false,
             )
         }
     }
@@ -218,7 +222,7 @@ class XingruiVehicleActuator(
         return setDriveModeRawChecked(rawValue, mode.label, allowSettingsFallback)
     }
 
-    /** 内部严格白名单入口：任何不在当前已校准 4 枚举集合内的整数一律拒写。 */
+    /** 内部严格白名单入口：任何不在当前已校准 4 枚举集合内的整数，或未完成实车标定时一律拒写 0x2140A595。 */
     internal fun setDriveModeRawChecked(
         rawValue: Int,
         label: String = "raw=$rawValue",
@@ -230,6 +234,25 @@ class XingruiVehicleActuator(
             return ActuatorResult.Rejected(
                 "驾驶模式白名单拦截：值 $rawValue 不在已校准 4 档集合 ${calib.allowedValues} 中",
             )
+        }
+
+        // 未完成实车 4 档可写枚举标定时，严禁向 0x2140A595 发送任何 VHAL 写指令：
+        // - 后台点火自动恢复 (allowSettingsFallback=false)：静默跳过不抢屏；
+        // - 用户手动点按 (allowSettingsFallback=true)：直接拉起原车设置兜底。
+        if (!calib.verifiedOnVehicle) {
+            val unverifiedReason = "驾驶模式 VHAL 属性 0x2140A595 尚未完成实车 4 档标定，已拦截直写"
+            if (!allowSettingsFallback) {
+                return ActuatorResult.Rejected("drive_mode_unverified_on_vehicle")
+            }
+            val launched = runCatching { transport.launchCarDriveModeSettingsFallback() }.getOrDefault(false)
+            return if (launched) {
+                ActuatorResult.FallbackLaunched(
+                    reason = unverifiedReason,
+                    detail = "已打开原车设置供手动切换「$label」",
+                )
+            } else {
+                ActuatorResult.Rejected(unverifiedReason)
+            }
         }
 
         // 先检查动力域是否在线（未点火 ACC 态 st=3 离线时，不消耗 1s 节流槽且后台自动恢复绝不抢屏弹设置）
@@ -535,6 +558,37 @@ class XingruiVehicleActuator(
             }
         }
 
+    /**
+     * 16) 原车全屏 360 环视单动作受控白名单开关（VHAL 0x2140A654: 3=打开 / 4=关闭）：
+     * - 仅允许打开时在车速 `< 15 km/h`（低速挪车兜底态）且满足 `>= 500ms` 防抖时单次写入 `3`；
+     * - 关闭复位支持 `urgentReset = true`，确保一键退出与 `STRMODE <= 100ms` 熄火时必达写 `4`。
+     */
+    fun setOemAvmDisplaySwitch(
+        open: Boolean,
+        currentSpeedKmh: Float,
+        urgentReset: Boolean = false,
+    ): ActuatorResult {
+        if (closed) return ActuatorResult.Rejected("actuator closed")
+        if (open && (!currentSpeedKmh.isFinite() || currentSpeedKmh < 0f || currentSpeedKmh >= AVM_VHAL_FALLBACK_MAX_SPEED_KMH)) {
+            return ActuatorResult.Rejected(
+                "车速 ${currentSpeedKmh} km/h 超出原车 360 VHAL 兜底安全闸 (<15 km/h)，已拒写 0x2140A654",
+            )
+        }
+        return guardedWrite("oem_avm_switch", AVM_COOLDOWN_MS, urgentReset = !open && urgentReset) {
+            val raw = if (open) AVM_SWITCH_OPEN_VALUE else AVM_SWITCH_CLOSE_VALUE
+            val vhal = transport.writeVhalInt(VHAL_AVM_DISPLAY_SWITCH, 0, raw)
+            if (vhal.success) {
+                ActuatorResult.Applied(
+                    vhal.channelName,
+                    raw,
+                    if (open) "已请求开启原车 360 (0x2140A654=3)" else "已关闭复位原车 360 (0x2140A654=4)",
+                )
+            } else {
+                ActuatorResult.Failed("原车 360 开关写入失败: ${vhal.detail}")
+            }
+        }
+    }
+
     private fun guardedWrite(
         actionKey: String,
         cooldownMs: Long,
@@ -608,6 +662,11 @@ class XingruiVehicleActuator(
         // 防抖冷却硬门槛
         const val COMFORT_COOLDOWN_MS = 300L
         const val DRIVE_MODE_COOLDOWN_MS = 1_000L
+        const val AVM_COOLDOWN_MS = 500L
+        const val AVM_VHAL_FALLBACK_MAX_SPEED_KMH = 15.0f
+        const val VHAL_AVM_DISPLAY_SWITCH = 0x2140A654
+        const val AVM_SWITCH_OPEN_VALUE = 3
+        const val AVM_SWITCH_CLOSE_VALUE = 4
 
         // E02 25 款星瑞实车 184420 探针证实 VHAL 0x15600503 合法区间为 16.0..32.0°C
         const val TEMP_MIN_C = 16.0f

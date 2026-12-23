@@ -64,6 +64,23 @@ class SharedPreferencesClimateStore(context: Context) : ClimatePreferencesStore 
                 KEY_SCREEN_BRIGHTNESS_PERCENT,
                 ClimatePreferences.DEFAULT_SCREEN_BRIGHTNESS_PERCENT,
             ),
+            defaultSeatVentLevel = sharedPrefs.getInt(
+                KEY_DEFAULT_SEAT_VENT_LEVEL,
+                ClimatePreferences.DEFAULT_SEAT_VENT_LEVEL,
+            ),
+            defaultSeatVentTempC = sharedPrefs.getFloat(
+                KEY_DEFAULT_SEAT_VENT_TEMP_C,
+                ClimatePreferences.DEFAULT_SEAT_VENT_TEMP_C,
+            ),
+            defaultSeatHeatLevel = sharedPrefs.getInt(
+                KEY_DEFAULT_SEAT_HEAT_LEVEL,
+                ClimatePreferences.DEFAULT_SEAT_HEAT_LEVEL,
+            ),
+            defaultSeatHeatTempC = sharedPrefs.getFloat(
+                KEY_DEFAULT_SEAT_HEAT_TEMP_C,
+                ClimatePreferences.DEFAULT_SEAT_HEAT_TEMP_C,
+            ),
+            seatPresetLinkTempEnabled = sharedPrefs.getBoolean(KEY_SEAT_PRESET_LINK_TEMP, true),
         ).normalized()
     }
 
@@ -86,6 +103,11 @@ class SharedPreferencesClimateStore(context: Context) : ClimatePreferencesStore 
             .putInt(KEY_NIGHT_EYE_SHIELD_DIM_PERCENT, norm.nightEyeShieldDimPercent)
             .putBoolean(KEY_AUTO_BRIGHTNESS_ENABLED, norm.autoBrightnessEnabled)
             .putInt(KEY_SCREEN_BRIGHTNESS_PERCENT, norm.screenBrightnessPercent)
+            .putInt(KEY_DEFAULT_SEAT_VENT_LEVEL, norm.defaultSeatVentLevel)
+            .putFloat(KEY_DEFAULT_SEAT_VENT_TEMP_C, norm.defaultSeatVentTempC)
+            .putInt(KEY_DEFAULT_SEAT_HEAT_LEVEL, norm.defaultSeatHeatLevel)
+            .putFloat(KEY_DEFAULT_SEAT_HEAT_TEMP_C, norm.defaultSeatHeatTempC)
+            .putBoolean(KEY_SEAT_PRESET_LINK_TEMP, norm.seatPresetLinkTempEnabled)
             .apply()
     }
 
@@ -107,5 +129,10 @@ class SharedPreferencesClimateStore(context: Context) : ClimatePreferencesStore 
         private const val KEY_NIGHT_EYE_SHIELD_DIM_PERCENT = "night_eye_shield_dim_percent"
         private const val KEY_AUTO_BRIGHTNESS_ENABLED = "auto_brightness_enabled"
         private const val KEY_SCREEN_BRIGHTNESS_PERCENT = "screen_brightness_percent"
+        private const val KEY_DEFAULT_SEAT_VENT_LEVEL = "default_seat_vent_level"
+        private const val KEY_DEFAULT_SEAT_VENT_TEMP_C = "default_seat_vent_temp_c"
+        private const val KEY_DEFAULT_SEAT_HEAT_LEVEL = "default_seat_heat_level"
+        private const val KEY_DEFAULT_SEAT_HEAT_TEMP_C = "default_seat_heat_temp_c"
+        private const val KEY_SEAT_PRESET_LINK_TEMP = "seat_preset_link_temp"
     }
 }

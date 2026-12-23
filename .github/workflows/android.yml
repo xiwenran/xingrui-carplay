@@ -73,18 +73,22 @@ jobs:
           ./gradlew
           :shared:testDebugUnitTest
           :common:testDebugUnitTest
+          :installer:testDebugUnitTest
           :common:lintDebug
           :mobile:lintDebug
           :automotive:lintDebug
+          :installer:lintDebug
           :mobile:assembleRelease
           :automotive:assembleRelease
+          :installer:assembleRelease
           --stacktrace
 
-      - name: Verify signed hardened release APKs
+      - name: Verify signed hardened release APKs and build paired OTA packages
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
 
@@ -94,14 +98,22 @@ jobs:
             -storepass "${ANDROID_KEYSTORE_PASSWORD}" \
             -alias "${ANDROID_KEY_ALIAS}" | sha256sum | cut -d ' ' -f 1)"
 
-          for apk in mobile/build/outputs/apk/release/mobile-release.apk automotive/build/outputs/apk/release/automotive-release.apk; do
+          for apk in \
+            mobile/build/outputs/apk/release/mobile-release.apk \
+            automotive/build/outputs/apk/release/automotive-release.apk \
+            installer/build/outputs/apk/release/installer-release.apk; do
             signer_info="$("${apksigner}" verify --verbose --print-certs "${apk}")"
             echo "${signer_info}"
             actual_cert="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<< "${signer_info}")"
             test "${actual_cert,,}" = "${expected_cert,,}"
           done
 
-      - name: Upload signed hardened release APKs
+          python3 installer/ota/build_ota_packages.py \
+            --installer-apk installer/build/outputs/apk/release/installer-release.apk \
+            --update-binary-gz installer/ota/update-binary.gz \
+            --out-dir build/ota-packages
+
+      - name: Upload signed hardened release APKs and OTA packages
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/upload-artifact@v4
         with:
@@ -109,6 +121,8 @@ jobs:
           path: |
             mobile/build/outputs/apk/release/mobile-release.apk
             automotive/build/outputs/apk/release/automotive-release.apk
+            installer/build/outputs/apk/release/installer-release.apk
+            build/ota-packages/**
           if-no-files-found: error
 
   release:
@@ -173,14 +187,21 @@ jobs:
           ./gradlew
           :shared:testDebugUnitTest
           :common:testDebugUnitTest
+          :installer:testDebugUnitTest
           :common:lintRelease
           :mobile:lintRelease
           :automotive:lintRelease
+          :installer:lintRelease
           :automotive:assembleRelease
           :mobile:assembleRelease
+          :installer:assembleRelease
           --stacktrace
 
-      - name: Verify and collect signed APKs
+      - name: Verify and collect signed APKs and OTA packages
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
 
@@ -188,15 +209,27 @@ jobs:
           safe_tag="${GITHUB_REF_NAME//\//-}"
           mobile_apk="$(find mobile/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' -print -quit)"
           automotive_apk="$(find automotive/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' -print -quit)"
+          installer_apk="$(find installer/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' -print -quit)"
           test -n "${mobile_apk}"
           test -n "${automotive_apk}"
+          test -n "${installer_apk}"
 
           apksigner="${ANDROID_HOME}/build-tools/36.0.0/apksigner"
           "${apksigner}" verify --verbose --print-certs "${mobile_apk}"
           "${apksigner}" verify --verbose --print-certs "${automotive_apk}"
+          "${apksigner}" verify --verbose --print-certs "${installer_apk}"
 
-          cp "${mobile_apk}" "release/xcertplay-mobile-${safe_tag}.apk"
-          cp "${automotive_apk}" "release/xcertplay-automotive-${safe_tag}.apk"
+          cp "${mobile_apk}" "release/XingruiCarPlay-${safe_tag}-mobile.apk"
+          cp "${automotive_apk}" "release/XingruiCarPlay-${safe_tag}-automotive.apk"
+          cp "${installer_apk}" "release/XingruiInstaller-${safe_tag}.apk"
+
+          python3 installer/ota/build_ota_packages.py \
+            --installer-apk "${installer_apk}" \
+            --update-binary-gz installer/ota/update-binary.gz \
+            --out-dir build/ota-packages
+
+          (cd build/ota-packages && zip -r "../../release/XingruiInstaller-OTA-${safe_tag}.zip" install uninstall)
+          (cd release && sha256sum *.apk *.zip > SHA256SUMS.txt)
 
       - name: Upload APKs to the tag release
         env:
@@ -209,4 +242,4 @@ jobs:
               --verify-tag \
               --generate-notes
           fi
-          gh release upload "${GITHUB_REF_NAME}" release/*.apk --clobber
+          gh release upload "${GITHUB_REF_NAME}" release/*.apk release/*.zip release/SHA256SUMS.txt --clobber

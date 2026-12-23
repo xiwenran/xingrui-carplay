@@ -9,10 +9,11 @@ package com.shilapi.xcertplay.airplay
 object AirPlayInfoPlist {
     const val MAIN_UUID = "b7e6c5a0-1111-4000-8000-000000000001"
     const val ALT_UUID = "b7e6c5a0-2222-4000-8000-000000000002"
+    const val DEFAULT_CLUSTER_INITIAL_URL = "maps:/car/instrumentcluster/map"
+    const val CLUSTER_MAX_FPS = 30
 
     private const val STREAM_TYPE_MAIN_SCREEN = 110
     private const val STREAM_TYPE_ALT_SCREEN = 111
-    private const val DISPLAY_FEATURE_KNOBS = 0x02
     private const val DISPLAY_FEATURE_HIGH_FIDELITY_TOUCH = 0x08
     private const val CARPLAY_FEATURES = 0x615653aee2L
     private const val CARPLAY_AUDIO_FEATURES = 0x10004540a00L
@@ -25,7 +26,14 @@ object AirPlayInfoPlist {
     private const val CONSTRAINT_ANYTIME = 100
 
     fun build(config: AirPlayConfig, enabledFeatures: Set<String>? = null): Map<String, Any?> {
-        val cluster = config.cluster.takeIf { enabledFeatures == null || "altScreen" in enabledFeatures }
+        val cluster = config.cluster
+            ?.takeIf { enabledFeatures == null || "altScreen" in enabledFeatures }
+            ?.let { alt ->
+                alt.copy(
+                    fps = alt.fps.coerceAtMost(CLUSTER_MAX_FPS),
+                    initialUrl = alt.initialUrl ?: DEFAULT_CLUSTER_INITIAL_URL,
+                )
+            }
         val displays = arrayListOf<Any?>(
             displayEntry(config.main, STREAM_TYPE_MAIN_SCREEN, MAIN_UUID),
         )
@@ -57,7 +65,6 @@ object AirPlayInfoPlist {
         }
         info["hidDevices"] = listOf(
             AirPlayHid.touchHidDevice(config.main.widthPixels, config.main.heightPixels, MAIN_UUID),
-            AirPlayHid.knobHidDevice(MAIN_UUID),
             AirPlayHid.mediaHidDevice(MAIN_UUID),
             AirPlayHid.telephonyHidDevice(MAIN_UUID),
         )
@@ -126,6 +133,7 @@ object AirPlayInfoPlist {
         )
         val fps = AirPlayDisplaySettings.sanitizeFps(display.fps)
 
+        val isMain = type == STREAM_TYPE_MAIN_SCREEN
         val entry = linkedMapOf<String, Any?>(
             "uuid" to uuid,
             "type" to type,
@@ -136,8 +144,8 @@ object AirPlayInfoPlist {
             "heightPixelsMax" to display.heightPixels,
             "widthPhysical" to widthPhysical,
             "heightPhysical" to heightPhysical,
-            "features" to (DISPLAY_FEATURE_HIGH_FIDELITY_TOUCH or DISPLAY_FEATURE_KNOBS),
-            "primaryInputDevice" to display.primaryInputDevice,
+            "features" to if (isMain) DISPLAY_FEATURE_HIGH_FIDELITY_TOUCH else 0,
+            "primaryInputDevice" to if (isMain) 1 else display.primaryInputDevice,
         )
 
         if (display.viewAreas.isEmpty()) {

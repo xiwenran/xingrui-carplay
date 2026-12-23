@@ -197,7 +197,6 @@ private class CarPlayRemotePlayer(
         this.snapshot = snapshot
         if (snapshot.nowPlaying == null) {
             metadataKey = null
-            playlist = null
         }
         invalidateState()
     }
@@ -219,22 +218,25 @@ private class CarPlayRemotePlayer(
                 Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE,
             )
             .setPlaybackState(
-                if (nowPlaying == null || nowPlaying.status == Iap2PlaybackStatus.STOPPED) {
+                if (nowPlaying == null) {
+                    if (snapshot.controlsAvailable) Player.STATE_READY else Player.STATE_IDLE
+                } else if (nowPlaying.status == Iap2PlaybackStatus.STOPPED) {
                     Player.STATE_IDLE
                 } else {
                     Player.STATE_READY
                 },
             )
+            // Always keep the 3-item sentinel playlist so previous/next media-button commands
+            // remain active even before the first iAP2 NowPlayingUpdate arrives.
+            .setPlaylist(playlist(nowPlaying, snapshot.artwork))
+            .setCurrentMediaItemIndex(1)
         if (nowPlaying != null) {
-            // Internal sentinels keep standard previous/next commands callable around the current item.
-            state.setPlaylist(playlist(nowPlaying, snapshot.artwork))
-                .setCurrentMediaItemIndex(1)
-                .setContentPositionMs(
-                    PositionSupplier.getExtrapolating(
-                        nowPlaying.currentPositionMillis(),
-                        if (nowPlaying.status == Iap2PlaybackStatus.PLAYING) 1f else 0f,
-                    ),
-                )
+            state.setContentPositionMs(
+                PositionSupplier.getExtrapolating(
+                    nowPlaying.currentPositionMillis(),
+                    if (nowPlaying.status == Iap2PlaybackStatus.PLAYING) 1f else 0f,
+                ),
+            )
         }
         return state.build()
     }
@@ -266,21 +268,21 @@ private class CarPlayRemotePlayer(
     }
 
     private fun playlist(
-        nowPlaying: Iap2NowPlayingState,
+        nowPlaying: Iap2NowPlayingState?,
         artwork: CarPlayArtwork?,
     ): List<MediaItemData> {
         val nextKey = MetadataKey(
-            title = nowPlaying.title ?: nowPlaying.appName,
-            artist = nowPlaying.artist,
-            album = nowPlaying.album,
-            durationMillis = nowPlaying.durationMillis,
-            queueIndex = nowPlaying.queueIndex,
-            queueCount = nowPlaying.queueCount,
+            title = nowPlaying?.title ?: nowPlaying?.appName ?: PLACEHOLDER_TITLE,
+            artist = nowPlaying?.artist,
+            album = nowPlaying?.album,
+            durationMillis = nowPlaying?.durationMillis,
+            queueIndex = nowPlaying?.queueIndex,
+            queueCount = nowPlaying?.queueCount,
             artwork = artwork,
         )
         playlist?.takeIf { metadataKey == nextKey }?.let { return it }
 
-        val metadata = nowPlaying.toMediaMetadata(artwork)
+        val metadata = nowPlaying?.toMediaMetadata(artwork) ?: placeholderMediaMetadata()
         val mediaItem = MediaItem.Builder()
             .setMediaId(MEDIA_ID)
             .setMediaMetadata(metadata)
@@ -288,7 +290,7 @@ private class CarPlayRemotePlayer(
         val itemData = MediaItemData.Builder(MEDIA_ID)
             .setMediaItem(mediaItem)
             .setMediaMetadata(metadata)
-            .setDurationUs(nowPlaying.durationMillis?.times(1_000) ?: C.TIME_UNSET)
+            .setDurationUs(nowPlaying?.durationMillis?.times(1_000) ?: C.TIME_UNSET)
             .build()
         return listOf(
             itemData.buildUpon().setUid(PREVIOUS_UID).build(),
@@ -299,6 +301,12 @@ private class CarPlayRemotePlayer(
             playlist = it
         }
     }
+
+    private fun placeholderMediaMetadata(): MediaMetadata =
+        MediaMetadata.Builder()
+            .setTitle(PLACEHOLDER_TITLE)
+            .setIsPlayable(true)
+            .build()
 
     private fun Iap2NowPlayingState.toMediaMetadata(artwork: CarPlayArtwork?): MediaMetadata =
         MediaMetadata.Builder()
@@ -331,6 +339,7 @@ private class CarPlayRemotePlayer(
             this == Iap2PlaybackStatus.SEEKING_BACKWARD
 
     private companion object {
+        const val PLACEHOLDER_TITLE = "CarPlay"
         const val MEDIA_ID = "carplay-now-playing"
         const val PREVIOUS_UID = "carplay-previous"
         const val NEXT_UID = "carplay-next"

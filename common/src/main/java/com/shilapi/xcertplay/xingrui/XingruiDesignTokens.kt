@@ -12,6 +12,7 @@ import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -41,6 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -56,13 +58,13 @@ import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.shilapi.xcertplay.host.R
@@ -73,7 +75,7 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 星瑞原生与 CarPlay 投屏四页主导航枚举（全系统零顶栏，统一左侧垂直导航轨）。
+ * 星瑞原生与 CarPlay 投屏四页主导航枚举（兼容宿主页面路由）。
  */
 enum class XingruiPrimaryPage(val shortLabel: String) {
     NAV_SPLIT("导航"),
@@ -83,11 +85,12 @@ enum class XingruiPrimaryPage(val shortLabel: String) {
 }
 
 /**
- * Apple WWDC26 / iOS 27 CarPlay 液态玻璃设计令牌唯一真源：
- * 1) 同心圆角几何（R_outer = R_inner + Padding）：外层玻璃面板 26dp、滑柱 22dp、功能磁贴 18dp、分段外槽 16dp / 滑块 12dp；
- * 2) 真·液态玻璃通透双外观：浅色冰川珍珠白蓝 + 顶部柔和镜面高光；深色午夜深海靛蓝 + 透底星云玻璃 + 纯白瓷感激活态；
- * 3) Android 9 (API 28) 零实时高斯模糊、零 Modifier.shadow 离屏渲染：全部玻璃高光与微托底均由 drawWithCache 单帧 Canvas 绘制（< 0.3ms）；
- * 4) 1600dp 车载视网膜画布克制字号阶梯：主读数 34–44sp、分区标题 24sp、功能键 19–20sp、状态副词 16–18sp，充足留白不臃肿。
+ * iOS 26 纯白液态玻璃（Liquid Glass）＋ 原生 Apple CarPlay 大字号设计令牌唯一真源：
+ * 1) 默认浅色冰霜透白液态玻璃主题：柔焦冰蓝云雾基底（#DFE9F5）+ 半透明霜白折射面板 + 纯白高瓷激活胶囊（#FFFFFF）；
+ * 2) 严格对齐 Apple 官方文本色阶（#1C1C1E 主字 / #636366 次级字 / #8E8E93 辅助字）与真实 Regular(400) / Medium(500) / SemiBold(600) 字重层次；
+ * 3) 1440dp 车载视网膜画布（1920px 宽屏下 density = 1.3333x）原生 CarPlay 大字号阶梯：
+ *    - 侧栏一级目录 28sp (=37.3px)、主胶囊标题 26–32sp (=35–43px)、页面大标题 34sp (=45.3px)、滑柱大读数 40–42sp (=53–56px)、副字 19–22sp (=25–29px)；
+ * 4) 卡片与浮层启用柔和悬浮景深阴影与 1.5dp 斜向镜面高光边框，60fps 视频主画面保持零 CPU 像素拷贝。
  */
 @Immutable
 data class XingruiTokens(
@@ -128,132 +131,134 @@ data class XingruiTokens(
 )
 
 object XingruiDesignTokens {
-    val BrandGreen = Color(0xFF30D158)
+    val BrandGreen = Color(0xFF34C759)
+    val AccentCoolBlue = Color(0xFF0A84FF)
+    val AccentIceBlue = Color(0xFF1FA7FA)
+    val AccentWarmOrange = Color(0xFFFF6B2C)
+    val AccentSunAmber = Color(0xFFFF9F0A)
+    val AccentSiriIndigo = Color(0xFF4C66F5)
+    val PorcelainWhite = Color(0xFFFFFFFF)
+    val PorcelainInkPrimary = Color(0xFF1C1C1E)
+    val PorcelainInkSecondary = Color(0xFF636366)
+    val PorcelainInkTertiary = Color(0xFF8E8E93)
     const val TabularFeature = "tnum"
 
     /**
-     * 免费可商用 MiSans 几何黑体（3927 汉字 + 等宽数字子集，三字重对齐 Apple PingFang SC / SF Pro 比例气质）。
+     * 使用系统原生无衬线字体家族（Flyme Sans / Noto Sans CJK SC）：
+     * 完整具备真实 Regular(400) / Medium(500) / SemiBold(600) 字重区分，彻底消除全粗体贴纸感。
      */
-    val XingruiSansFamily: FontFamily = FontFamily(
-        Font(R.font.xingrui_sans_medium, FontWeight.Normal),
-        Font(R.font.xingrui_sans_medium, FontWeight.Medium),
-        Font(R.font.xingrui_sans_semibold, FontWeight.SemiBold),
-        Font(R.font.xingrui_sans_bold, FontWeight.Bold),
-        Font(R.font.xingrui_sans_bold, FontWeight.ExtraBold),
-    )
+    val XingruiSansFamily: FontFamily = FontFamily.SansSerif
 
-    /** 统一等宽数字样式：显式绑定 XingruiSansFamily，避免 Text(style=...) 覆盖 LocalTextStyle 回退 Roboto。 */
+    /** 统一等宽数字样式，消除滑动调温与播放计时抖动。 */
     val TabularTextStyle: TextStyle = TextStyle(
         fontFamily = XingruiSansFamily,
         fontFeatureSettings = TabularFeature,
     )
 
-    // 1920px 宽屏下 density = 1.20x，等效 1600dp 宽（兼顾 1920×1080 与 1920×968 零裁切）
-    const val BaseCanvasLongEdgeDp = 1600f
+    // 1920px 宽屏下 density = 1.3333x（1dp = 1.3333px，定稿 CSS px * 0.75 = dp/sp）
+    const val BaseCanvasLongEdgeDp = 1440f
     val EdgePadDp = 14.dp
-    val RailWidthDp = 104.dp
-    val StageStartDp = 132.dp // 14 + 104 + 14
+    val RailWidthDp = 96.dp
+    val StageStartDp = 124.dp
 
-    // 同心圆角阶梯
-    val RadiusShell = 26.dp
-    val RadiusPillar = 22.dp
-    val RadiusCard = 18.dp
-    val RadiusSegTrack = 16.dp
-    val RadiusSegThumb = 12.dp
+    // iOS 26 Liquid Glass 大圆角体系（与 Neon 定稿 50px/64px/72px 1:1 对应）
+    val RadiusShell = 36.dp
+    val RadiusPillar = 52.dp
+    val RadiusCard = 28.dp
+    val RadiusSegTrack = 44.dp
+    val RadiusSegThumb = 38.dp
 
-    // 柔和 Apple 冰川蓝语义渐变（替代刺眼高饱和彩虹色）
     val AccentBlueGradientColors = listOf(
-        Color(0xFF5AC8FA),
+        Color(0xFF45BEFF),
         Color(0xFF0A84FF),
     )
     val AccentBlueHorizontalBrush: Brush = Brush.horizontalGradient(AccentBlueGradientColors)
     val AccentBlueVerticalBrush: Brush = Brush.verticalGradient(AccentBlueGradientColors)
 
-    // 兼容历史引用：收敛为柔和低饱和 Apple 流光色板
     val SiriGradientColors = listOf(
         Color(0xFF64D2FF),
-        Color(0xFF3B8DFF),
-        Color(0xFF7D7AFF),
+        Color(0xFF0A84FF),
+        Color(0xFF5E7BFF),
         Color(0xFF5AC8FA),
     )
     val SiriHorizontalBrush: Brush = Brush.horizontalGradient(SiriGradientColors)
     val SiriVerticalBrush: Brush = Brush.verticalGradient(SiriGradientColors)
 
     fun forMode(darkMode: Boolean): XingruiTokens = if (darkMode) {
-        // Apple CarPlay 午夜深海靛蓝液态玻璃
+        // 夜间柔和通透深空毛玻璃（开启态依然为纯白高瓷胶囊 #FFFFFF）
         XingruiTokens(
             darkMode = true,
-            windowBg = Color(0xFF0A1022),
-            railBg = Color(0xCC131B32),
-            railActiveBg = Color(0xFFFFFFFF),
-            cardBg = Color(0xD817203A),
-            cardBgBottom = Color(0xC211182E),
-            popoverBg = Color(0xF2151E37),
-            popoverBgBottom = Color(0xEC10172B),
-            subtleFill = Color(0x8A263252),
-            subtleHover = Color(0xA6324066),
-            activePillBg = Color(0xFFFFFFFF),
-            activePillText = Color(0xFF111420),
-            activePillSubText = Color(0xFF545D70),
-            hairline = Color(0x18FFFFFF),
-            topSpecular = Color(0x36FFFFFF),
-            rimBottom = Color(0x10FFFFFF),
-            tileRim = Color(0x20FFFFFF),
-            activeRim = Color(0x36FFFFFF),
-            accentBlue = Color(0xFF4CA8FF),
-            accentBlueSoft = Color(0x284CA8FF),
-            inkPrimary = Color(0xFFF5F8FF),
-            inkSecondary = Color(0xFFAEBBD6),
-            inkMuted = Color(0xFF7B88A8),
-            primaryBtnBg = Color(0xFFFFFFFF),
-            primaryBtnText = Color(0xFF111420),
+            windowBg = Color(0xFF141821),
+            railBg = Color(0xCC1E2430),
+            railActiveBg = PorcelainWhite,
+            cardBg = Color(0xD4222836),
+            cardBgBottom = Color(0xC41A1F2B),
+            popoverBg = Color(0xE0252C3B),
+            popoverBgBottom = Color(0xD41B212D),
+            subtleFill = Color(0x7A343D4F),
+            subtleHover = Color(0x993E485C),
+            activePillBg = PorcelainWhite,
+            activePillText = PorcelainInkPrimary,
+            activePillSubText = PorcelainInkSecondary,
+            hairline = Color(0x22FFFFFF),
+            topSpecular = Color(0x48FFFFFF),
+            rimBottom = Color(0x16FFFFFF),
+            tileRim = Color(0x28FFFFFF),
+            activeRim = Color(0x55FFFFFF),
+            accentBlue = AccentCoolBlue,
+            accentBlueSoft = Color(0x290A84FF),
+            inkPrimary = Color(0xFFF5F7FA),
+            inkSecondary = Color(0xFFB6C0D0),
+            inkMuted = Color(0xFF8892A4),
+            primaryBtnBg = PorcelainWhite,
+            primaryBtnText = PorcelainInkPrimary,
             iosSwitchGreen = Color(0xFF30D158),
             brandGreen = Color(0xFF30D158),
             brandGreenSoft = Color(0x2E30D158),
-            brandGreenText = Color(0xFF4AE371),
-            warmArrow = Color(0xFFFF5E57),
-            coolArrow = Color(0xFF3A9BFF),
-            warningAmber = Color(0xFFFF9F0A),
+            brandGreenText = Color(0xFF3CE068),
+            warmArrow = AccentWarmOrange,
+            coolArrow = AccentCoolBlue,
+            warningAmber = AccentSunAmber,
             dangerRed = Color(0xFFFF453A),
-            dangerSoftBg = Color(0x2EFF453A),
+            dangerSoftBg = Color(0x28FF453A),
         )
     } else {
-        // Apple HIG 浅色纯净白瓷液态玻璃（彻底去灰提纯：清透云白基底 + 高亮纯白卡片 + 极净微霜控件）
+        // 1:1 复刻 Neon 定稿：iOS 26 冰霜纯白液态玻璃色板（#DFE9F5 冰蓝丝绸底 + 半透霜白面板 + 清透冰蓝玻璃槽 + #FFFFFF 高瓷胶囊）
         XingruiTokens(
             darkMode = false,
-            windowBg = Color(0xFFEDF1F7),
-            railBg = Color(0xEBFFFFFF),
-            railActiveBg = Color(0xFFFFFFFF),
-            cardBg = Color(0xF7FFFFFF),
-            cardBgBottom = Color(0xEEFAFCFF),
-            popoverBg = Color(0xFCFFFFFF),
-            popoverBgBottom = Color(0xF6F8FBFF),
-            subtleFill = Color(0xFFF3F6FA),
-            subtleHover = Color(0xFFE9EFF7),
-            activePillBg = Color(0xFFFFFFFF),
-            activePillText = Color(0xFF111827),
-            activePillSubText = Color(0xFF5B6578),
-            hairline = Color(0x12152238),
-            topSpecular = Color(0xFFFFFFFF),
-            rimBottom = Color(0x261B2A4A),
-            tileRim = Color(0x181B2A4A),
-            activeRim = Color(0x1E16243D),
-            accentBlue = Color(0xFF007AFF),
-            accentBlueSoft = Color(0x16007AFF),
-            inkPrimary = Color(0xFF111827),
-            inkSecondary = Color(0xFF5B6578),
-            inkMuted = Color(0xFF8B95A8),
-            primaryBtnBg = Color(0xFF111827),
-            primaryBtnText = Color(0xFFFFFFFF),
-            iosSwitchGreen = Color(0xFF34C759),
-            brandGreen = Color(0xFF34C759),
-            brandGreenSoft = Color(0x2234C759),
+            windowBg = Color(0xFFDFE9F5),
+            railBg = Color(0xC4F4F8FE),
+            railActiveBg = PorcelainWhite,
+            cardBg = Color(0xDCF7FAFF),
+            cardBgBottom = Color(0xCCEAF2FC),
+            popoverBg = Color(0xF5FAFCFF),
+            popoverBgBottom = Color(0xEFF0F6FE),
+            subtleFill = Color(0x75C5D8F0),
+            subtleHover = Color(0x94BAD0EC),
+            activePillBg = PorcelainWhite,
+            activePillText = PorcelainInkPrimary,
+            activePillSubText = PorcelainInkSecondary,
+            hairline = Color(0x161C2C48),
+            topSpecular = Color(0xF5FFFFFF),
+            rimBottom = Color(0x52FFFFFF),
+            tileRim = Color(0x9EFFFFFF),
+            activeRim = Color(0xFFFFFFFF),
+            accentBlue = AccentCoolBlue,
+            accentBlueSoft = Color(0x1F0A84FF),
+            inkPrimary = PorcelainInkPrimary,
+            inkSecondary = PorcelainInkSecondary,
+            inkMuted = PorcelainInkTertiary,
+            primaryBtnBg = PorcelainWhite,
+            primaryBtnText = PorcelainInkPrimary,
+            iosSwitchGreen = BrandGreen,
+            brandGreen = BrandGreen,
+            brandGreenSoft = Color(0x2434C759),
             brandGreenText = Color(0xFF1B9A3E),
-            warmArrow = Color(0xFFFF3B30),
-            coolArrow = Color(0xFF007AFF),
-            warningAmber = Color(0xFFFF9500),
-            dangerRed = Color(0xFFFF3B30),
-            dangerSoftBg = Color(0x16FF3B30),
+            warmArrow = AccentWarmOrange,
+            coolArrow = AccentCoolBlue,
+            warningAmber = AccentSunAmber,
+            dangerRed = Color(0xFFE02E24),
+            dangerSoftBg = Color(0x18FF3B30),
         )
     }
 
@@ -285,8 +290,7 @@ private object CarPlayWallpaperCache {
 }
 
 /**
- * 预烘焙 Apple CarPlay 冰川珍珠（浅色）/ 午夜深海（深色）单张壁纸底板：
- * 进程级缓存浅/深各 1 张 480×270 离屏纹理（跨页切 Tab 零重建），运行期每帧仅 1 次贴图绘制，0 实时模糊。
+ * 预烘焙 iOS 26 冰霜丝绸液态玻璃壁纸（进程级单张 640×360 缓存，给半透明毛玻璃面板提供真实折射层次，运行期单次贴图 0 开销）。
  */
 @Composable
 fun XingruiLiquidAmbientBackdrop(
@@ -309,90 +313,90 @@ fun XingruiLiquidAmbientBackdrop(
 }
 
 private fun buildPrebakedCarPlaySilkWallpaper(darkMode: Boolean): ImageBitmap {
-    val w = 480
-    val h = 270
+    val w = 640
+    val h = 360
     val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
     val canvas = android.graphics.Canvas(bmp)
     val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
 
     if (darkMode) {
-        // 午夜深海纯正靛蓝基底（对齐 iOS27 深色参考稿，无脏紫灰）
         paint.shader = android.graphics.LinearGradient(
             0f, 0f, w.toFloat(), h.toFloat(),
             intArrayOf(
-                android.graphics.Color.rgb(11, 18, 42),
-                android.graphics.Color.rgb(20, 31, 64),
-                android.graphics.Color.rgb(13, 21, 48),
+                android.graphics.Color.rgb(18, 22, 31),
+                android.graphics.Color.rgb(26, 32, 44),
+                android.graphics.Color.rgb(17, 21, 29),
             ),
             floatArrayOf(0f, 0.52f, 1f),
             android.graphics.Shader.TileMode.CLAMP,
         )
         canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), paint)
 
-        // 右上柔和深空星蓝光晕
         paint.shader = android.graphics.RadialGradient(
-            w * 0.72f, h * 0.16f, w * 0.62f,
+            w * 0.18f, h * 0.20f, w * 0.55f,
             intArrayOf(
-                android.graphics.Color.argb(128, 46, 86, 178),
-                android.graphics.Color.argb(0, 16, 26, 58),
+                android.graphics.Color.argb(65, 58, 108, 182),
+                android.graphics.Color.argb(0, 20, 25, 36),
             ),
             null,
             android.graphics.Shader.TileMode.CLAMP,
         )
         canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), paint)
 
-        // 左下微凉深海蓝弧光
         paint.shader = android.graphics.RadialGradient(
-            w * 0.18f, h * 0.85f, w * 0.52f,
+            w * 0.82f, h * 0.24f, w * 0.52f,
             intArrayOf(
-                android.graphics.Color.argb(95, 36, 68, 146),
-                android.graphics.Color.argb(0, 12, 20, 44),
+                android.graphics.Color.argb(48, 86, 110, 156),
+                android.graphics.Color.argb(0, 18, 22, 31),
             ),
             null,
             android.graphics.Shader.TileMode.CLAMP,
         )
         canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), paint)
-
-        // 极细腻 38° 斜向玻璃折光微丝（复刻参考稿背景高级折光线条）
-        paint.shader = null
-        paint.color = android.graphics.Color.argb(30, 130, 175, 255)
-        paint.strokeWidth = 1.6f
-        paint.style = android.graphics.Paint.Style.STROKE
-        canvas.drawLine(w * 0.18f, h.toFloat(), w * 0.72f, 0f, paint)
-        paint.color = android.graphics.Color.argb(16, 160, 200, 255)
-        canvas.drawLine(w * 0.56f, h.toFloat(), w.toFloat(), h * 0.24f, paint)
     } else {
-        // Apple HIG 纯净云雪浅雾基底（通透洁净，烘托纯白卡片零脏灰）
+        // 1:1 复刻 Neon 定稿冰霜浅景壁纸（纯净柔蓝 + 暖瓷白丝绸光晕，给半透明面板提供晶莹透光层次）
         paint.shader = android.graphics.LinearGradient(
             0f, 0f, w.toFloat(), h.toFloat(),
             intArrayOf(
-                android.graphics.Color.rgb(235, 240, 248),
-                android.graphics.Color.rgb(242, 245, 250),
-                android.graphics.Color.rgb(233, 239, 247),
+                android.graphics.Color.rgb(206, 225, 246),
+                android.graphics.Color.rgb(227, 238, 250),
+                android.graphics.Color.rgb(209, 224, 243),
             ),
             floatArrayOf(0f, 0.50f, 1f),
             android.graphics.Shader.TileMode.CLAMP,
         )
         canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), paint)
 
-        // 左上极柔和天光微蓝光晕
+        // 左上冰蓝丝绸柔光带
         paint.shader = android.graphics.RadialGradient(
-            w * 0.18f, h * 0.12f, w * 0.55f,
+            w * 0.16f, h * 0.20f, w * 0.58f,
             intArrayOf(
-                android.graphics.Color.argb(95, 206, 226, 255),
-                android.graphics.Color.argb(0, 238, 243, 250),
+                android.graphics.Color.argb(140, 132, 190, 250),
+                android.graphics.Color.argb(0, 223, 233, 245),
             ),
             null,
             android.graphics.Shader.TileMode.CLAMP,
         )
         canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), paint)
 
-        // 右下柔和纯白珠光
+        // 右上暖白瓷柔光带
         paint.shader = android.graphics.RadialGradient(
-            w * 0.82f, h * 0.80f, w * 0.58f,
+            w * 0.78f, h * 0.18f, w * 0.52f,
             intArrayOf(
-                android.graphics.Color.argb(140, 255, 255, 255),
-                android.graphics.Color.argb(0, 236, 241, 248),
+                android.graphics.Color.argb(175, 255, 251, 245),
+                android.graphics.Color.argb(0, 225, 235, 247),
+            ),
+            null,
+            android.graphics.Shader.TileMode.CLAMP,
+        )
+        canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), paint)
+
+        // 右下柔和晴空蓝柔光带
+        paint.shader = android.graphics.RadialGradient(
+            w * 0.72f, h * 0.86f, w * 0.56f,
+            intArrayOf(
+                android.graphics.Color.argb(120, 152, 198, 244),
+                android.graphics.Color.argb(0, 218, 230, 245),
             ),
             null,
             android.graphics.Shader.TileMode.CLAMP,
@@ -404,8 +408,8 @@ private fun buildPrebakedCarPlaySilkWallpaper(darkMode: Boolean): ImageBitmap {
 }
 
 /**
- * WWDC26 真·液态玻璃外层面板：
- * 单次 drawWithCache 绘制通透垂直渐变底面 + 上亮下隐的镜面边缘高光（零实时阴影、零死板黑实框）。
+ * iOS 26 Liquid Glass 外层大面板：
+ * 配备柔和悬浮景深阴影（ambient/spot 低不透明度蓝灰弥散）+ 半透明霜白斜向渐变 + 1.5dp 镜面高光描边。
  */
 @Composable
 fun LiquidGlassShell(
@@ -427,21 +431,36 @@ fun LiquidGlassShell(
         isPopover -> tokens.popoverBgBottom
         else -> tokens.cardBgBottom
     }
+    val elevation = if (isPopover) 22.dp else 12.dp
+    val shadowTint = if (tokens.darkMode) Color(0x66000000) else Color(0x28122444)
 
     Box(
         modifier = modifier
+            .shadow(
+                elevation = elevation,
+                shape = shape,
+                ambientColor = shadowTint,
+                spotColor = shadowTint,
+            )
             .clip(shape)
             .drawWithCache {
                 val radiusPx = cornerRadius.toPx()
                 val cr = CornerRadius(radiusPx, radiusPx)
-                val fillBrush = Brush.verticalGradient(listOf(topBg, bottomBg))
-                val rimBrush = Brush.verticalGradient(
-                    listOf(
-                        if (isPopover) tokens.topSpecular else tokens.topSpecular,
-                        tokens.rimBottom,
-                    ),
+                val fillBrush = Brush.linearGradient(
+                    colors = listOf(topBg, bottomBg, topBg.copy(alpha = (topBg.alpha * 0.96f).coerceIn(0f, 1f))),
+                    start = Offset.Zero,
+                    end = Offset(size.width, size.height),
                 )
-                val strokeW = 1.dp.toPx()
+                val rimBrush = Brush.linearGradient(
+                    colors = listOf(
+                        tokens.topSpecular,
+                        tokens.rimBottom,
+                        tokens.topSpecular.copy(alpha = (tokens.topSpecular.alpha * 0.85f).coerceIn(0f, 1f)),
+                    ),
+                    start = Offset.Zero,
+                    end = Offset(size.width, size.height),
+                )
+                val strokeW = 1.5.dp.toPx()
                 val half = strokeW / 2f
                 onDrawBehind {
                     drawRoundRect(
@@ -462,15 +481,27 @@ fun LiquidGlassShell(
     }
 }
 
-/** 功能磁贴激活态语义色板：实车余光 0.1 秒分清开关状态。 */
 enum class XingruiTileTone {
     PRIMARY_BLUE,
     WARM_ORANGE,
     WHITE_PILL,
+    ACTIVE_GREEN,
+    SIRI_INDIGO,
+    ;
+
+    fun semanticAccentColor(tokens: XingruiTokens): Color = when (this) {
+        PRIMARY_BLUE -> XingruiDesignTokens.AccentIceBlue
+        WARM_ORANGE -> XingruiDesignTokens.AccentWarmOrange
+        ACTIVE_GREEN -> tokens.iosSwitchGreen
+        SIRI_INDIGO -> XingruiDesignTokens.AccentSiriIndigo
+        WHITE_PILL -> tokens.accentBlue
+    }
 }
 
 /**
- * WWDC26 同心圆角功能磁贴（开启态鲜明实心主题色 + 纯白字/图标，关闭态清透灰蓝底，一眼分清开关）。
+ * iOS 26 Liquid Glass 功能胶囊 / 磁贴：
+ * - 开启激活态：纯白高瓷底（#FFFFFF）＋ 柔和悬浮投影 ＋ 镜面高光内缘 ＋ #1C1C1E 清晰深炭字；
+ * - 待机关闭态：清透冰蓝液态毛玻璃槽（subtleFill）＋ 细腻白高光描边。
  */
 @Composable
 fun LiquidBentoTile(
@@ -483,48 +514,67 @@ fun LiquidBentoTile(
     content: @Composable (fgColor: Color, subColor: Color) -> Unit,
 ) {
     val shape = RoundedCornerShape(cornerRadius)
-    val bg = if (!active) {
-        tokens.subtleFill
-    } else {
-        when (activeTone) {
-            XingruiTileTone.PRIMARY_BLUE -> tokens.accentBlue
-            XingruiTileTone.WARM_ORANGE -> Color(0xFFFF6B2C)
-            XingruiTileTone.WHITE_PILL -> tokens.activePillBg
-        }
-    }
-    val fg = if (!active) {
-        tokens.inkPrimary
-    } else if (activeTone == XingruiTileTone.WHITE_PILL) {
-        tokens.activePillText
-    } else {
-        Color.White
-    }
-    val sub = if (!active) {
-        tokens.inkSecondary
-    } else if (activeTone == XingruiTileTone.WHITE_PILL) {
-        tokens.activePillSubText
-    } else {
-        Color.White.copy(alpha = 0.86f)
-    }
-    val rimColor = if (active) Color.White.copy(alpha = 0.34f) else tokens.tileRim
+    val fg = if (!active) tokens.inkPrimary else tokens.activePillText
+    val sub = if (!active) tokens.inkSecondary else tokens.inkMuted
+    val shadowTint = if (tokens.darkMode) Color(0x52000000) else Color(0x22122444)
 
     Box(
         modifier = modifier
+            .then(
+                if (active) {
+                    Modifier.shadow(
+                        elevation = 9.dp,
+                        shape = shape,
+                        ambientColor = shadowTint,
+                        spotColor = shadowTint,
+                    )
+                } else {
+                    Modifier
+                },
+            )
             .clip(shape)
             .drawWithCache {
                 val rPx = cornerRadius.toPx()
-                val strokeW = 0.85.dp.toPx()
+                val strokeW = 1.25.dp.toPx()
                 val half = strokeW / 2f
-                val rimBrush = Brush.verticalGradient(
-                    if (active) {
-                        listOf(Color.White.copy(alpha = 0.75f), rimColor)
-                    } else {
-                        listOf(rimColor, rimColor.copy(alpha = rimColor.alpha * 0.75f))
-                    },
-                )
+                val fillBrush = if (active) {
+                    Brush.verticalGradient(
+                        listOf(
+                            Color(0xFFFFFFFF),
+                            Color(0xFFFAFBFD),
+                        ),
+                    )
+                } else {
+                    Brush.linearGradient(
+                        colors = listOf(
+                            tokens.subtleFill,
+                            tokens.subtleFill.copy(alpha = (tokens.subtleFill.alpha * 0.78f).coerceIn(0f, 1f)),
+                        ),
+                        start = Offset.Zero,
+                        end = Offset(size.width, size.height),
+                    )
+                }
+                val rimBrush = if (active) {
+                    Brush.verticalGradient(
+                        listOf(
+                            Color.White,
+                            tokens.activeRim.copy(alpha = 0.75f),
+                        ),
+                    )
+                } else {
+                    Brush.linearGradient(
+                        colors = listOf(
+                            tokens.tileRim,
+                            tokens.tileRim.copy(alpha = (tokens.tileRim.alpha * 0.35f).coerceIn(0f, 1f)),
+                            tokens.tileRim.copy(alpha = (tokens.tileRim.alpha * 0.75f).coerceIn(0f, 1f)),
+                        ),
+                        start = Offset.Zero,
+                        end = Offset(size.width, size.height),
+                    )
+                }
                 onDrawBehind {
                     drawRoundRect(
-                        color = bg,
+                        brush = fillBrush,
                         cornerRadius = CornerRadius(rPx, rPx),
                     )
                     drawRoundRect(
@@ -539,6 +589,229 @@ fun LiquidBentoTile(
             .clickable(onClick = onClick),
     ) {
         content(fg, sub)
+    }
+}
+
+/**
+ * 座椅通风 / 加热档位指示圆点（公开共享组件）。
+ */
+@Composable
+fun SeatLevelDots(
+    level: Int,
+    maxLevel: Int = 3,
+    activeColor: Color,
+    inactiveColor: Color,
+    dotSize: Dp = 6.dp,
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        for (i in 1..maxLevel) {
+            Box(
+                modifier = Modifier
+                    .size(dotSize)
+                    .clip(CircleShape)
+                    .background(if (i <= level) activeColor else inactiveColor),
+            )
+        }
+    }
+}
+
+// ==================== 精致 Apple SF Symbol 风格车载矢量微图标集 ====================
+
+/** 暖阳 / 亮度 SF Symbol 矢量图标。 */
+@Composable
+fun XingruiSfSunIcon(
+    tint: Color = XingruiDesignTokens.AccentSunAmber,
+    size: Dp = 36.dp,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.size(size)) {
+        val s = this.size.minDimension
+        val c = Offset(s * 0.5f, s * 0.5f)
+        drawCircle(color = tint, radius = s * 0.21f, center = c)
+        val stroke = (s * 0.082f).coerceAtLeast(2f)
+        val rInner = s * 0.31f
+        val rOuter = s * 0.43f
+        for (deg in 0 until 360 step 45) {
+            val rad = Math.toRadians(deg.toDouble())
+            val cos = kotlin.math.cos(rad).toFloat()
+            val sin = kotlin.math.sin(rad).toFloat()
+            drawLine(
+                color = tint,
+                start = Offset(c.x + cos * rInner, c.y + sin * rInner),
+                end = Offset(c.x + cos * rOuter, c.y + sin * rOuter),
+                strokeWidth = stroke,
+                cap = StrokeCap.Round,
+            )
+        }
+    }
+}
+
+/** 四叶冰蓝空调风扇 SF Symbol 矢量图标。 */
+@Composable
+fun XingruiSfFanIcon(
+    tint: Color = XingruiDesignTokens.AccentIceBlue,
+    size: Dp = 36.dp,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.size(size)) {
+        val s = this.size.minDimension
+        val cx = s * 0.5f
+        val cy = s * 0.5f
+        val blade1 = Path().apply {
+            moveTo(cx, cy)
+            cubicTo(cx, s * 0.34f, s * 0.62f, s * 0.16f, s * 0.74f, s * 0.21f)
+            cubicTo(s * 0.85f, s * 0.25f, s * 0.83f, s * 0.41f, s * 0.71f, s * 0.47f)
+            cubicTo(s * 0.64f, s * 0.50f, s * 0.56f, cy, cx, cy)
+            close()
+        }
+        val blade2 = Path().apply {
+            moveTo(cx, cy)
+            cubicTo(s * 0.66f, cy, s * 0.84f, s * 0.62f, s * 0.79f, s * 0.74f)
+            cubicTo(s * 0.75f, s * 0.85f, s * 0.59f, s * 0.83f, s * 0.53f, s * 0.71f)
+            cubicTo(s * 0.50f, s * 0.64f, cy, s * 0.56f, cx, cy)
+            close()
+        }
+        val blade3 = Path().apply {
+            moveTo(cx, cy)
+            cubicTo(cx, s * 0.66f, s * 0.38f, s * 0.84f, s * 0.26f, s * 0.79f)
+            cubicTo(s * 0.15f, s * 0.75f, s * 0.17f, s * 0.59f, s * 0.29f, s * 0.53f)
+            cubicTo(s * 0.36f, s * 0.50f, s * 0.44f, cy, cx, cy)
+            close()
+        }
+        val blade4 = Path().apply {
+            moveTo(cx, cy)
+            cubicTo(s * 0.34f, cy, s * 0.16f, s * 0.38f, s * 0.21f, s * 0.26f)
+            cubicTo(s * 0.25f, s * 0.15f, s * 0.41f, s * 0.17f, s * 0.47f, s * 0.29f)
+            cubicTo(s * 0.50f, s * 0.36f, cy, s * 0.44f, cx, cy)
+            close()
+        }
+        drawPath(blade1, tint)
+        drawPath(blade2, tint)
+        drawPath(blade3, tint)
+        drawPath(blade4, tint)
+        drawCircle(Color.White, radius = s * 0.085f, center = Offset(cx, cy))
+        drawCircle(tint, radius = s * 0.045f, center = Offset(cx, cy))
+    }
+}
+
+/** 吹风模式三态（0=吹窗, 1=吹面, 2=吹脚）乘员剪影+方向风箭 SF Symbol 图标。 */
+@Composable
+fun XingruiSfAirflowIcon(
+    modeIndex: Int,
+    tint: Color,
+    size: Dp = 36.dp,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.size(size)) {
+        val s = this.size.minDimension
+        val stroke = (s * 0.072f).coerceAtLeast(2f)
+        // 右侧坐姿乘员剪影
+        drawCircle(color = tint, radius = s * 0.095f, center = Offset(s * 0.66f, s * 0.29f))
+        val seatBody = Path().apply {
+            moveTo(s * 0.59f, s * 0.44f)
+            lineTo(s * 0.52f, s * 0.67f)
+            lineTo(s * 0.80f, s * 0.67f)
+        }
+        drawPath(
+            path = seatBody,
+            color = tint,
+            style = Stroke(width = s * 0.115f, cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
+        when (modeIndex) {
+            0 -> {
+                // 吹窗（左斜向上箭头）
+                drawLine(tint, Offset(s * 0.18f, s * 0.52f), Offset(s * 0.34f, s * 0.24f), stroke, StrokeCap.Round)
+                val head = Path().apply {
+                    moveTo(s * 0.20f, s * 0.26f)
+                    lineTo(s * 0.35f, s * 0.23f)
+                    lineTo(s * 0.37f, s * 0.38f)
+                }
+                drawPath(head, tint, style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            }
+            1 -> {
+                // 吹面（水平向右直吹箭头）
+                drawLine(tint, Offset(s * 0.17f, s * 0.36f), Offset(s * 0.43f, s * 0.36f), stroke, StrokeCap.Round)
+                val head = Path().apply {
+                    moveTo(s * 0.34f, s * 0.26f)
+                    lineTo(s * 0.45f, s * 0.36f)
+                    lineTo(s * 0.34f, s * 0.46f)
+                }
+                drawPath(head, tint, style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            }
+            else -> {
+                // 吹脚（斜向下箭头）
+                drawLine(tint, Offset(s * 0.20f, s * 0.50f), Offset(s * 0.38f, s * 0.72f), stroke, StrokeCap.Round)
+                val head = Path().apply {
+                    moveTo(s * 0.25f, s * 0.72f)
+                    lineTo(s * 0.39f, s * 0.73f)
+                    lineTo(s * 0.39f, s * 0.59f)
+                }
+                drawPath(head, tint, style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            }
+        }
+    }
+}
+
+/** 座椅通风（座椅轮廓 + 三道柔和冰蓝微风）SF Symbol 图标。 */
+@Composable
+fun XingruiSfSeatVentIcon(
+    tint: Color = XingruiDesignTokens.AccentIceBlue,
+    size: Dp = 44.dp,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.size(size)) {
+        val s = this.size.minDimension
+        val seatStroke = (s * 0.115f).coerceAtLeast(2.4f)
+        val seat = Path().apply {
+            moveTo(s * 0.30f, s * 0.20f)
+            lineTo(s * 0.24f, s * 0.64f)
+            lineTo(s * 0.66f, s * 0.64f)
+        }
+        drawPath(seat, tint, style = Stroke(width = seatStroke, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        drawLine(tint, Offset(s * 0.24f, s * 0.78f), Offset(s * 0.64f, s * 0.78f), (s * 0.08f).coerceAtLeast(2f), StrokeCap.Round)
+
+        val waveStroke = (s * 0.062f).coerceAtLeast(1.8f)
+        for (idx in 0..2) {
+            val y = s * (0.28f + idx * 0.12f)
+            val wPath = Path().apply {
+                moveTo(s * 0.44f, y)
+                cubicTo(s * 0.54f, y - s * 0.05f, s * 0.64f, y + s * 0.05f, s * 0.76f, y)
+            }
+            drawPath(wPath, tint, style = Stroke(width = waveStroke, cap = StrokeCap.Round))
+        }
+    }
+}
+
+/** 座椅加热（座椅轮廓 + 三道向上升腾暖橙热波纹）SF Symbol 图标。 */
+@Composable
+fun XingruiSfSeatHeatIcon(
+    tint: Color = XingruiDesignTokens.AccentWarmOrange,
+    size: Dp = 44.dp,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.size(size)) {
+        val s = this.size.minDimension
+        val seatStroke = (s * 0.115f).coerceAtLeast(2.4f)
+        val seat = Path().apply {
+            moveTo(s * 0.28f, s * 0.22f)
+            lineTo(s * 0.23f, s * 0.66f)
+            lineTo(s * 0.68f, s * 0.66f)
+        }
+        drawPath(seat, tint, style = Stroke(width = seatStroke, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        drawLine(tint, Offset(s * 0.24f, s * 0.79f), Offset(s * 0.66f, s * 0.79f), (s * 0.08f).coerceAtLeast(2f), StrokeCap.Round)
+
+        val waveStroke = (s * 0.062f).coerceAtLeast(1.8f)
+        for (idx in 0..2) {
+            val x = s * (0.46f + idx * 0.13f)
+            val hPath = Path().apply {
+                moveTo(x, s * 0.50f)
+                cubicTo(x - s * 0.045f, s * 0.40f, x + s * 0.045f, s * 0.30f, x, s * 0.20f)
+            }
+            drawPath(hPath, tint, style = Stroke(width = waveStroke, cap = StrokeCap.Round))
+        }
     }
 }
 
@@ -581,7 +854,7 @@ fun XingruiGeelyShieldLogo(
 }
 
 /**
- * 104dp 宽、26dp 同心圆角、全系统零顶栏一体化左侧垂直导航轨（清爽干练、全矢量图标）。
+ * 96dp 宽一体化左侧垂直导航轨（保留宿主兼容）。
  */
 @Composable
 fun XingruiLeftNavigationRail(
@@ -614,208 +887,73 @@ fun XingruiLeftNavigationRail(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 18.dp, bottom = 14.dp, start = 8.dp, end = 8.dp),
+                .padding(top = 16.dp, bottom = 14.dp, start = 8.dp, end = 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Text(
                 text = clockText,
                 color = tokens.inkPrimary,
                 fontSize = 22.sp,
-                fontWeight = FontWeight.Bold,
+                fontWeight = FontWeight.SemiBold,
                 style = XingruiDesignTokens.TabularTextStyle,
                 maxLines = 1,
             )
-            Spacer(Modifier.height(3.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(tokens.iosSwitchGreen),
-                )
-                Text(
-                    text = "在线",
-                    color = tokens.inkSecondary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                )
-            }
-
-            Spacer(Modifier.height(20.dp))
-
+            Spacer(Modifier.height(18.dp))
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                RailNavButton(
-                    label = "导航",
-                    active = currentPage == XingruiPrimaryPage.NAV_SPLIT,
-                    tokens = tokens,
-                    onClick = { onSelectPage(XingruiPrimaryPage.NAV_SPLIT) },
-                ) { tint ->
-                    Canvas(Modifier.size(23.dp)) {
-                        val w = size.width
-                        val h = size.height
-                        val p = Path().apply {
-                            moveTo(w * 0.50f, h * 0.12f)
-                            lineTo(w * 0.84f, h * 0.86f)
-                            lineTo(w * 0.50f, h * 0.68f)
-                            lineTo(w * 0.16f, h * 0.86f)
-                            close()
-                        }
-                        drawPath(p, color = tint)
-                    }
-                }
-                RailNavButton(
-                    label = "小组件",
-                    active = currentPage == XingruiPrimaryPage.WIDGETS,
-                    tokens = tokens,
-                    onClick = { onSelectPage(XingruiPrimaryPage.WIDGETS) },
-                ) { tint ->
-                    Canvas(Modifier.size(21.dp)) {
-                        val cell = size.minDimension * 0.41f
-                        val gap = size.minDimension * 0.18f
-                        val r = CornerRadius(cell * 0.28f, cell * 0.28f)
-                        drawRoundRect(tint, Offset(0f, 0f), Size(cell, cell), r)
-                        drawRoundRect(tint, Offset(cell + gap, 0f), Size(cell, cell), r)
-                        drawRoundRect(tint, Offset(0f, cell + gap), Size(cell, cell), r)
-                        drawRoundRect(tint, Offset(cell + gap, cell + gap), Size(cell, cell), r)
-                    }
-                }
-                RailNavButton(
-                    label = "座舱",
-                    active = currentPage == XingruiPrimaryPage.CABIN,
-                    tokens = tokens,
-                    onClick = { onSelectPage(XingruiPrimaryPage.CABIN) },
-                ) { tint ->
-                    XingruiGeelyShieldLogo(size = 24.dp, tint = tint)
-                }
-                RailNavButton(
-                    label = "设置",
-                    active = currentPage == XingruiPrimaryPage.SETTINGS,
-                    tokens = tokens,
-                    onClick = { onSelectPage(XingruiPrimaryPage.SETTINGS) },
-                ) { tint ->
-                    LvIcon(icon = R.drawable.ic_ms_settings, tint = tint, size = 23.dp)
-                }
-            }
-
-            Spacer(Modifier.weight(1f))
-
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                LiquidBentoTile(
-                    active = false,
-                    onClick = onToggleQuickPopover,
-                    tokens = tokens,
-                    cornerRadius = 16.dp,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(54.dp),
-                ) { fg, sub ->
-                    Column(
-                        modifier = Modifier.fillMaxSize(),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
+                XingruiPrimaryPage.entries.forEach { page ->
+                    val active = currentPage == page
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(60.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(if (active) tokens.activePillBg else Color.Transparent)
+                            .clickable { onSelectPage(page) },
+                        contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = driverTempText,
-                            color = fg,
+                            text = page.shortLabel,
+                            color = if (active) tokens.activePillText else tokens.inkSecondary,
                             fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold,
-                            style = XingruiDesignTokens.TabularTextStyle,
-                            maxLines = 1,
-                        )
-                        Text(
-                            text = "快捷空调",
-                            color = sub,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                        )
-                    }
-                }
-
-                LiquidBentoTile(
-                    active = false,
-                    onClick = onToggleAppearance,
-                    tokens = tokens,
-                    cornerRadius = 16.dp,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(44.dp),
-                ) { fg, _ ->
-                    Row(
-                        modifier = Modifier.fillMaxSize(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
-                    ) {
-                        LvIcon(
-                            icon = if (tokens.darkMode) R.drawable.ic_xr_sun else R.drawable.ic_xr_moon,
-                            tint = fg,
-                            size = 16.dp,
-                        )
-                        Text(
-                            text = if (tokens.darkMode) "深色" else "浅色",
-                            color = fg,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                             maxLines = 1,
                         )
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun RailNavButton(
-    label: String,
-    active: Boolean,
-    tokens: XingruiTokens,
-    onClick: () -> Unit,
-    icon: @Composable (tint: Color) -> Unit,
-) {
-    val shape = RoundedCornerShape(16.dp)
-    val bg = if (active) tokens.activePillBg else Color.Transparent
-    val fg = if (active) tokens.activePillText else tokens.inkSecondary
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(66.dp)
-            .clip(shape)
-            .background(bg)
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            icon(fg)
-            Text(
-                text = label,
-                color = fg,
-                fontSize = 16.sp,
-                fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
-                maxLines = 1,
-            )
+            Spacer(Modifier.weight(1f))
+            LiquidBentoTile(
+                active = false,
+                onClick = onToggleQuickPopover,
+                tokens = tokens,
+                cornerRadius = 18.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp),
+            ) { fg, _ ->
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = driverTempText,
+                        color = fg,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        style = XingruiDesignTokens.TabularTextStyle,
+                        maxLines = 1,
+                    )
+                }
+            }
         }
     }
 }
 
 /**
- * 真正 0 延迟跟手滑动垂直滑柱（支持温度冷暖连续滑动 & 风量 0 关→最高连续滑动）：
- * - 手指拖动期间本地像素级 0 延迟实时更新液面与读数，绝不等车机回包卡顿；
- * - 温度模式（`warmTopArrow = true`）：按温度高低平滑切换冰川蓝→暖橘液面，随手上下实时变化；
- * - 风量模式（`offAtZero = true`）：拉到最底 0 档直接显示「已关」并关停空调，上滑立即亮起 Apple 蓝高亮液面。
+ * 1:1 复刻 Neon 定稿 `01_快捷车控` 宽胖满圆头垂直纯白液面大滑柱：
+ * - 顶部大字号读数（40–42sp SemiBold `tabular-nums`，如 `24.0°`、`2 档`）；
+ * - 底部精致语义彩色矢量微图标（暖阳 / 冰蓝四叶风扇）；
+ * - 纯白高瓷液面（#FFFFFF）0 延迟跟手上下滑动，拉到底可关停空调。
  */
 @Composable
 fun LiquidVerticalPillarSlider(
@@ -839,7 +977,7 @@ fun LiquidVerticalPillarSlider(
     val targetFraction = (draggingFraction ?: fraction).coerceIn(0f, 1f)
     val animatedFraction by animateFloatAsState(
         targetValue = targetFraction,
-        animationSpec = tween(durationMillis = if (draggingFraction != null) 0 else 130),
+        animationSpec = tween(durationMillis = if (draggingFraction != null) 0 else 120),
         label = "pillar-liquid-fill",
     )
     val effectiveFraction = draggingFraction ?: animatedFraction
@@ -853,43 +991,46 @@ fun LiquidVerticalPillarSlider(
     val isOff = offAtZero && effectiveFraction <= 0.04f
     val fillHeightRatio = if (isOff) {
         0f
-    } else if (offAtZero) {
-        (0.18f + effectiveFraction * 0.80f).coerceIn(0.18f, 0.98f)
     } else {
-        (0.16f + effectiveFraction * 0.82f).coerceIn(0.16f, 0.98f)
+        (0.18f + effectiveFraction * 0.80f).coerceIn(0.18f, 0.98f)
     }
 
-    // 温度冷暖渐变色（低温冰川蓝 -> 中温柔和蓝青 -> 高温暖橘红）
-    val activeFillBrush = remember(warmTopArrow, effectiveFraction, tokens.darkMode, tokens.accentBlue) {
-        if (warmTopArrow) {
-            when {
-                effectiveFraction >= 0.62f -> Brush.verticalGradient(
-                    listOf(Color(0xFFFF6B35), Color(0xFFFF8C42)),
-                )
-                effectiveFraction >= 0.38f -> Brush.verticalGradient(
-                    listOf(Color(0xFF4A9DFF), Color(0xFF2B7FFF)),
-                )
-                else -> Brush.verticalGradient(
-                    listOf(Color(0xFF38BDF8), Color(0xFF007AFF)),
-                )
-            }
-        } else {
-            Brush.verticalGradient(listOf(Color(0xFF369BFF), tokens.accentBlue))
-        }
-    }
+    val shadowTint = if (tokens.darkMode) Color(0x45000000) else Color(0x1E122444)
 
     Box(
         modifier = modifier
+            .shadow(
+                elevation = 8.dp,
+                shape = shape,
+                ambientColor = shadowTint,
+                spotColor = shadowTint,
+            )
             .clip(shape)
             .drawWithCache {
                 val rPx = XingruiDesignTokens.RadiusPillar.toPx()
-                val strokeW = 0.85.dp.toPx()
+                val strokeW = 1.4.dp.toPx()
                 val half = strokeW / 2f
-                val bgColor = if (tokens.darkMode) Color(0xA3121A34) else Color(0xBDD5DFEE)
+                val bgBrush = Brush.linearGradient(
+                    colors = listOf(
+                        tokens.subtleFill,
+                        tokens.subtleFill.copy(alpha = (tokens.subtleFill.alpha * 0.72f).coerceIn(0f, 1f)),
+                    ),
+                    start = Offset.Zero,
+                    end = Offset(size.width, size.height),
+                )
+                val rimBrush = Brush.linearGradient(
+                    colors = listOf(
+                        tokens.tileRim,
+                        tokens.tileRim.copy(alpha = (tokens.tileRim.alpha * 0.35f).coerceIn(0f, 1f)),
+                        tokens.tileRim.copy(alpha = (tokens.tileRim.alpha * 0.85f).coerceIn(0f, 1f)),
+                    ),
+                    start = Offset.Zero,
+                    end = Offset(size.width, size.height),
+                )
                 onDrawBehind {
-                    drawRoundRect(color = bgColor, cornerRadius = CornerRadius(rPx, rPx))
+                    drawRoundRect(brush = bgBrush, cornerRadius = CornerRadius(rPx, rPx))
                     drawRoundRect(
-                        color = tokens.tileRim,
+                        brush = rimBrush,
                         topLeft = Offset(half, half),
                         size = Size(size.width - strokeW, size.height - strokeW),
                         cornerRadius = CornerRadius((rPx - half).coerceAtLeast(0f)),
@@ -901,7 +1042,6 @@ fun LiquidVerticalPillarSlider(
                 detectVerticalDragGestures(
                     onDragStart = { offset ->
                         val h = size.height.toFloat().coerceAtLeast(1f)
-                        // 拖动期仅 0 延迟本地实时跟随，绝不提前占用 Actuator 300ms 节流槽导致短滑松手被吞
                         draggingFraction = ((h - offset.y) / h).coerceIn(0f, 1f)
                     },
                     onDragEnd = {
@@ -929,186 +1069,140 @@ fun LiquidVerticalPillarSlider(
                 }
             },
     ) {
-        // Layer 1: 底轨未填充态前景（浅色为深字，深色为浅字）
-        PillarOverlayLabels(
-            centerText = displayLabel,
-            subIconRes = subIconRes,
-            subIconText = subIconText,
-            warmTopArrow = warmTopArrow,
-            offAtZero = offAtZero,
-            isOff = isOff,
-            topArrowColor = if (warmTopArrow) tokens.warmArrow else tokens.inkSecondary,
-            bottomArrowColor = if (warmTopArrow) tokens.coolArrow else tokens.inkSecondary,
-            fgColor = if (isOff) tokens.inkSecondary else tokens.inkPrimary,
-            compactText = compactText,
-        )
-
-        // Layer 2: 实心高亮液面填充（0 延迟跟手指上下滑动，开/关反差一眼分明）
+        // 纯白液面层（位于文字与图标下层，深炭黑文字 + 彩色 SF 图标在透白槽与纯白液面上均清晰锐利）
         if (fillLiquid && fillHeightRatio > 0f) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .fillMaxHeight(fillHeightRatio)
-                    .background(activeFillBrush),
-            ) {
-                // 顶部细微液面拉手条（提示用户可直接上下滑动）
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 7.dp)
-                        .width(30.dp)
-                        .height(3.5.dp)
-                        .clip(RoundedCornerShape(99.dp))
-                        .background(Color.White.copy(alpha = 0.55f)),
-                )
-            }
-
-            // Layer 3: 按液面高度像素级裁切的纯白反色文字与图标层（任何位置绝不糊、绝不被遮挡）
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .drawWithContent {
-                        val topY = size.height * (1f - fillHeightRatio)
-                        clipRect(left = 0f, top = topY, right = size.width, bottom = size.height) {
-                            this@drawWithContent.drawContent()
-                        }
-                    },
-            ) {
-                PillarOverlayLabels(
-                    centerText = displayLabel,
-                    subIconRes = subIconRes,
-                    subIconText = subIconText,
-                    warmTopArrow = warmTopArrow,
-                    offAtZero = offAtZero,
-                    isOff = false,
-                    topArrowColor = Color.White,
-                    bottomArrowColor = Color.White.copy(alpha = 0.90f),
-                    fgColor = Color.White,
-                    compactText = compactText,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun PillarOverlayLabels(
-    centerText: String,
-    @DrawableRes subIconRes: Int?,
-    subIconText: String?,
-    warmTopArrow: Boolean,
-    offAtZero: Boolean,
-    isOff: Boolean,
-    topArrowColor: Color,
-    bottomArrowColor: Color,
-    fgColor: Color,
-    compactText: Boolean,
-) {
-    Box(modifier = Modifier.fillMaxSize()) {
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = 18.dp),
-        ) {
-            LvIcon(
-                icon = R.drawable.ic_xr_chevron_up,
-                tint = topArrowColor,
-                size = 20.dp,
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                Color(0xFFFFFFFF),
+                                Color(0xFFFCFDFF),
+                            ),
+                        ),
+                    ),
             )
         }
 
+        // 顶部大号读数 + 底部彩色 SF Symbol 微图标（1:1 复刻图 01）
         Column(
-            modifier = Modifier.align(Alignment.Center),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(top = 38.dp, bottom = 36.dp, start = 10.dp, end = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            if (subIconRes != null) {
-                LvIcon(
-                    icon = subIconRes,
-                    tint = fgColor,
-                    size = 22.dp,
-                )
-            } else if (subIconText != null) {
-                Text(
-                    text = subIconText,
-                    color = fgColor,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
             Text(
-                text = centerText,
-                color = fgColor,
-                fontSize = if (subIconRes != null || subIconText != null) {
-                    if (isOff) 20.sp else 22.sp
-                } else if (compactText) {
-                    28.sp
-                } else {
-                    31.sp
-                },
-                fontWeight = FontWeight.Bold,
+                text = displayLabel,
+                color = if (tokens.darkMode && fillHeightRatio < 0.78f) tokens.inkPrimary else XingruiDesignTokens.PorcelainInkPrimary,
+                fontSize = if (compactText) 32.sp else 40.sp,
+                fontWeight = FontWeight.SemiBold,
                 style = XingruiDesignTokens.TabularTextStyle,
                 maxLines = 1,
                 softWrap = false,
             )
-        }
 
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 16.dp),
-        ) {
-            if (offAtZero) {
-                Text(
-                    text = "0 关",
-                    color = bottomArrowColor,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                )
-            } else {
-                LvIcon(
-                    icon = R.drawable.ic_xr_chevron_down,
-                    tint = bottomArrowColor,
-                    size = 20.dp,
-                )
+            Box(contentAlignment = Alignment.Center) {
+                if (warmTopArrow) {
+                    XingruiSfSunIcon(
+                        tint = XingruiDesignTokens.AccentSunAmber,
+                        size = 50.dp,
+                    )
+                } else if (subIconRes != null) {
+                    LvIcon(
+                        icon = subIconRes,
+                        tint = XingruiDesignTokens.AccentIceBlue,
+                        size = 44.dp,
+                    )
+                } else {
+                    XingruiSfFanIcon(
+                        tint = if (isOff) tokens.inkMuted else XingruiDesignTokens.AccentIceBlue,
+                        size = 50.dp,
+                    )
+                }
             }
         }
     }
 }
 
 /**
- * 通用 0 延迟跟手水平滑条（拖动过程纯本地实时跟随预览，松手或点击时仅提交 1 次绝对值，0 高频写盘）。
+ * 1:1 复刻 Neon 定稿图 01（全宽亮度滑条）与图 02（分屏温度 / 风量整条左右滑动大胶囊）：
+ * - 满圆角胶囊（height / 2 圆角）+ 纯白高瓷水平液面 + 左侧彩色微图标与主标题 + 右侧大号等宽读数。
  */
 @Composable
-fun LiquidHorizontalSlider(
+fun LiquidHorizontalCapsuleSlider(
     title: String,
     valueText: String,
     fraction: Float,
     onFractionChange: (Float) -> Unit,
     tokens: XingruiTokens,
+    modifier: Modifier = Modifier,
+    height: Dp = 84.dp,
+    titleSize: TextUnit = 28.sp,
+    valueSize: TextUnit = 34.sp,
     enabled: Boolean = true,
     previewValueText: ((Float) -> String)? = null,
-    modifier: Modifier = Modifier,
+    leadingIcon: (@Composable () -> Unit)? = null,
 ) {
     var dragging by remember { mutableStateOf<Float?>(null) }
     val target = (dragging ?: fraction).coerceIn(0f, 1f)
     val animated by animateFloatAsState(
         targetValue = target,
         animationSpec = tween(durationMillis = if (dragging != null) 0 else 110),
-        label = "h-slider",
+        label = "capsule-h-slider",
     )
     val eff = dragging ?: animated
     val displayText = dragging?.let { previewValueText?.invoke(it) } ?: valueText
     val latestOnChange by rememberUpdatedState(onFractionChange)
-    val shape = RoundedCornerShape(16.dp)
+    val radius = height / 2
+    val shape = RoundedCornerShape(radius)
+    val shadowTint = if (tokens.darkMode) Color(0x40000000) else Color(0x1A122444)
 
     Box(
         modifier = modifier
-            .height(54.dp)
+            .height(height)
+            .shadow(
+                elevation = 6.dp,
+                shape = shape,
+                ambientColor = shadowTint,
+                spotColor = shadowTint,
+            )
             .clip(shape)
-            .background(tokens.subtleFill)
+            .drawWithCache {
+                val rPx = radius.toPx()
+                val strokeW = 1.3.dp.toPx()
+                val half = strokeW / 2f
+                val bgBrush = Brush.linearGradient(
+                    colors = listOf(
+                        tokens.subtleFill,
+                        tokens.subtleFill.copy(alpha = (tokens.subtleFill.alpha * 0.74f).coerceIn(0f, 1f)),
+                    ),
+                    start = Offset.Zero,
+                    end = Offset(size.width, size.height),
+                )
+                val rimBrush = Brush.linearGradient(
+                    colors = listOf(
+                        tokens.tileRim,
+                        tokens.tileRim.copy(alpha = (tokens.tileRim.alpha * 0.35f).coerceIn(0f, 1f)),
+                        tokens.tileRim.copy(alpha = (tokens.tileRim.alpha * 0.85f).coerceIn(0f, 1f)),
+                    ),
+                    start = Offset.Zero,
+                    end = Offset(size.width, size.height),
+                )
+                onDrawBehind {
+                    drawRoundRect(brush = bgBrush, cornerRadius = CornerRadius(rPx, rPx))
+                    drawRoundRect(
+                        brush = rimBrush,
+                        topLeft = Offset(half, half),
+                        size = Size(size.width - strokeW, size.height - strokeW),
+                        cornerRadius = CornerRadius((rPx - half).coerceAtLeast(0f)),
+                        style = Stroke(width = strokeW),
+                    )
+                }
+            }
             .then(
                 if (enabled) {
                     Modifier
@@ -1141,167 +1235,279 @@ fun LiquidHorizontalSlider(
                 },
             ),
     ) {
-        // 底层文字
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 18.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                text = title,
-                color = if (enabled) tokens.inkPrimary else tokens.inkMuted,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                text = displayText,
-                color = if (enabled) tokens.inkSecondary else tokens.inkMuted,
-                fontSize = 17.sp,
-                fontWeight = FontWeight.Bold,
-                style = XingruiDesignTokens.TabularTextStyle,
-            )
-        }
-
-        // Apple 蓝填充条
-        if (eff > 0.01f) {
+        // 纯白液面层（从左向右跟手填充）
+        if (eff > 0.02f) {
             Box(
                 modifier = Modifier
                     .fillMaxHeight()
-                    .fillMaxWidth(eff.coerceIn(0.06f, 1f))
-                    .background(if (enabled) tokens.accentBlue else tokens.inkMuted.copy(alpha = 0.25f)),
+                    .fillMaxWidth(eff.coerceIn(0.08f, 1f))
+                    .background(
+                        if (enabled) {
+                            Brush.horizontalGradient(
+                                listOf(Color(0xFFFFFFFF), Color(0xFFFCFDFF)),
+                            )
+                        } else {
+                            Brush.horizontalGradient(
+                                listOf(tokens.inkMuted.copy(alpha = 0.25f), tokens.inkMuted.copy(alpha = 0.20f)),
+                            )
+                        },
+                    ),
             )
-            // 纯白反色裁切层
+        }
+
+        // 双层裁切文字与图标：未填充区使用当前主题 inkPrimary，纯白液面覆盖区使用深炭黑 #1C1C1E
+        CapsuleSliderForegroundRow(
+            title = title,
+            displayText = displayText,
+            fgColor = if (enabled) tokens.inkPrimary else tokens.inkMuted,
+            titleSize = titleSize,
+            valueSize = valueSize,
+            leadingIcon = leadingIcon,
+        )
+
+        if (enabled && eff > 0.02f) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .drawWithContent {
-                        val rightX = size.width * eff.coerceIn(0.06f, 1f)
+                        val rightX = size.width * eff.coerceIn(0.08f, 1f)
                         clipRect(left = 0f, top = 0f, right = rightX, bottom = size.height) {
                             this@drawWithContent.drawContent()
                         }
                     },
             ) {
-                Row(
+                CapsuleSliderForegroundRow(
+                    title = title,
+                    displayText = displayText,
+                    fgColor = XingruiDesignTokens.PorcelainInkPrimary,
+                    titleSize = titleSize,
+                    valueSize = valueSize,
+                    leadingIcon = leadingIcon,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CapsuleSliderForegroundRow(
+    title: String,
+    displayText: String,
+    fgColor: Color,
+    titleSize: TextUnit,
+    valueSize: TextUnit,
+    leadingIcon: (@Composable () -> Unit)?,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 28.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            leadingIcon?.invoke()
+            Text(
+                text = title,
+                color = fgColor,
+                fontSize = titleSize,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+        }
+        Text(
+            text = displayText,
+            color = fgColor,
+            fontSize = valueSize,
+            fontWeight = FontWeight.SemiBold,
+            style = XingruiDesignTokens.TabularTextStyle,
+            maxLines = 1,
+        )
+    }
+}
+
+/**
+ * 1:1 复刻 Neon 定稿的水平滑动分段大胶囊轨（支持点按 + 从左滑到右连续拖拽切换！）：
+ * 用于：`吹窗 → 吹面 → 吹脚` 三段轨、`原声 | 影院 | 流行 | 人声` 音效四段轨、`循环录像 | 紧急锁定 | U 盘视频` 三段轨。
+ */
+@Composable
+fun LiquidSlidingSegmentTrack(
+    count: Int,
+    selectedIndex: Int,
+    onSelected: (Int) -> Unit,
+    tokens: XingruiTokens,
+    modifier: Modifier = Modifier,
+    trackHeight: Dp = 84.dp,
+    trackPadding: Dp = 7.dp,
+    itemContent: @Composable (index: Int, isSelected: Boolean) -> Unit,
+) {
+    val safeCount = count.coerceAtLeast(1)
+    val safeSelected = selectedIndex.coerceIn(0, safeCount - 1)
+    val latestOnSelected by rememberUpdatedState(onSelected)
+    val trackRadius = trackHeight / 2
+    val thumbRadius = (trackHeight - trackPadding * 2) / 2
+    val animatedIndex by animateFloatAsState(
+        targetValue = safeSelected.toFloat(),
+        animationSpec = tween(durationMillis = 170),
+        label = "sliding-seg-index",
+    )
+    val shadowTint = if (tokens.darkMode) Color(0x45000000) else Color(0x1E122444)
+
+    BoxWithConstraints(
+        modifier = modifier
+            .height(trackHeight)
+            .clip(RoundedCornerShape(trackRadius))
+            .drawWithCache {
+                val rPx = trackRadius.toPx()
+                val strokeW = 1.3.dp.toPx()
+                val half = strokeW / 2f
+                val bgBrush = Brush.linearGradient(
+                    colors = listOf(
+                        tokens.subtleFill,
+                        tokens.subtleFill.copy(alpha = (tokens.subtleFill.alpha * 0.72f).coerceIn(0f, 1f)),
+                    ),
+                    start = Offset.Zero,
+                    end = Offset(size.width, size.height),
+                )
+                val rimBrush = Brush.linearGradient(
+                    colors = listOf(
+                        tokens.tileRim,
+                        tokens.tileRim.copy(alpha = (tokens.tileRim.alpha * 0.35f).coerceIn(0f, 1f)),
+                        tokens.tileRim.copy(alpha = (tokens.tileRim.alpha * 0.85f).coerceIn(0f, 1f)),
+                    ),
+                    start = Offset.Zero,
+                    end = Offset(size.width, size.height),
+                )
+                onDrawBehind {
+                    drawRoundRect(brush = bgBrush, cornerRadius = CornerRadius(rPx, rPx))
+                    drawRoundRect(
+                        brush = rimBrush,
+                        topLeft = Offset(half, half),
+                        size = Size(size.width - strokeW, size.height - strokeW),
+                        cornerRadius = CornerRadius((rPx - half).coerceAtLeast(0f)),
+                        style = Stroke(width = strokeW),
+                    )
+                }
+            }
+            .pointerInput(safeCount) {
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        val w = size.width.toFloat().coerceAtLeast(1f)
+                        val idx = ((offset.x / w) * safeCount).toInt().coerceIn(0, safeCount - 1)
+                        latestOnSelected(idx)
+                    },
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        val w = size.width.toFloat().coerceAtLeast(1f)
+                        val idx = ((change.position.x / w) * safeCount).toInt().coerceIn(0, safeCount - 1)
+                        latestOnSelected(idx)
+                    },
+                )
+            }
+            .pointerInput(safeCount) {
+                detectTapGestures { offset ->
+                    val w = size.width.toFloat().coerceAtLeast(1f)
+                    val idx = ((offset.x / w) * safeCount).toInt().coerceIn(0, safeCount - 1)
+                    latestOnSelected(idx)
+                }
+            }
+            .padding(trackPadding),
+    ) {
+        val innerWidth = (maxWidth).coerceAtLeast(1.dp)
+        val cellWidth = innerWidth / safeCount
+
+        // 纯白高瓷悬浮滑动滑块
+        Box(
+            modifier = Modifier
+                .offset(x = cellWidth * animatedIndex)
+                .width(cellWidth)
+                .fillMaxHeight()
+                .shadow(
+                    elevation = 7.dp,
+                    shape = RoundedCornerShape(thumbRadius),
+                    ambientColor = shadowTint,
+                    spotColor = shadowTint,
+                )
+                .clip(RoundedCornerShape(thumbRadius))
+                .background(XingruiDesignTokens.PorcelainWhite),
+        )
+
+        Row(modifier = Modifier.fillMaxSize()) {
+            for (i in 0 until safeCount) {
+                Box(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = 18.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                        .weight(1f)
+                        .fillMaxHeight(),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = title,
-                        color = Color.White,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = displayText,
-                        color = Color.White.copy(alpha = 0.92f),
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold,
-                        style = XingruiDesignTokens.TabularTextStyle,
-                    )
+                    itemContent(i, i == safeSelected)
                 }
             }
         }
     }
 }
 
-/**
- * 水平独立圆角白胶囊 + 双层 clipRect 反色连续亮度条（10%–100%）。
- */
+/** 通用水平滑条（兼容设置子项调用，统一满圆角纯白液面）。 */
+@Composable
+fun LiquidHorizontalSlider(
+    title: String,
+    valueText: String,
+    fraction: Float,
+    onFractionChange: (Float) -> Unit,
+    tokens: XingruiTokens,
+    enabled: Boolean = true,
+    previewValueText: ((Float) -> String)? = null,
+    modifier: Modifier = Modifier,
+) {
+    LiquidHorizontalCapsuleSlider(
+        title = title,
+        valueText = valueText,
+        fraction = fraction,
+        onFractionChange = onFractionChange,
+        tokens = tokens,
+        modifier = modifier,
+        height = 68.dp,
+        titleSize = 23.sp,
+        valueSize = 24.sp,
+        enabled = enabled,
+        previewValueText = previewValueText,
+    )
+}
+
+/** 全宽水平亮度滑动大胶囊（10%–100%，1:1 复刻图 01 顶部亮度条）。 */
 @Composable
 fun LiquidHorizontalBrightnessBar(
     percent: Int,
     onPercentChange: (Int) -> Unit,
     tokens: XingruiTokens,
     modifier: Modifier = Modifier,
+    height: Dp = 104.dp,
 ) {
-    val fraction by animateFloatAsState(
-        targetValue = (percent.coerceIn(10, 100) / 100f).coerceIn(0.18f, 1f),
-        animationSpec = tween(durationMillis = 100),
-        label = "horizontal-bright-fill",
+    val clamped = percent.coerceIn(10, 100)
+    LiquidHorizontalCapsuleSlider(
+        title = "亮度",
+        valueText = "$clamped%",
+        fraction = (clamped / 100f).coerceIn(0.10f, 1f),
+        onFractionChange = { f ->
+            onPercentChange((f * 100f).toInt().coerceIn(10, 100))
+        },
+        tokens = tokens,
+        modifier = modifier,
+        height = height,
+        titleSize = 29.sp,
+        valueSize = 32.sp,
+        previewValueText = { f -> "${(f * 100f).toInt().coerceIn(10, 100)}%" },
+        leadingIcon = {
+            XingruiSfSunIcon(tint = XingruiDesignTokens.AccentSunAmber, size = 36.dp)
+        },
     )
-    val latestOnChange by rememberUpdatedState(onPercentChange)
-    val shape = RoundedCornerShape(16.dp)
-
-    Box(
-        modifier = modifier
-            .height(52.dp)
-            .clip(shape)
-            .background(tokens.subtleFill)
-            .pointerInput(Unit) {
-                detectHorizontalDragGestures { change, _ ->
-                    change.consume()
-                    val w = size.width.toFloat().coerceAtLeast(1f)
-                    val pct = ((change.position.x / w) * 100f).toInt().coerceIn(10, 100)
-                    latestOnChange(pct)
-                }
-            }
-            .pointerInput(Unit) {
-                detectTapGestures { offset ->
-                    val w = size.width.toFloat().coerceAtLeast(1f)
-                    val pct = ((offset.x / w) * 100f).toInt().coerceIn(10, 100)
-                    latestOnChange(pct)
-                }
-            },
-    ) {
-        BrightnessBarLabels(percent = percent, fg = tokens.inkPrimary)
-
-        Box(
-            modifier = Modifier
-                .fillMaxHeight()
-                .fillMaxWidth(fraction)
-                .padding(3.dp)
-                .clip(RoundedCornerShape(13.dp))
-                .background(Color.White),
-        )
-
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .drawWithContent {
-                    val rightX = size.width * fraction
-                    clipRect(left = 0f, top = 0f, right = rightX, bottom = size.height) {
-                        this@drawWithContent.drawContent()
-                    }
-                },
-        ) {
-            BrightnessBarLabels(percent = percent, fg = Color(0xFF121622))
-        }
-    }
-}
-
-@Composable
-private fun BrightnessBarLabels(percent: Int, fg: Color) {
-    Row(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 18.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            LvIcon(icon = R.drawable.ic_xr_sun, tint = fg, size = 20.dp)
-            Text(text = "亮度", color = fg, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
-        }
-        Text(
-            text = "${percent.coerceIn(10, 100)}%",
-            color = fg,
-            fontSize = 19.sp,
-            fontWeight = FontWeight.Bold,
-            style = XingruiDesignTokens.TabularTextStyle,
-        )
-    }
 }
 
 /**
- * 纯正 iOS 开关（58×34dp 优雅比例，激活态 Apple 蓝/翠绿配纯白圆滑块）。
+ * 纯正 iOS 翠绿开关（74×44dp 大尺度，车载一眼可辨、一指好点）。
  */
 @Composable
 fun XingruiIosSwitch(
@@ -1311,15 +1517,15 @@ fun XingruiIosSwitch(
     modifier: Modifier = Modifier,
 ) {
     val thumbOffset by animateFloatAsState(
-        targetValue = if (checked) 24f else 0f,
+        targetValue = if (checked) 30f else 0f,
         animationSpec = tween(durationMillis = 160),
         label = "ios-switch-thumb",
     )
-    val offTrackColor = if (tokens.darkMode) Color(0xFF39445F) else Color(0xFFD5DCE8)
+    val offTrackColor = if (tokens.darkMode) Color(0xFF424A5A) else Color(0x8AC0D2EA)
     Box(
         modifier = modifier
-            .width(58.dp)
-            .height(34.dp)
+            .width(74.dp)
+            .height(44.dp)
             .clip(RoundedCornerShape(999.dp))
             .background(if (checked) tokens.iosSwitchGreen else offTrackColor)
             .clickable(
@@ -1332,7 +1538,8 @@ fun XingruiIosSwitch(
         Box(
             modifier = Modifier
                 .offset(x = thumbOffset.dp)
-                .size(28.dp)
+                .size(38.dp)
+                .shadow(4.dp, CircleShape, ambientColor = Color(0x28000000), spotColor = Color(0x28000000))
                 .clip(CircleShape)
                 .background(Color.White),
         )
@@ -1340,7 +1547,7 @@ fun XingruiIosSwitch(
 }
 
 /**
- * WWDC26 16dp 外槽 + 12dp 纯白选中滑块分段切换器（克制比例，清晰不臃肿）。
+ * 满圆角分段滑动切换器（支持点按与左右拖拽切换）。
  */
 @Composable
 fun XingruiSegmentedBar(
@@ -1352,43 +1559,31 @@ fun XingruiSegmentedBar(
     fillWidth: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
-    Row(
-        modifier = modifier
-            .height(if (compact) 40.dp else 46.dp)
-            .clip(RoundedCornerShape(XingruiDesignTokens.RadiusSegTrack))
-            .background(tokens.subtleFill)
-            .padding(4.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        options.forEachIndexed { index, text ->
-            val active = index == selectedIndex
-            val itemMod = if (fillWidth) Modifier.weight(1f) else Modifier
-            val shape = RoundedCornerShape(XingruiDesignTokens.RadiusSegThumb)
-            Box(
-                modifier = itemMod
-                    .fillMaxHeight()
-                    .clip(shape)
-                    .background(if (active) tokens.activePillBg else Color.Transparent)
-                    .clickable { onSelected(index) }
-                    .padding(horizontal = if (compact) 12.dp else 14.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = text,
-                    color = if (active) tokens.activePillText else tokens.inkSecondary,
-                    fontSize = if (compact) 17.sp else 19.sp,
-                    fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
+    val h = if (compact) 52.dp else 62.dp
+    LiquidSlidingSegmentTrack(
+        count = options.size,
+        selectedIndex = selectedIndex,
+        onSelected = onSelected,
+        tokens = tokens,
+        modifier = if (fillWidth) modifier.fillMaxWidth() else modifier,
+        trackHeight = h,
+        trackPadding = 5.dp,
+    ) { index, isSelected ->
+        Text(
+            text = options.getOrElse(index) { "" },
+            color = if (isSelected) tokens.activePillText else tokens.inkSecondary,
+            fontSize = if (compact) 20.sp else 23.sp,
+            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 12.dp),
+        )
     }
 }
 
 /**
- * 大屏柔和圆角步进器：`− | 数值 | +`（等宽数字零抖动）。
+ * 大屏柔和满圆角步进器：`− | 数值 | +`（等宽数字零抖动）。
  */
 @Composable
 fun XingruiStepperPill(
@@ -1400,40 +1595,40 @@ fun XingruiStepperPill(
 ) {
     Row(
         modifier = modifier
-            .height(44.dp)
-            .clip(RoundedCornerShape(14.dp))
+            .height(52.dp)
+            .clip(RoundedCornerShape(26.dp))
             .background(tokens.subtleFill),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
             modifier = Modifier
-                .width(46.dp)
+                .width(52.dp)
                 .fillMaxHeight()
                 .clickable(onClick = onMinus),
             contentAlignment = Alignment.Center,
         ) {
-            Text(text = "−", color = tokens.inkPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Text(text = "−", color = tokens.inkPrimary, fontSize = 26.sp, fontWeight = FontWeight.Medium)
         }
         Text(
             text = valueText,
             color = tokens.inkPrimary,
-            fontSize = 19.sp,
-            fontWeight = FontWeight.Bold,
+            fontSize = 22.sp,
+            fontWeight = FontWeight.SemiBold,
             textAlign = TextAlign.Center,
             maxLines = 1,
             style = XingruiDesignTokens.TabularTextStyle,
             modifier = Modifier
-                .widthIn(min = 78.dp)
+                .widthIn(min = 90.dp)
                 .padding(horizontal = 8.dp),
         )
         Box(
             modifier = Modifier
-                .width(46.dp)
+                .width(52.dp)
                 .fillMaxHeight()
                 .clickable(onClick = onPlus),
             contentAlignment = Alignment.Center,
         ) {
-            Text(text = "+", color = tokens.inkPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Text(text = "+", color = tokens.inkPrimary, fontSize = 26.sp, fontWeight = FontWeight.Medium)
         }
     }
 }

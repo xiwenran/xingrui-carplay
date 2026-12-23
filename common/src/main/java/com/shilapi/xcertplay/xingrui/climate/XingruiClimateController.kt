@@ -63,7 +63,24 @@ class XingruiClimateController(
     private var savedDirectionBeforeDefog: XingruiVehicleActuator.FanDirection? = null
     private var savedAcBeforeDefog: Boolean? = null
 
+    // 本端主动写操作乐观防抖时间戳（1500ms 内保护对应字段不被旧回读倒灌）
+    private val localWriteTimestampsMs = mutableMapOf<HvacFeedbackField, Long>()
+
     private enum class AutoSeatKind { VENT, HEAT }
+
+    private enum class HvacFeedbackField {
+        HVAC_POWER,
+        DRIVER_TEMP,
+        PASSENGER_TEMP,
+        FAN_SPEED,
+        FAN_DIRECTION,
+        AC,
+        RECIRC,
+        DRIVER_VENT,
+        DRIVER_HEAT,
+        PASSENGER_VENT,
+        PASSENGER_HEAT,
+    }
 
     init {
         actuator.updateDriveModeCalibration(prefs.driveModeCalibration)
@@ -83,9 +100,17 @@ class XingruiClimateController(
         screenBrightnessPercent = p.screenBrightnessPercent,
         nightEyeShieldEnabled = p.nightEyeShieldEnabled,
         nightEyeShieldDimPercent = p.nightEyeShieldDimPercent,
+        defaultSeatVentLevel = p.defaultSeatVentLevel,
+        defaultSeatVentTempC = p.defaultSeatVentTempC,
+        defaultSeatHeatLevel = p.defaultSeatHeatLevel,
+        defaultSeatHeatTempC = p.defaultSeatHeatTempC,
+        seatPresetLinkTempEnabled = p.seatPresetLinkTempEnabled,
     )
 
     fun start(): Boolean = actuator.connect()
+
+    internal val internalActuator: XingruiVehicleActuator
+        get() = actuator
 
     /** 构造可直接传入 XingruiClimateDrawerSheet 的完整交互回调包。 */
     fun asDrawerActions(): ClimateDrawerActions = ClimateDrawerActions(
@@ -128,6 +153,11 @@ class XingruiClimateController(
         onSetScreenBrightnessPercent = { setScreenBrightnessPercent(it) },
         onToggleAutoSeatComfort = { setAutoSeatComfortOnStart(it) },
         onToggleAutoRecircStrategy = { setAutoRecircStrategyEnabled(it) },
+        onQuickToggleSeatVentPreset = { toggleQuickSeatVentPreset() },
+        onQuickToggleSeatHeatPreset = { toggleQuickSeatHeatPreset() },
+        onSetSeatPresetLinkTempEnabled = { setSeatPresetLinkTempEnabled(it) },
+        onSetDefaultSeatVentPreset = { lvl, temp -> setDefaultSeatVentPreset(lvl, temp) },
+        onSetDefaultSeatHeatPreset = { lvl, temp -> setDefaultSeatHeatPreset(lvl, temp) },
     )
 
     // ==================== 1. 驾驶模式四档快切与点火自动恢复 ====================
@@ -207,6 +237,11 @@ class XingruiClimateController(
             ignitionDriveModeRestoredThisCycle = true
             return@synchronized null
         }
+        // 未完成实车 4 档可写枚举标定时，后台点火恢复严格静默跳过，绝不向 0x2140A595 盲写
+        if (!actuator.currentDriveModeCalibration().verifiedOnVehicle) {
+            ignitionDriveModeRestoredThisCycle = true
+            return@synchronized null
+        }
         val res = actuator.setDriveMode(target, allowSettingsFallback = false)
         when (res) {
             is XingruiVehicleActuator.ActuatorResult.Applied -> {
@@ -242,10 +277,13 @@ class XingruiClimateController(
             )
         }
         if (sync) {
-            actuator.setHvacTemperature(
+            val syncRes = actuator.setHvacTemperature(
                 XingruiVehicleActuator.HvacTempZone.FRONT_SYNC,
                 _state.value.driverTempC,
             )
+            if (syncRes.isApplied) {
+                markLocalWriteLocked(HvacFeedbackField.DRIVER_TEMP, HvacFeedbackField.PASSENGER_TEMP)
+            }
         }
     }
 
@@ -257,6 +295,15 @@ class XingruiClimateController(
         }
         val res = actuator.setHvacTemperature(zone, tempC)
         if (res is XingruiVehicleActuator.ActuatorResult.Applied) {
+            if (_state.value.dualZoneSync) {
+                markLocalWriteLocked(
+                    HvacFeedbackField.HVAC_POWER,
+                    HvacFeedbackField.DRIVER_TEMP,
+                    HvacFeedbackField.PASSENGER_TEMP,
+                )
+            } else {
+                markLocalWriteLocked(HvacFeedbackField.HVAC_POWER, HvacFeedbackField.DRIVER_TEMP)
+            }
             val applied = (res.clampedValue as? Float) ?: XingruiVehicleActuator.quantizeTemperature(tempC)
             updateStateLocked { cur ->
                 cur.copy(
@@ -278,6 +325,7 @@ class XingruiClimateController(
     fun setPassengerTemperature(tempC: Float): XingruiVehicleActuator.ActuatorResult = synchronized(lock) {
         val res = actuator.setHvacTemperature(XingruiVehicleActuator.HvacTempZone.PASSENGER, tempC)
         if (res is XingruiVehicleActuator.ActuatorResult.Applied) {
+            markLocalWriteLocked(HvacFeedbackField.HVAC_POWER, HvacFeedbackField.PASSENGER_TEMP)
             val applied = (res.clampedValue as? Float) ?: XingruiVehicleActuator.quantizeTemperature(tempC)
             updateStateLocked { cur ->
                 cur.copy(
@@ -297,6 +345,7 @@ class XingruiClimateController(
                 // 0 档直接平滑关闭空调（优先关电源，失败兜底写 AdaptAPI 356517120=0）
                 val powerRes = actuator.setFanOff()
                 if (powerRes is XingruiVehicleActuator.ActuatorResult.Applied) {
+                    markLocalWriteLocked(HvacFeedbackField.HVAC_POWER, HvacFeedbackField.FAN_SPEED)
                     updateStateLocked {
                         it.copy(
                             hvacPowerOn = false,
@@ -313,6 +362,7 @@ class XingruiClimateController(
             }
             val res = actuator.setFanSpeed(level, urgentReset = urgentReset)
             if (res is XingruiVehicleActuator.ActuatorResult.Applied) {
+                markLocalWriteLocked(HvacFeedbackField.HVAC_POWER, HvacFeedbackField.FAN_SPEED)
                 val applied = (res.clampedValue as? Int)
                     ?: level.coerceIn(XingruiVehicleActuator.FAN_SPEED_MIN, XingruiVehicleActuator.FAN_SPEED_MAX)
                 updateStateLocked { it.copy(hvacPowerOn = true, fanSpeed = applied) }
@@ -324,6 +374,7 @@ class XingruiClimateController(
         synchronized(lock) {
             val res = actuator.setFanDirection(direction)
             if (res is XingruiVehicleActuator.ActuatorResult.Applied) {
+                markLocalWriteLocked(HvacFeedbackField.HVAC_POWER, HvacFeedbackField.FAN_DIRECTION)
                 updateStateLocked {
                     it.copy(
                         hvacPowerOn = true,
@@ -388,6 +439,7 @@ class XingruiClimateController(
     fun setAcEnabled(enabled: Boolean): XingruiVehicleActuator.ActuatorResult = synchronized(lock) {
         val res = actuator.setAcEnabled(enabled)
         if (res is XingruiVehicleActuator.ActuatorResult.Applied) {
+            markLocalWriteLocked(HvacFeedbackField.AC)
             updateStateLocked { it.copy(acEnabled = enabled) }
         }
         res
@@ -400,6 +452,7 @@ class XingruiClimateController(
         }
         val res = actuator.setSeatVentilation(XingruiVehicleActuator.SeatZone.DRIVER, clamped)
         if (res is XingruiVehicleActuator.ActuatorResult.Applied) {
+            markLocalWriteLocked(HvacFeedbackField.DRIVER_VENT, HvacFeedbackField.DRIVER_HEAT)
             val applied = ((res.clampedValue as? Int)?.let { kotlin.math.abs(it) } ?: clamped)
                 .coerceIn(XingruiVehicleActuator.SEAT_LEVEL_MIN, XingruiVehicleActuator.SEAT_LEVEL_MAX)
             driverSeatAutoAppliedKind = null
@@ -421,6 +474,7 @@ class XingruiClimateController(
         }
         val res = actuator.setSeatHeating(XingruiVehicleActuator.SeatZone.DRIVER, clamped)
         if (res is XingruiVehicleActuator.ActuatorResult.Applied) {
+            markLocalWriteLocked(HvacFeedbackField.DRIVER_HEAT, HvacFeedbackField.DRIVER_VENT)
             val applied = ((res.clampedValue as? Int)?.let { kotlin.math.abs(it) } ?: clamped)
                 .coerceIn(XingruiVehicleActuator.SEAT_LEVEL_MIN, XingruiVehicleActuator.SEAT_LEVEL_MAX)
             driverSeatAutoAppliedKind = null
@@ -435,6 +489,83 @@ class XingruiClimateController(
         res
     }
 
+    /**
+     * 一键「座椅通风」默认档位 + 联动空调温度：
+     * - 未开启时：直接开启用户预设默认档位（默认 2 档），若开启温度联动则同步调至预设清凉温度（默认 23.0°C）；
+     * - 已开启时：再次点按一键关闭通风。
+     */
+    fun toggleQuickSeatVentPreset() = synchronized(lock) {
+        val cur = _state.value
+        if (cur.driverSeatVentLevel > 0) {
+            setDriverSeatVentilation(0)
+        } else {
+            val targetLevel = prefs.defaultSeatVentLevel.coerceIn(1, 3)
+            setDriverSeatVentilation(targetLevel)
+            if (prefs.seatPresetLinkTempEnabled) {
+                if (!_state.value.hvacPowerOn || _state.value.fanSpeed <= 0) {
+                    setFanSpeed(2)
+                }
+                setDriverTemperature(prefs.defaultSeatVentTempC)
+            }
+        }
+    }
+
+    /**
+     * 一键「座椅加热」默认档位 + 联动空调温度：
+     * - 未开启时：直接开启用户预设默认档位（默认 2 档），若开启温度联动则同步调至预设温暖温度（默认 26.0°C）；
+     * - 已开启时：再次点按一键关闭加热。
+     */
+    fun toggleQuickSeatHeatPreset() = synchronized(lock) {
+        val cur = _state.value
+        if (cur.driverSeatHeatLevel > 0) {
+            setDriverSeatHeating(0)
+        } else {
+            val targetLevel = prefs.defaultSeatHeatLevel.coerceIn(1, 3)
+            setDriverSeatHeating(targetLevel)
+            if (prefs.seatPresetLinkTempEnabled) {
+                if (!_state.value.hvacPowerOn || _state.value.fanSpeed <= 0) {
+                    setFanSpeed(2)
+                }
+                setDriverTemperature(prefs.defaultSeatHeatTempC)
+            }
+        }
+    }
+
+    fun setSeatPresetLinkTempEnabled(enabled: Boolean) = synchronized(lock) {
+        updatePrefsLocked { it.copy(seatPresetLinkTempEnabled = enabled) }
+        updateStateLocked { it.copy(seatPresetLinkTempEnabled = enabled) }
+    }
+
+    fun setDefaultSeatVentPreset(level: Int, tempC: Float) = synchronized(lock) {
+        updatePrefsLocked {
+            it.copy(
+                defaultSeatVentLevel = level.coerceIn(1, 3),
+                defaultSeatVentTempC = tempC.coerceIn(16.0f, 32.0f),
+            )
+        }
+        updateStateLocked {
+            it.copy(
+                defaultSeatVentLevel = prefs.defaultSeatVentLevel,
+                defaultSeatVentTempC = prefs.defaultSeatVentTempC,
+            )
+        }
+    }
+
+    fun setDefaultSeatHeatPreset(level: Int, tempC: Float) = synchronized(lock) {
+        updatePrefsLocked {
+            it.copy(
+                defaultSeatHeatLevel = level.coerceIn(1, 3),
+                defaultSeatHeatTempC = tempC.coerceIn(16.0f, 32.0f),
+            )
+        }
+        updateStateLocked {
+            it.copy(
+                defaultSeatHeatLevel = prefs.defaultSeatHeatLevel,
+                defaultSeatHeatTempC = prefs.defaultSeatHeatTempC,
+            )
+        }
+    }
+
     fun setPassengerSeatVentilation(level: Int): XingruiVehicleActuator.ActuatorResult = synchronized(lock) {
         val clamped = level.coerceIn(XingruiVehicleActuator.SEAT_LEVEL_MIN, XingruiVehicleActuator.SEAT_LEVEL_MAX)
         if (clamped > 0 && _state.value.passengerSeatHeatLevel > 0) {
@@ -442,6 +573,7 @@ class XingruiClimateController(
         }
         val res = actuator.setSeatVentilation(XingruiVehicleActuator.SeatZone.PASSENGER, clamped)
         if (res is XingruiVehicleActuator.ActuatorResult.Applied) {
+            markLocalWriteLocked(HvacFeedbackField.PASSENGER_VENT, HvacFeedbackField.PASSENGER_HEAT)
             val applied = ((res.clampedValue as? Int)?.let { kotlin.math.abs(it) } ?: clamped)
                 .coerceIn(XingruiVehicleActuator.SEAT_LEVEL_MIN, XingruiVehicleActuator.SEAT_LEVEL_MAX)
             passengerSeatAutoAppliedKind = null
@@ -464,6 +596,7 @@ class XingruiClimateController(
         }
         val res = actuator.setSeatHeating(XingruiVehicleActuator.SeatZone.PASSENGER, clamped)
         if (res is XingruiVehicleActuator.ActuatorResult.Applied) {
+            markLocalWriteLocked(HvacFeedbackField.PASSENGER_HEAT, HvacFeedbackField.PASSENGER_VENT)
             val applied = ((res.clampedValue as? Int)?.let { kotlin.math.abs(it) } ?: clamped)
                 .coerceIn(XingruiVehicleActuator.SEAT_LEVEL_MIN, XingruiVehicleActuator.SEAT_LEVEL_MAX)
             passengerSeatAutoAppliedKind = null
@@ -797,6 +930,15 @@ class XingruiClimateController(
         actuator.setAcEnabled(true)
         actuator.setRecirculation(XingruiVehicleActuator.RecirculationMode.OUTER)
         actuator.setFanSpeed(DEFOG_GENTLE_FAN_SPEED)
+        markLocalWriteLocked(
+            HvacFeedbackField.HVAC_POWER,
+            HvacFeedbackField.DRIVER_TEMP,
+            HvacFeedbackField.PASSENGER_TEMP,
+            HvacFeedbackField.AC,
+            HvacFeedbackField.RECIRC,
+            HvacFeedbackField.FAN_DIRECTION,
+            HvacFeedbackField.FAN_SPEED,
+        )
         return dirRes
     }
 
@@ -812,6 +954,15 @@ class XingruiClimateController(
         actuator.setRecirculation(XingruiVehicleActuator.RecirculationMode.OUTER)
         actuator.setFanDirection(XingruiVehicleActuator.FanDirection.WINDSHIELD)
         actuator.setFanSpeed(DEFOG_GENTLE_FAN_SPEED)
+        markLocalWriteLocked(
+            HvacFeedbackField.HVAC_POWER,
+            HvacFeedbackField.DRIVER_TEMP,
+            HvacFeedbackField.PASSENGER_TEMP,
+            HvacFeedbackField.AC,
+            HvacFeedbackField.RECIRC,
+            HvacFeedbackField.FAN_DIRECTION,
+            HvacFeedbackField.FAN_SPEED,
+        )
     }
 
     // ==================== 4. 雨量双联动：中大雨后视镜烘干 + 飘雨自动关窗 ====================
@@ -928,6 +1079,7 @@ class XingruiClimateController(
         synchronized(lock) {
             val res = actuator.setRecirculation(mode)
             if (res.isApplied) {
+                markLocalWriteLocked(HvacFeedbackField.RECIRC)
                 userOverrodeRecircInCruise = true
                 oxygenRefreshEndsAtMs = null
                 smoothCruiseInnerAccumMs = 0L
@@ -1130,6 +1282,152 @@ class XingruiClimateController(
             }
         }
         res
+    }
+
+    /**
+     * 原车 Flyme 底栏 / 车机 VHAL & AdaptAPI 空调与座椅实时双向同步入口（绝不发回写指令）：
+     * - 对本端最近主动写操作的对应字段实施 `1500ms` 乐观防抖保护，避免 CAN 传播延迟导致的 UI 回弹抖动；
+     * - 超过 1500ms 防抖窗（或非本端刚修改字段）后，实时把原车底栏关空调（`hvacPowerOn = false` / `fanSpeed = 0`）、
+     *   温度、风量、吹风方向、A/C、内外循环、座椅通风/加热变更同步进 `ClimateCockpitState`。
+     *
+     * @return 若本次反馈引起状态变化返回 `true`，否则返回 `false`
+     */
+    fun applyVehicleHvacFeedback(
+        hvacPowerOn: Boolean? = null,
+        driverTempC: Float? = null,
+        passengerTempC: Float? = null,
+        fanSpeed: Int? = null,
+        fanDirectionCode: Int? = null,
+        acEnabled: Boolean? = null,
+        recircCode: Int? = null,
+        driverVent: Int? = null,
+        driverHeat: Int? = null,
+        passengerVent: Int? = null,
+        passengerHeat: Int? = null,
+    ): Boolean = synchronized(lock) {
+        val now = nowMillis()
+        val cur = _state.value
+        var next = cur
+
+        val powerProtected = isFieldProtectedLocked(HvacFeedbackField.HVAC_POWER, now)
+        val fanProtected = isFieldProtectedLocked(HvacFeedbackField.FAN_SPEED, now)
+
+        // 1) 原车底栏关空调（OFF 或风量归零）及开机/风量同步
+        val reportedPowerOff = (hvacPowerOn == false && !powerProtected) || (fanSpeed == 0 && !fanProtected)
+        if (reportedPowerOff) {
+            warmDefogSwitchAtMs = null
+            next = next.copy(
+                hvacPowerOn = false,
+                fanSpeed = 0,
+                activeDefogPreset = DefogPreset.NONE,
+                warmDefogPhase = WarmDefogPhase.IDLE,
+                warmDefogPreDehumidifyRemainingSec = 0,
+            )
+        } else {
+            if (hvacPowerOn == true && !powerProtected) {
+                next = next.copy(hvacPowerOn = true)
+            }
+            if (fanSpeed != null && fanSpeed > 0 && !fanProtected) {
+                val clampedFan = fanSpeed.coerceIn(
+                    XingruiVehicleActuator.FAN_SPEED_MIN,
+                    XingruiVehicleActuator.FAN_SPEED_MAX,
+                )
+                next = next.copy(
+                    fanSpeed = clampedFan,
+                    hvacPowerOn = if (!powerProtected && hvacPowerOn != false) true else next.hvacPowerOn,
+                )
+            }
+        }
+
+        // 2) 主/副驾温度回读同步
+        if (driverTempC != null &&
+            driverTempC.isFinite() &&
+            driverTempC in 15.0f..33.0f &&
+            !isFieldProtectedLocked(HvacFeedbackField.DRIVER_TEMP, now)
+        ) {
+            val q = XingruiVehicleActuator.quantizeTemperature(driverTempC)
+            next = next.copy(driverTempC = q)
+        }
+        if (passengerTempC != null &&
+            passengerTempC.isFinite() &&
+            passengerTempC in 15.0f..33.0f &&
+            !isFieldProtectedLocked(HvacFeedbackField.PASSENGER_TEMP, now)
+        ) {
+            val q = XingruiVehicleActuator.quantizeTemperature(passengerTempC)
+            next = next.copy(passengerTempC = q)
+        }
+        if (driverTempC != null || passengerTempC != null) {
+            if (kotlin.math.abs(next.driverTempC - next.passengerTempC) >= 0.5f) {
+                next = next.copy(dualZoneSync = false)
+            }
+        }
+
+        // 3) 风向、A/C、内外循环回读同步
+        if (fanDirectionCode != null &&
+            fanDirectionCode in XingruiVehicleActuator.FAN_DIRECTION_MIN..XingruiVehicleActuator.FAN_DIRECTION_MAX &&
+            !isFieldProtectedLocked(HvacFeedbackField.FAN_DIRECTION, now)
+        ) {
+            next = next.copy(fanDirection = XingruiVehicleActuator.FanDirection.fromE02Code(fanDirectionCode))
+        }
+        if (acEnabled != null && !isFieldProtectedLocked(HvacFeedbackField.AC, now)) {
+            next = next.copy(acEnabled = acEnabled)
+        }
+        if (recircCode != null &&
+            (recircCode == 0 || recircCode == 2 || recircCode == 3) &&
+            !isFieldProtectedLocked(HvacFeedbackField.RECIRC, now)
+        ) {
+            next = next.copy(recirculationMode = XingruiVehicleActuator.RecirculationMode.fromE02Code(recircCode))
+        }
+
+        // 4) 主/副驾座椅通风与加热回读同步（保持通风/加热互斥）
+        if (driverVent != null && !isFieldProtectedLocked(HvacFeedbackField.DRIVER_VENT, now)) {
+            val clamped = driverVent.coerceIn(XingruiVehicleActuator.SEAT_LEVEL_MIN, XingruiVehicleActuator.SEAT_LEVEL_MAX)
+            next = next.copy(
+                driverSeatVentLevel = clamped,
+                driverSeatHeatLevel = if (clamped > 0) 0 else next.driverSeatHeatLevel,
+            )
+        }
+        if (driverHeat != null && !isFieldProtectedLocked(HvacFeedbackField.DRIVER_HEAT, now)) {
+            val clamped = driverHeat.coerceIn(XingruiVehicleActuator.SEAT_LEVEL_MIN, XingruiVehicleActuator.SEAT_LEVEL_MAX)
+            next = next.copy(
+                driverSeatHeatLevel = clamped,
+                driverSeatVentLevel = if (clamped > 0) 0 else next.driverSeatVentLevel,
+            )
+        }
+        if (passengerVent != null && !isFieldProtectedLocked(HvacFeedbackField.PASSENGER_VENT, now)) {
+            val clamped = passengerVent.coerceIn(XingruiVehicleActuator.SEAT_LEVEL_MIN, XingruiVehicleActuator.SEAT_LEVEL_MAX)
+            next = next.copy(
+                passengerSeatVentLevel = clamped,
+                passengerSeatHeatLevel = if (clamped > 0) 0 else next.passengerSeatHeatLevel,
+            )
+        }
+        if (passengerHeat != null && !isFieldProtectedLocked(HvacFeedbackField.PASSENGER_HEAT, now)) {
+            val clamped = passengerHeat.coerceIn(XingruiVehicleActuator.SEAT_LEVEL_MIN, XingruiVehicleActuator.SEAT_LEVEL_MAX)
+            next = next.copy(
+                passengerSeatHeatLevel = clamped,
+                passengerSeatVentLevel = if (clamped > 0) 0 else next.passengerSeatVentLevel,
+            )
+        }
+
+        if (next == cur) {
+            false
+        } else {
+            _state.value = next
+            true
+        }
+    }
+
+    private fun markLocalWriteLocked(vararg fields: HvacFeedbackField) {
+        val now = nowMillis()
+        for (field in fields) {
+            localWriteTimestampsMs[field] = now
+        }
+    }
+
+    private fun isFieldProtectedLocked(field: HvacFeedbackField, now: Long): Boolean {
+        val writtenAt = localWriteTimestampsMs[field] ?: return false
+        val elapsed = now - writtenAt
+        return elapsed in 0L until LOCAL_WRITE_OPTIMISTIC_GUARD_MS
     }
 
     /** 供外部传感器（如 322964416 监听回读）同步当前门窗开度，不发送写指令。 */
@@ -1461,6 +1759,7 @@ class XingruiClimateController(
         smoothCruiseInnerAccumMs = 0L
         oxygenRefreshEndsAtMs = null
         userOverrodeRecircInCruise = false
+        localWriteTimestampsMs.clear()
 
         updateStateLocked {
             it.copy(
@@ -1517,6 +1816,7 @@ class XingruiClimateController(
 
         const val CALL_QUIET_TRIGGER_FAN_SPEED = 3
         const val CALL_QUIET_TARGET_FAN_SPEED = 2
+        const val LOCAL_WRITE_OPTIMISTIC_GUARD_MS = 1_500L
 
         const val ADAPT_SEAT_OCCUPANCY_PRIMARY = 356518832
         const val ADAPT_SEAT_OCCUPANCY_PASSENGER = 759237888

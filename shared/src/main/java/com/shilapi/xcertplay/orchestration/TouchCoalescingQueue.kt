@@ -3,9 +3,10 @@ package com.shilapi.xcertplay.orchestration
 import com.shilapi.xcertplay.airplay.AirPlayContact
 
 /**
- * CarPlay 触摸防粘滞保序合帧队列：
+ * CarPlay 触摸防粘滞双点测速合帧队列：
  * - 严格保持 FIFO 手势顺序（UP1 -> DOWN2 -> MOVE2 永不跨手势乱序）；
- * - 队尾同属连续滑动 MOVE 时直接覆盖为最新坐标，彻底消除 120Hz 移动帧队列积压；
+ * - 队尾同属连续滑动 MOVE 时采用「2 帧滑动测速窗口」：淘汰更早的冗余中间点，但始终保留脱手前最新连续 2 个采样点，
+ *   既彻底杜绝长队列积压延迟，又让 iOS SpringBoard 桌面翻页与高德地图甩动精准算出瞬时脱手速度（消除发粘感）；
  * - drain() 始终在 try/finally 内复位调度标记，并在 session 切换/断连时安全清空，永不死锁。
  */
 internal class TouchCoalescingQueue {
@@ -22,12 +23,17 @@ internal class TouchCoalescingQueue {
     /** 入队触摸帧；返回 true 表示调用方需要向执行器提交一次 drain 任务。 */
     fun enqueue(contacts: List<AirPlayContact>): Boolean = synchronized(lock) {
         val allDown = contacts.isNotEmpty() && contacts.all { it.down }
-        val sig = if (allDown) contacts.size else 0
+        val sig = if (allDown) computeDownSignature(contacts) else 0
         val isPureMove = allDown && lastTouchSignature == sig
         lastTouchSignature = sig
 
         if (isPureMove && queue.lastOrNull()?.isPureMove == true) {
-            queue.removeLast()
+            val latestMove = queue.removeLast()
+            if (queue.lastOrNull()?.isPureMove == true) {
+                // 队尾已有连续 2 个 MOVE：淘汰较旧的倒数第 2 个，保留紧邻的连续 2 点以提供精准瞬时速度向量
+                queue.removeLast()
+            }
+            queue.addLast(latestMove)
             queue.addLast(Entry(isPureMove = true, contacts = contacts))
         } else {
             queue.addLast(Entry(isPureMove = isPureMove, contacts = contacts))
@@ -79,5 +85,13 @@ internal class TouchCoalescingQueue {
         queue.clear()
         lastTouchSignature = 0
         drainScheduled = false
+    }
+
+    private fun computeDownSignature(contacts: List<AirPlayContact>): Int {
+        var mask = 0
+        for (c in contacts) {
+            mask = mask or (1 shl (c.id and 0x17))
+        }
+        return ((contacts.size and 0x7F) shl 24) or mask or 1
     }
 }

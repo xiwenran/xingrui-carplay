@@ -110,7 +110,7 @@ object SignalBurstRecorder {
     private val reports = CopyOnWriteArrayList<BurstSessionReport>()
 
     private val LOGCAT_KEYWORD_REGEX = Regex(
-        pattern = "(?i)(avm|360|evs|mtkfast|bdstar|drive[_\\-.]?mode|driving[_\\-.]?mode|drivemode|activitymanager|activitytaskmanager|start u0|displayed |broadcastqueue|ecarx|adaptapi|car_service|oneos|geely.*car|carsettings|park.*assist|apa)",
+        pattern = "(?i)(avm|360|evs|mtkfast|bdstar|drive[_\\-.]?mode|driving[_\\-.]?mode|drivemode|activitymanager|activitytaskmanager|start u0|displayed |broadcastqueue|ecarx|adaptapi|car_service|oneos|geely.*car|carsettings|park.*assist|apa|vehiclemodules|carpropertymanager|property\\.service|dm_func|autokeyserver|keyserver|mediasession)",
     )
 
     private val ADAPT_KEY_REGEX = Regex(

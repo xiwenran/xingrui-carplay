@@ -30,7 +30,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -52,6 +51,7 @@ import com.shilapi.xcertplay.xingrui.XingruiLiquidAmbientBackdrop
 import com.shilapi.xcertplay.xingrui.climate.ClimateCockpitState
 import com.shilapi.xcertplay.xingrui.cockpit.XingruiCockpitCoordinator
 import com.shilapi.xcertplay.xingrui.trip.ActiveVehicleGuard
+import com.shilapi.xcertplay.xingrui.vision.TurnBlindSpotController
 import java.util.Locale
 
 /**
@@ -165,10 +165,10 @@ fun XingruiMockCarPlayStreamBackdrop(
 ) {
     ProvideXingruiDensity {
         val tokens = remember(darkMode) { XingruiDesignTokens.forMode(darkMode) }
-        val mapBg = if (darkMode) Color(0xFF1F2437) else Color(0xFFEDF1F8)
-        val mapWater = if (darkMode) Color(0xFF263352) else Color(0xFFD7E6FB)
+        val mapBg = if (darkMode) Color(0xFF1A1E26) else Color(0xFFEDF1F8)
+        val mapWater = if (darkMode) Color(0xFF212B3E) else Color(0xFFD7E6FB)
         val gridLine = if (darkMode) Color(0x18FFFFFF) else Color(0x1214161F)
-        val routeColor = if (darkMode) Color(0xFF5E9EFF) else Color(0xFF1F273B)
+        val routeColor = if (darkMode) Color(0xFF0A84FF) else Color(0xFF007AFF)
 
         Box(modifier = modifier.fillMaxSize()) {
             XingruiLiquidAmbientBackdrop(tokens = tokens)
@@ -218,7 +218,6 @@ fun XingruiMockCarPlayStreamBackdrop(
                             Box(
                                 modifier = Modifier
                                     .size(68.dp)
-                                    .shadow(8.dp, RoundedCornerShape(18.dp))
                                     .clip(RoundedCornerShape(18.dp))
                                     .background(
                                         Brush.linearGradient(
@@ -245,7 +244,6 @@ fun XingruiMockCarPlayStreamBackdrop(
                             Box(
                                 modifier = Modifier
                                     .size(68.dp)
-                                    .shadow(6.dp, RoundedCornerShape(18.dp))
                                     .clip(RoundedCornerShape(18.dp))
                                     .background(
                                         Brush.linearGradient(
@@ -262,11 +260,10 @@ fun XingruiMockCarPlayStreamBackdrop(
                             Box(
                                 modifier = Modifier
                                     .size(68.dp)
-                                    .shadow(6.dp, RoundedCornerShape(18.dp))
                                     .clip(RoundedCornerShape(18.dp))
                                     .background(
                                         Brush.linearGradient(
-                                            colors = listOf(Color(0xFF3C4257), Color(0xFF1D202C)),
+                                            colors = listOf(Color(0xFF3A3E48), Color(0xFF1F222A)),
                                         ),
                                     )
                                     .clickable(onClick = onTapOemCarIcon),
@@ -304,12 +301,12 @@ fun XingruiMockCarPlayStreamBackdrop(
                     }
                 }
 
-                // 2) 中央清爽高明度/深板岩导航地图卡（右侧展开 492dp+14dp=506dp 小卡片时 1:1 严丝合缝）
+                // 2) 中央清爽高明度/深空石墨导航地图卡（右侧展开 446dp+14dp=460dp 小卡片时 1:1 严丝合缝）
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .padding(end = if (splitCardsVisible) 506.dp else 0.dp)
+                        .padding(end = if (splitCardsVisible) 460.dp else 0.dp)
                         .clip(RoundedCornerShape(XingruiDesignTokens.RadiusShell))
                         .background(mapBg),
                 ) {
@@ -459,6 +456,7 @@ fun XingruiEmulatorMockBar(
     ProvideXingruiDensity {
         var collapsed by remember { mutableStateOf(true) }
         var reverseStep by remember { mutableIntStateOf(0) }
+        var blindSpotStep by remember { mutableIntStateOf(0) }
         var radarStep by remember { mutableIntStateOf(0) }
         var alertStep by remember { mutableIntStateOf(0) }
         var mockPhonesInjected by remember { mutableStateOf(false) }
@@ -500,6 +498,28 @@ fun XingruiEmulatorMockBar(
                 MockChip(if (darkMode) "切浅色" else "切深色", false, onToggleAppearance)
                 MockChip(if (mockFlymeBottomBar) "全屏 1080" else "底栏 968", mockFlymeBottomBar, onToggleMockFlymeBottomBar)
                 MockChip("快捷浮卡", drawerOpen, onToggleDrawer)
+                MockChip(
+                    label = when (blindSpotStep) {
+                        1 -> "转向补盲：左"
+                        2 -> "转向补盲：右"
+                        else -> "转向补盲"
+                    },
+                    active = blindSpotStep > 0,
+                    onClick = {
+                        blindSpotStep = (blindSpotStep + 1) % 3
+                        when (blindSpotStep) {
+                            1 -> XingruiCockpitCoordinator.injectEmulatorTurnBlindSpotDemo(
+                                TurnBlindSpotController.BlindSpotSide.LEFT,
+                            )
+                            2 -> XingruiCockpitCoordinator.injectEmulatorTurnBlindSpotDemo(
+                                TurnBlindSpotController.BlindSpotSide.RIGHT,
+                            )
+                            else -> XingruiCockpitCoordinator.injectEmulatorTurnBlindSpotDemo(
+                                TurnBlindSpotController.BlindSpotSide.NONE,
+                            )
+                        }
+                    },
+                )
                 MockChip(
                     label = when (reverseStep) {
                         1 -> "倒车线：右"

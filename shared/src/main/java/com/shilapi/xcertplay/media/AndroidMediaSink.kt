@@ -419,8 +419,8 @@ private class VideoDecoder(
     }
 
     private fun run() {
-        // Decode/render cadence is what the driver sees; keep it ahead of background work.
-        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
+        // Decode/render cadence is what the driver sees; elevate to URGENT_DISPLAY (-8) for sub-frame responsiveness.
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
         try {
             while (running) {
                 try {
@@ -820,13 +820,13 @@ private class VideoDecoder(
         const val INPUT_STALL_NS = 2_000_000_000L
         const val KEY_FRAME_REQUEST_INTERVAL_NS = 2_000_000_000L
         const val SURFACE_DETACH_TIMEOUT_MS = 1_000L
-        /** Longest single block on the codec, so a newly queued picture is fed without much delay. */
-        const val OUTPUT_WAIT_US = 8_000L
+        /** Longest single block on the codec, kept tight (1.5ms) so newly arrived frames overlap decoding immediately. */
+        const val OUTPUT_WAIT_US = 1_500L
         /** 待决输入槽位满时先限时排空输出队列，防止输入/输出缓冲互锁。 */
-        const val PENDING_DRAIN_WAIT_US = 2_000L
+        const val PENDING_DRAIN_WAIT_US = 1_000L
         const val MTK_OMX_PREFIX = "OMX.MTK."
         const val KEY_MTK_VDEC_LOWLATENCY = "vdec-lowlatency"
-        const val MTK_OPERATING_RATE_FPS = 60
+        const val MTK_OPERATING_RATE_FPS = 120
         /** After this, a queued picture with no output is treated as dropped by the codec. */
         const val OUTPUT_WAIT_LIMIT_NS = 500_000_000L
         /** Idle wait; Surface changes and new work wake the worker earlier. */

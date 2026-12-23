@@ -25,6 +25,8 @@ object XingruiPreset {
     private const val KEY_HIDE_TOP_BAR_V1_APPLIED = "preset_hide_top_bar_v1_applied"
     private const val KEY_HIDE_BOTTOM_BAR_V2_APPLIED = "preset_hide_bottom_bar_v2_applied"
     private const val KEY_EDGE_GESTURE_V1_APPLIED = "preset_edge_gesture_v1_applied"
+    private const val KEY_EDGE_GESTURE_OFF_V3_APPLIED = "preset_edge_gesture_off_v3_applied"
+    private const val KEY_LIQUID_LIGHT_V3_APPLIED = "preset_liquid_light_v3_applied"
     private const val KEY_QUICK_CAPSULE_ENABLED = "quick_capsule_enabled"
     private const val KEY_APPEARANCE_MODE = "appearance_mode"
     private const val MIN_MFI_FILE_BYTES = 64L
@@ -66,7 +68,7 @@ object XingruiPreset {
             AirPlayPersistence.saveHideBottomBar(context, true)
             AirPlayPersistence.saveHideTopBar(context, true)
             AirPlayPersistence.saveHevcEnabled(context, false)
-            AirPlayPersistence.saveMoreGesturesToSettings(context, true)
+            AirPlayPersistence.saveMoreGesturesToSettings(context, false)
             AirPlayPersistence.saveFps(context, AirPlayDisplaySettings.MAX_FPS)
             AirPlayPersistence.saveWidthPhysicalMm(context, ClarityPreset.FINE.widthPhysicalMm)
             AirPlayPersistence.saveWirelessEnabled(context, true)
@@ -80,6 +82,7 @@ object XingruiPreset {
                 .putBoolean(KEY_HIDE_TOP_BAR_V1_APPLIED, true)
                 .putBoolean(KEY_HIDE_BOTTOM_BAR_V2_APPLIED, true)
                 .putBoolean(KEY_EDGE_GESTURE_V1_APPLIED, true)
+                .putBoolean(KEY_EDGE_GESTURE_OFF_V3_APPLIED, true)
                 .apply()
         }
         if (!prefs.getBoolean(KEY_HOTSPOT_V2_APPLIED, false)) {
@@ -114,6 +117,17 @@ object XingruiPreset {
         if (!prefs.getBoolean(KEY_EDGE_GESTURE_V1_APPLIED, false)) {
             AirPlayPersistence.saveMoreGesturesToSettings(context, true)
             prefs.edit().putBoolean(KEY_EDGE_GESTURE_V1_APPLIED, true).apply()
+        }
+        if (!prefs.getBoolean(KEY_EDGE_GESTURE_OFF_V3_APPLIED, false)) {
+            // 关闭旧版左上角 1/8 单指边缘拦截，避免从屏幕偏左位置往右滑动时触控被吞
+            AirPlayPersistence.saveMoreGesturesToSettings(context, false)
+            prefs.edit().putBoolean(KEY_EDGE_GESTURE_OFF_V3_APPLIED, true).apply()
+        }
+        if (!prefs.getBoolean(KEY_LIQUID_LIGHT_V3_APPLIED, false)) {
+            prefs.edit()
+                .putString(KEY_APPEARANCE_MODE, AppearanceMode.LIGHT.name)
+                .putBoolean(KEY_LIQUID_LIGHT_V3_APPLIED, true)
+                .apply()
         }
         bindCachedInternalMfiIfPresent(context)
     }
@@ -268,8 +282,8 @@ object XingruiPreset {
 
     fun loadAppearanceMode(context: Context): AppearanceMode {
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_APPEARANCE_MODE, AppearanceMode.SYSTEM.name)
-        return AppearanceMode.entries.firstOrNull { it.name == raw } ?: AppearanceMode.SYSTEM
+            .getString(KEY_APPEARANCE_MODE, AppearanceMode.LIGHT.name)
+        return AppearanceMode.entries.firstOrNull { it.name == raw } ?: AppearanceMode.LIGHT
     }
 
     fun saveAppearanceMode(context: Context, mode: AppearanceMode) {

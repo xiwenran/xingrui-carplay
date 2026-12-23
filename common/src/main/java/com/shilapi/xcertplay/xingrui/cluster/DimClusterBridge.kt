@@ -1,21 +1,30 @@
 package com.shilapi.xcertplay.xingrui.cluster
 
 import android.content.Context
-import com.shilapi.xcertplay.xingrui.core.ObfuscatedVault
+import android.net.Uri
 import android.util.Log
+import com.shilapi.xcertplay.iap2.message.Iap2Messages
+import com.shilapi.xcertplay.iap2.wire.Iap2Frame
 import com.shilapi.xcertplay.xingrui.core.CarReturnCoordinator
 import com.shilapi.xcertplay.xingrui.core.LogSanitizer
+import com.shilapi.xcertplay.xingrui.core.ObfuscatedVault
 import java.io.Closeable
+import java.lang.reflect.Array as ReflectArray
+import java.lang.reflect.Proxy
 import java.util.Locale
 
 /**
- * 25 款吉利星瑞 10.2" 液晶仪表亿咖通 DimInteraction 反射推送状态桥：
+ * 25 款吉利星瑞 10.2" 液晶仪表亿咖通 DimInteraction 反射推送状态桥（零侵入、零 Pine Hook）：
  * 1) 零编译期强依赖：纯反射探测并调用 com.ecarx.xui.adaptapi.diminteraction.DimInteraction，
  *    非车机环境或系统库不可达时优雅降级为 UNAVAILABLE，绝不抛崩溃异常；
- * 2) 双模态状态推送：
- *    - 导航转向推送：向仪表推送下一转向图标/类型、转向距离、总剩余里程/时间与道路名称；
- *    - 非导航态「行车数字仪表卡」：推送数字化剩余油量（精确 L + %）、机油温度（°C）、12V 电瓶实时电压（V）与驾驶模式；
- * 3) 防抖节流（默认 >=500ms）+ 一键彻底归还原车仪表（对接 CarReturnCoordinator 与 STRMODE 休眠释放）。
+ * 2) 全链路仪表协议：
+ *    - ClusterTurnMapper：iAP2 maneuverType -> 亿咖通 VehicleTurnId (102..130) 精确映射；
+ *    - ClusterRouteGuidanceParser：解析 iAP2 0x5201 / 0x5202 / 0x5204 导航转向帧；
+ *    - 无导航占位卡（status=1, "等待导航" + notifyNavigationStatus(2)）解锁飞屏权限；
+ *    - 持续导航态增量标量更新（防闪屏）；
+ *    - setPresentationToDimSwitch(..., true/false) + mPowerOperation.disableScreenProjection(false, 2) 零破坏点亮与归还；
+ *    - IMediaInteraction.updatePlaybackInfo (SOURCE_TYPE=36) 同步歌名、歌手、进度与单句歌词；
+ * 3) 兼容既有 ClusterNavTurn / ClusterDigitalTelemetry 公开 API 与 500ms 节流防抖。
  */
 class DimClusterBridge(
     private val adapter: DimReflectionAdapter,
@@ -25,15 +34,15 @@ class DimClusterBridge(
     constructor(context: Context) : this(EcarxDimReflectionAdapter(context.applicationContext))
 
     enum class NavManeuver(val ecarxIconCode: Int, val label: String) {
-        NONE(0, "直行"),
-        STRAIGHT(1, "沿当前道路直行"),
-        TURN_LEFT(2, "左转"),
-        TURN_RIGHT(3, "右转"),
-        SLIGHT_LEFT(4, "向左前方行驶"),
-        SLIGHT_RIGHT(5, "向右前方行驶"),
-        UTURN(6, "掉头"),
-        ROUNDABOUT(7, "进入环岛"),
-        ARRIVED(8, "到达目的地"),
+        NONE(109, "直行"),
+        STRAIGHT(109, "沿当前道路直行"),
+        TURN_LEFT(102, "左转"),
+        TURN_RIGHT(103, "右转"),
+        SLIGHT_LEFT(104, "向左前方行驶"),
+        SLIGHT_RIGHT(105, "向右前方行驶"),
+        UTURN(108, "掉头"),
+        ROUNDABOUT(111, "进入环岛"),
+        ARRIVED(115, "到达目的地"),
     }
 
     data class ClusterNavTurn(
@@ -43,6 +52,37 @@ class DimClusterBridge(
         val remainingDistanceMeters: Int,
         val remainingTimeSeconds: Int,
         val nextRoadName: String,
+    )
+
+    data class ClusterLaneArrow(
+        val laneNumber: Int,
+        val backIcon: Int = 0,
+        val backIconId: Int = 0,
+    )
+
+    data class ClusterTbtState(
+        val active: Boolean,
+        val status: Int = if (active) STATUS_START else STATUS_UNNAVI,
+        val turnId: Int = ClusterTurnMapper.TURN_STRAIGHT,
+        val nextGuidancePointName: String = "",
+        val distanceToNextGuidancePointM: Long = 0L,
+        val distanceToDestinationM: Long = 0L,
+        val etaSeconds: Long = 0L,
+        val drivingDirection: Int = DIRECTION_NORTH,
+        val turnSvg: String = "",
+        val lanes: List<ClusterLaneArrow> = emptyList(),
+    )
+
+    data class ClusterDimMediaInfo(
+        val title: String,
+        val artist: String = "",
+        val album: String = "",
+        val durationMs: Long = 0L,
+        val isPlaying: Boolean = false,
+        val queueIndex: Int = -1,
+        val lyricSentence: String = "",
+        val artworkUri: Uri? = null,
+        val uuid: String = "carplay:${title.hashCode()}:${artist.hashCode()}:${album.hashCode()}:$durationMs",
     )
 
     data class ClusterDigitalTelemetry(
@@ -80,22 +120,137 @@ class DimClusterBridge(
         fun pushNavigationInfo(turn: ClusterNavTurn): Boolean
         fun pushDigitalStatusCard(telemetry: ClusterDigitalTelemetry, formattedLine: String): Boolean
         fun restoreOriginalCluster(): Boolean
+
+        fun pushWaitingNavigationPlaceholder(): Boolean = false
+        fun pushTbtState(state: ClusterTbtState, incrementalAllowed: Boolean): Boolean = false
+        fun setPresentationToDimSwitch(
+            appType: Int,
+            packageName: String,
+            className: String,
+            enabled: Boolean,
+        ): Boolean = false
+        fun notifyTurnByTurnStopped(): Boolean = false
+        fun pushMediaPlayback(media: ClusterDimMediaInfo): Boolean = false
+        fun clearMediaPlayback(): Boolean = false
     }
 
     private val lock = Any()
     private var lastNavTurn: ClusterNavTurn? = null
     private var lastNavPushMs: Long = Long.MIN_VALUE
+    private var lastTbtState: ClusterTbtState? = null
+    private var lastTbtPushMs: Long = Long.MIN_VALUE
     private var lastTelemetryLine: String? = null
     private var lastTelemetryPushMs: Long = Long.MIN_VALUE
+    private var lastMediaInfo: ClusterDimMediaInfo? = null
     @Volatile private var released = false
 
     val isAvailable: Boolean get() = !released && adapter.isAvailable
 
-    /** 注册到「一键彻底退出归还原车」协调器，保证 500ms 内归还原车仪表。 */
+    /** 注册到「一键彻底退出归还原车」协调器，保证 <=100ms 内归还原车仪表。 */
     fun bindReturnHook(hookId: String = "dim-cluster-bridge", order: Int = 20) {
         CarReturnCoordinator.registerHook(id = hookId, order = order) {
             releaseAndRestoreOriginalCluster()
         }
+    }
+
+    /** 无导航直接飞屏时推送最小合法占位卡（status=1, "等待导航" + notifyNavigationStatus(2)）解锁飞屏。 */
+    fun pushWaitingNavigationPlaceholder(): PushStatus = synchronized(lock) {
+        if (released || !adapter.isAvailable) return PushStatus.UNAVAILABLE
+        val ok = runCatching { adapter.pushWaitingNavigationPlaceholder() }.getOrDefault(false)
+        if (ok) {
+            lastTbtState = waitingPlaceholderState()
+            lastTbtPushMs = clockMs()
+            PushStatus.PUSHED
+        } else {
+            PushStatus.FAILED
+        }
+    }
+
+    /** 推送来自 iAP2 0x5201/0x5202/0x5204 的实时 TBT 状态（持续导航期自动走增量标量防闪屏）。 */
+    fun pushTbtState(state: ClusterTbtState): PushStatus {
+        val cleaned = state.copy(
+            nextGuidancePointName = sanitizeClusterText(state.nextGuidancePointName, maxLen = 40),
+            distanceToNextGuidancePointM = state.distanceToNextGuidancePointM.coerceAtLeast(0L),
+            distanceToDestinationM = state.distanceToDestinationM.coerceAtLeast(0L),
+            etaSeconds = state.etaSeconds.coerceAtLeast(0L),
+        )
+        synchronized(lock) {
+            if (released || !adapter.isAvailable) return PushStatus.UNAVAILABLE
+            if (!cleaned.active) {
+                val stopped = runCatching { adapter.notifyTurnByTurnStopped() }.getOrDefault(false)
+                lastTbtState = null
+                return if (stopped) PushStatus.PUSHED else PushStatus.FAILED
+            }
+            val now = clockMs()
+            val prev = lastTbtState
+            val criticalChange = prev == null || !prev.active || prev.turnId != cleaned.turnId
+            if (!criticalChange && prev == cleaned) return PushStatus.THROTTLED_OR_UNCHANGED
+            if (!criticalChange && (now - lastTbtPushMs) < minPushIntervalMs) {
+                return PushStatus.THROTTLED_OR_UNCHANGED
+            }
+            val incrementalAllowed = prev != null && prev.active
+            val ok = runCatching { adapter.pushTbtState(cleaned, incrementalAllowed) }.getOrDefault(false)
+            return if (ok) {
+                lastTbtState = cleaned
+                lastTbtPushMs = now
+                PushStatus.PUSHED
+            } else {
+                PushStatus.FAILED
+            }
+        }
+    }
+
+    /** 打开或关闭仪表 Presentation 投屏开关。 */
+    fun setPresentationToDimSwitch(
+        appType: Int,
+        packageName: String,
+        className: String,
+        enabled: Boolean,
+    ): Boolean = synchronized(lock) {
+        if (released || !adapter.isAvailable) return false
+        runCatching {
+            adapter.setPresentationToDimSwitch(appType, packageName, className, enabled)
+        }.getOrDefault(false)
+    }
+
+    /** 同步停止仪表 TBT 导航状态。 */
+    fun notifyTurnByTurnStopped(): Boolean = synchronized(lock) {
+        if (released || !adapter.isAvailable) return false
+        lastTbtState = null
+        lastNavTurn = null
+        runCatching { adapter.notifyTurnByTurnStopped() }.getOrDefault(false)
+    }
+
+    /** 通过 IMediaInteraction 推送歌名、歌手、进度与单句歌词（空标题不闪烁清卡）。 */
+    fun pushMediaPlayback(media: ClusterDimMediaInfo): PushStatus {
+        val cleaned = media.copy(
+            title = sanitizeClusterText(media.title, maxLen = 64),
+            artist = sanitizeClusterText(media.artist, maxLen = 64),
+            album = sanitizeClusterText(media.album, maxLen = 64),
+            lyricSentence = sanitizeClusterText(media.lyricSentence, maxLen = 96),
+            durationMs = media.durationMs.coerceAtLeast(0L),
+        )
+        if (cleaned.title.isEmpty() && cleaned.artist.isEmpty()) {
+            return PushStatus.THROTTLED_OR_UNCHANGED
+        }
+        synchronized(lock) {
+            if (released || !adapter.isAvailable) return PushStatus.UNAVAILABLE
+            if (cleaned == lastMediaInfo) return PushStatus.THROTTLED_OR_UNCHANGED
+            val ok = runCatching { adapter.pushMediaPlayback(cleaned) }.getOrDefault(false)
+            return if (ok) {
+                lastMediaInfo = cleaned
+                PushStatus.PUSHED
+            } else {
+                PushStatus.FAILED
+            }
+        }
+    }
+
+    /** 显式清空仪表媒体卡片（仅断开或熄火归还时调用）。 */
+    fun clearMediaPlayback(): Boolean = synchronized(lock) {
+        lastMediaInfo = null
+        if (released || !adapter.isAvailable) return false
+        runCatching { adapter.clearMediaPlayback() }.getOrDefault(false)
     }
 
     /** 推送仪表导航转向信息（带无变化去重与 500ms 节流，转向类型或启停状态变更立即放行）。 */
@@ -153,7 +308,9 @@ class DimClusterBridge(
     fun releaseAndRestoreOriginalCluster(): Boolean = synchronized(lock) {
         val restored = runCatching { adapter.restoreOriginalCluster() }.getOrDefault(false)
         lastNavTurn = null
+        lastTbtState = null
         lastTelemetryLine = null
+        lastMediaInfo = null
         restored
     }
 
@@ -170,16 +327,20 @@ class DimClusterBridge(
         raw.replace(Regex("[\\r\\n\\t\\u0000-\\u001F]"), " ").trim().take(maxLen)
 
     /**
-     * 亿咖通 DimInteraction 实车反射适配实现：
-     * 兼容 com.ecarx.xui.adaptapi.diminteraction.DimInteraction.create(Context) 及其
-     * getNaviInteraction() / getDimMenuInteraction() 方法族。
+     * 亿咖通 DimInteraction 实车零侵入反射适配实现：
+     * - 通过 DimInteraction.create(Context) 获取 INaviInteraction、IMediaInteraction 与 IDimMenuInteraction；
+     * - 通过标准动态代理实现 INavigationInfo / ILaneInfo / IPlaybackInfo；
+     * - 通过 setPresentationToDimSwitch 与 mPowerOperation.disableScreenProjection(false, 2) 零破坏点亮与归还。
      */
     class EcarxDimReflectionAdapter(
         private val appContext: Context,
     ) : DimReflectionAdapter {
         private val dimInstance: Any?
         private val naviInteraction: Any?
+        private val mediaInteraction: Any?
         private val dimMenuInteraction: Any?
+        private var lastPushedTbt: ClusterTbtState? = null
+        private var lastSwitchClassName: String = appContext.javaClass.name
 
         init {
             val created = runCatching {
@@ -189,36 +350,154 @@ class DimClusterBridge(
                 runCatching { Log.i(TAG, "DimInteraction unavailable: ${LogSanitizer.sanitize(err.message)}") }
             }.getOrNull()
             dimInstance = created
+            created?.let { ensureConnected(it) }
             naviInteraction = created?.let { invokeNoArg(it, listOf("getNaviInteraction", "getINaviInteraction")) }
+            mediaInteraction = created?.let { invokeNoArg(it, listOf("getMediaInteraction", "getIMediaInteraction")) }
             dimMenuInteraction = created?.let { invokeNoArg(it, listOf("getDimMenuInteraction", "getIDimMenuInteraction")) }
         }
 
         override val isAvailable: Boolean
-            get() = dimInstance != null && (naviInteraction != null || dimMenuInteraction != null)
+            get() = dimInstance != null && (naviInteraction != null || mediaInteraction != null || dimMenuInteraction != null)
 
-        override fun pushNavigationInfo(turn: ClusterNavTurn): Boolean {
+        override fun pushWaitingNavigationPlaceholder(): Boolean =
+            pushTbtState(waitingPlaceholderState(), incrementalAllowed = false)
+
+        override fun pushTbtState(state: ClusterTbtState, incrementalAllowed: Boolean): Boolean {
             val navi = naviInteraction ?: return false
             return runCatching {
-                if (!turn.active) {
-                    return@runCatching invokeBestMethod(navi, listOf("updateNavigationStatus", "notifyNavigationStatus"), arrayOf(0))
+                val prev = lastPushedTbt
+                if (incrementalAllowed && prev != null && prev.active) {
+                    var updated = false
+                    if (prev.distanceToNextGuidancePointM != state.distanceToNextGuidancePointM) {
+                        updated = invokeIntMethod(
+                            navi,
+                            "updateDistanceToNextGuidancePoint",
+                            state.distanceToNextGuidancePointM.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
+                        ) || updated
+                    }
+                    if (prev.distanceToDestinationM != state.distanceToDestinationM) {
+                        updated = invokeIntMethod(
+                            navi,
+                            "updateDistanceToDestination",
+                            state.distanceToDestinationM.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
+                        ) || updated
+                    }
+                    if (prev.etaSeconds != state.etaSeconds) {
+                        updated = invokeIntMethod(
+                            navi,
+                            "updateETA",
+                            state.etaSeconds.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
+                        ) || updated
+                    }
+                    if (prev.turnId != state.turnId && state.turnId > 0) {
+                        updated = invokeIntMethod(navi, "updateTurnByTurnArrow", state.turnId) || updated
+                    }
+                    if (prev.drivingDirection != state.drivingDirection) {
+                        updated = invokeIntMethod(navi, "updateDriveDirection", state.drivingDirection) || updated
+                    }
+                    if (prev.nextGuidancePointName != state.nextGuidancePointName && state.nextGuidancePointName.isNotEmpty()) {
+                        updated = invokeBestMethod(
+                            navi,
+                            listOf("updateNextGuidancePointName", "updateNextRoadName"),
+                            arrayOf(state.nextGuidancePointName),
+                        ) || updated
+                    }
+                    if (updated) {
+                        lastPushedTbt = state
+                        return@runCatching true
+                    }
                 }
+
+                invokeIntMethod(navi, "notifyNavigationStatus", STATUS_START)
+                val infoProxy = buildNavigationInfoProxy(state) ?: return@runCatching false
+                val navInfoIf = Class.forName(NAVI_INFO_INTERFACE)
+                val updateMethod = navi.javaClass.getMethod("updateNavigationInfo", navInfoIf)
+                updateMethod.invoke(navi, infoProxy)
+                lastPushedTbt = state
+                true
+            }.getOrDefault(false)
+        }
+
+        override fun setPresentationToDimSwitch(
+            appType: Int,
+            packageName: String,
+            className: String,
+            enabled: Boolean,
+        ): Boolean {
+            val dim = dimInstance ?: return false
+            lastSwitchClassName = className
+            return runCatching {
+                val method = dim.javaClass.getMethod(
+                    "setPresentationToDimSwitch",
+                    Int::class.javaPrimitiveType,
+                    String::class.java,
+                    String::class.java,
+                    Boolean::class.javaPrimitiveType,
+                )
+                method.invoke(dim, appType, packageName, className, enabled)
+                if (enabled) {
+                    reassertPowerProjectionSource()
+                }
+                true
+            }.getOrDefault(false)
+        }
+
+        override fun notifyTurnByTurnStopped(): Boolean {
+            val navi = naviInteraction ?: return false
+            lastPushedTbt = null
+            return runCatching {
+                val stopped = invokeNoArgBoolean(navi, "notifyTurnByTurnStopped")
+                val statusReset = invokeIntMethod(navi, "notifyNavigationStatus", STATUS_UNNAVI)
+                stopped || statusReset
+            }.getOrDefault(false)
+        }
+
+        override fun pushMediaPlayback(media: ClusterDimMediaInfo): Boolean {
+            val mediaApi = mediaInteraction ?: return false
+            return runCatching {
+                val playbackIf = Class.forName(MEDIA_PLAYBACK_INFO_INTERFACE)
+                val proxy = buildMediaPlaybackProxy(media, playbackIf)
+                val method = mediaApi.javaClass.getMethod("updatePlaybackInfo", playbackIf)
+                method.invoke(mediaApi, proxy)
+                true
+            }.getOrDefault(false)
+        }
+
+        override fun clearMediaPlayback(): Boolean = pushMediaPlayback(
+            ClusterDimMediaInfo(
+                title = "",
+                artist = "",
+                album = "",
+                durationMs = 0L,
+                isPlaying = false,
+                queueIndex = -1,
+                lyricSentence = "",
+                artworkUri = null,
+                uuid = "carplay:idle",
+            ),
+        )
+
+        override fun pushNavigationInfo(turn: ClusterNavTurn): Boolean {
+            if (!turn.active) return notifyTurnByTurnStopped()
+            val tbtState = ClusterTbtState(
+                active = true,
+                status = STATUS_START,
+                turnId = turn.maneuver.ecarxIconCode,
+                nextGuidancePointName = turn.nextRoadName.ifBlank { "当前道路" },
+                distanceToNextGuidancePointM = turn.distanceToTurnMeters.toLong(),
+                distanceToDestinationM = turn.remainingDistanceMeters.toLong(),
+                etaSeconds = turn.remainingTimeSeconds.toLong(),
+                drivingDirection = DIRECTION_NORTH,
+            )
+            if (pushTbtState(tbtState, incrementalAllowed = true)) return true
+            val navi = naviInteraction ?: return false
+            return runCatching {
                 val roadUpdated = invokeBestMethod(
                     navi,
-                    listOf("updateNextRoadName", "updateCurrentRoadName"),
+                    listOf("updateNextGuidancePointName", "updateNextRoadName", "updateCurrentRoadName"),
                     arrayOf(turn.nextRoadName),
                 )
-                val turnUpdated = invokeBestMethod(
-                    navi,
-                    listOf("updateTurnByTurnInfo", "updateNavigationInfo"),
-                    arrayOf(
-                        turn.maneuver.ecarxIconCode,
-                        turn.distanceToTurnMeters,
-                        turn.remainingDistanceMeters,
-                        turn.remainingTimeSeconds,
-                        turn.nextRoadName,
-                    ),
-                )
-                roadUpdated || turnUpdated
+                roadUpdated
             }.getOrDefault(false)
         }
 
@@ -238,11 +517,11 @@ class DimClusterBridge(
 
         override fun restoreOriginalCluster(): Boolean {
             var anyOk = false
-            naviInteraction?.let { navi ->
-                if (invokeBestMethod(navi, listOf("updateNavigationStatus", "notifyNavigationStatus"), arrayOf(0))) {
-                    anyOk = true
-                }
+            if (notifyTurnByTurnStopped()) anyOk = true
+            if (setPresentationToDimSwitch(APP_TYPE_DEFAULT, appContext.packageName, lastSwitchClassName, false)) {
+                anyOk = true
             }
+            if (clearMediaPlayback()) anyOk = true
             dimMenuInteraction?.let { menu ->
                 if (invokeBestMethod(menu, listOf("resetDimMenu", "switchNaviMode"), arrayOf(0))) {
                     anyOk = true
@@ -258,6 +537,116 @@ class DimClusterBridge(
             }
         }
 
+        private fun ensureConnected(dim: Any) {
+            runCatching {
+                val vmField = findField(dim.javaClass, "mVehicleManager")
+                val vm = vmField?.get(dim)
+                val connected = vm?.javaClass?.methods
+                    ?.firstOrNull { it.name == "isConnected" && it.parameterCount == 0 }
+                    ?.invoke(vm) as? Boolean
+                if (connected == false) {
+                    dim.javaClass.methods
+                        .firstOrNull { it.name == "connect" && it.parameterCount == 0 }
+                        ?.invoke(dim)
+                }
+            }
+        }
+
+        private fun reassertPowerProjectionSource() {
+            val navi = naviInteraction ?: return
+            runCatching {
+                val powerOp = findField(navi.javaClass, "mPowerOperation")?.get(navi) ?: return
+                val method = powerOp.javaClass.getMethod(
+                    "disableScreenProjection",
+                    Boolean::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                )
+                method.invoke(powerOp, false, POWER_PROJECTION_REASON_NAVI)
+            }
+        }
+
+        private fun buildNavigationInfoProxy(state: ClusterTbtState): Any? = runCatching {
+            val navInfoIf = Class.forName(NAVI_INFO_INTERFACE)
+            val laneArray = buildLaneProxyArray(state.lanes)
+            Proxy.newProxyInstance(navInfoIf.classLoader, arrayOf(navInfoIf)) { _, method, _ ->
+                when (method.name) {
+                    "getNavigationStatus" -> STATUS_START
+                    "getNavigationTurnId" -> state.turnId
+                    "getNavigationTurnSVG" -> state.turnSvg
+                    "getNextGuidancePointName" -> state.nextGuidancePointName.ifBlank { "当前道路" }
+                    "getDistanceToNextGuidancePoint" -> state.distanceToNextGuidancePointM
+                    "getDistanceToDestination" -> state.distanceToDestinationM
+                    "getETA" -> state.etaSeconds
+                    "getDrivingDirection" -> state.drivingDirection
+                    "getLaneInfo" -> laneArray
+                    "getDayNightMode", "getMuteState" -> 0
+                    "getExtensionInfo" -> null
+                    else -> defaultReturnValue(method.returnType)
+                }
+            }
+        }.getOrNull()
+
+        private fun buildLaneProxyArray(lanes: List<ClusterLaneArrow>): Any? = runCatching {
+            val laneIf = Class.forName(LANE_INFO_INTERFACE)
+            val arr = ReflectArray.newInstance(laneIf, lanes.size)
+            lanes.forEachIndexed { idx, lane ->
+                val proxy = Proxy.newProxyInstance(laneIf.classLoader, arrayOf(laneIf)) { _, method, _ ->
+                    when (method.name) {
+                        "getLaneNumber" -> lane.laneNumber
+                        "getLaneBackIcon" -> lane.backIcon
+                        "getLaneBackIconId" -> lane.backIconId
+                        else -> defaultReturnValue(method.returnType)
+                    }
+                }
+                ReflectArray.set(arr, idx, proxy)
+            }
+            arr
+        }.getOrNull()
+
+        private fun buildMediaPlaybackProxy(media: ClusterDimMediaInfo, playbackIf: Class<*>): Any =
+            Proxy.newProxyInstance(playbackIf.classLoader, arrayOf(playbackIf)) { _, method, _ ->
+                when (method.name) {
+                    "getUUID" -> media.uuid
+                    "getTitle" -> media.title
+                    "getArtist" -> media.artist
+                    "getAlbum" -> media.album
+                    "getDuration" -> media.durationMs
+                    "getPlaybackStatus" -> if (media.isPlaying) 1 else 0
+                    "getPlayingItemPositionInQueue" -> media.queueIndex
+                    "getSourceType" -> DIM_MEDIA_SOURCE_TYPE
+                    "getArtwork" -> media.artworkUri
+                    "getLyricContent" -> media.lyricSentence
+                    "getCurrentLyricSentence" -> media.lyricSentence
+                    "getLyric", "getPreviousArtwork", "getNextArtwork", "getMediaPath" -> null
+                    "getRadioFrequency", "getRadioStationName" -> ""
+                    "getLoopMode", "getRadioMode", "getFavoriteState" -> 0
+                    else -> defaultReturnValue(method.returnType)
+                }
+            }
+
+        private fun defaultReturnValue(type: Class<*>): Any? = when (type) {
+            Boolean::class.javaPrimitiveType -> false
+            Int::class.javaPrimitiveType -> 0
+            Long::class.javaPrimitiveType -> 0L
+            Float::class.javaPrimitiveType -> 0f
+            Double::class.javaPrimitiveType -> 0.0
+            String::class.java -> ""
+            else -> null
+        }
+
+        private fun findField(startClass: Class<*>, fieldName: String): java.lang.reflect.Field? {
+            var cur: Class<*>? = startClass
+            while (cur != null) {
+                runCatching {
+                    val f = cur.getDeclaredField(fieldName)
+                    f.isAccessible = true
+                    return f
+                }
+                cur = cur.superclass
+            }
+            return null
+        }
+
         private fun invokeNoArg(target: Any, names: List<String>): Any? {
             for (name in names) {
                 val m = target.javaClass.methods.firstOrNull { it.name == name && it.parameterCount == 0 } ?: continue
@@ -265,6 +654,25 @@ class DimClusterBridge(
                 if (res != null) return res
             }
             return null
+        }
+
+        private fun invokeNoArgBoolean(target: Any, name: String): Boolean {
+            val m = target.javaClass.methods.firstOrNull { it.name == name && it.parameterCount == 0 } ?: return false
+            return runCatching {
+                m.invoke(target)
+                true
+            }.getOrDefault(false)
+        }
+
+        private fun invokeIntMethod(target: Any, name: String, value: Int): Boolean {
+            val m = target.javaClass.methods.firstOrNull {
+                it.name == name && it.parameterCount == 1 &&
+                    (it.parameterTypes[0] == Int::class.javaPrimitiveType || it.parameterTypes[0] == Int::class.javaObjectType)
+            } ?: return false
+            return runCatching {
+                m.invoke(target, value)
+                true
+            }.getOrDefault(false)
         }
 
         private fun invokeBestMethod(target: Any, names: List<String>, args: Array<Any>): Boolean {
@@ -285,6 +693,245 @@ class DimClusterBridge(
     companion object {
         private const val TAG = "xingrui-dim"
         val DIM_INTERACTION_CLASS: String get() = ObfuscatedVault.ecarxDimInteractionClass
+        private const val NAVI_INFO_INTERFACE =
+            "com.ecarx.xui.adaptapi.diminteraction.INaviInteraction\$INavigationInfo"
+        private const val LANE_INFO_INTERFACE =
+            "com.ecarx.xui.adaptapi.diminteraction.INaviInteraction\$ILaneInfo"
+        private const val MEDIA_PLAYBACK_INFO_INTERFACE =
+            "com.ecarx.xui.adaptapi.diminteraction.IMediaInteraction\$IPlaybackInfo"
+
         const val DEFAULT_MIN_PUSH_INTERVAL_MS = 500L
+        const val STATUS_UNNAVI = 0
+        const val STATUS_SUCCEED = 1
+        const val STATUS_START = 2
+        const val STATUS_END = 3
+        const val DIRECTION_NORTH = 3
+        const val APP_TYPE_DEFAULT = 0
+        const val APP_TYPE_AMAP = 1
+        const val DIM_MEDIA_SOURCE_TYPE = 36
+        const val POWER_PROJECTION_REASON_NAVI = 2
+
+        fun waitingPlaceholderState(): ClusterTbtState = ClusterTbtState(
+            active = true,
+            status = STATUS_SUCCEED,
+            turnId = 0,
+            nextGuidancePointName = "等待导航",
+            distanceToNextGuidancePointM = 0L,
+            distanceToDestinationM = 0L,
+            etaSeconds = 0L,
+            drivingDirection = 0,
+        )
+    }
+}
+
+/**
+ * Apple iAP2 RouteGuidance maneuverType -> 亿咖通仪表 VehicleTurnId (102..130) 精确映射表
+ * （对齐实车字节码逆向详规 re_notes_1_dual_screen_cluster.md §3.2）。
+ */
+object ClusterTurnMapper {
+    const val UNCALIBRATED = -1
+    const val TURN_LEFT = 102
+    const val TURN_RIGHT = 103
+    const val SLIGHT_LEFT = 104
+    const val SLIGHT_RIGHT = 105
+    const val SHARP_LEFT = 106
+    const val SHARP_RIGHT = 107
+    const val UTURN = 108
+    const val TURN_STRAIGHT = 109
+    const val ENTER_ROUNDABOUT = 111
+    const val EXIT_ROUNDABOUT = 112
+    const val ARRIVED = 115
+    const val FOLLOW_OR_MERGE = 120
+    const val ROUNDABOUT_EXIT_MIN = 121
+    const val ROUNDABOUT_EXIT_MAX = 130
+
+    fun toVehicleTurnId(maneuverType: Int?): Int = when (maneuverType) {
+        null -> UNCALIBRATED
+        0, 3, 11 -> TURN_STRAIGHT
+        1, 20 -> TURN_LEFT
+        2, 21 -> TURN_RIGHT
+        4, 18, 19, 26 -> UTURN
+        5, 8, 9, 51 -> FOLLOW_OR_MERGE
+        6 -> ENTER_ROUNDABOUT
+        7 -> EXIT_ROUNDABOUT
+        10, 12, 24, 25, 27 -> ARRIVED
+        13, 22, 49, 52 -> SLIGHT_LEFT
+        14, 23, 50, 53 -> SLIGHT_RIGHT
+        47 -> SHARP_LEFT
+        48 -> SHARP_RIGHT
+        in 28..37 -> maneuverType + 93
+        in 38..46 -> ROUNDABOUT_EXIT_MAX
+        else -> UNCALIBRATED
+    }
+
+    fun toNavManeuver(maneuverType: Int?): DimClusterBridge.NavManeuver = when (toVehicleTurnId(maneuverType)) {
+        TURN_LEFT, SHARP_LEFT -> DimClusterBridge.NavManeuver.TURN_LEFT
+        TURN_RIGHT, SHARP_RIGHT -> DimClusterBridge.NavManeuver.TURN_RIGHT
+        SLIGHT_LEFT -> DimClusterBridge.NavManeuver.SLIGHT_LEFT
+        SLIGHT_RIGHT -> DimClusterBridge.NavManeuver.SLIGHT_RIGHT
+        UTURN -> DimClusterBridge.NavManeuver.UTURN
+        ENTER_ROUNDABOUT, EXIT_ROUNDABOUT, in ROUNDABOUT_EXIT_MIN..ROUNDABOUT_EXIT_MAX ->
+            DimClusterBridge.NavManeuver.ROUNDABOUT
+        ARRIVED -> DimClusterBridge.NavManeuver.ARRIVED
+        else -> DimClusterBridge.NavManeuver.STRAIGHT
+    }
+}
+
+/**
+ * 纯 JVM 可测 iAP2 0x5201 / 0x5202 / 0x5204 导航帧状态合并器：
+ * 接收来自 CarPlayController.routeGuidanceListener 的原始 Iap2Frame，输出仪表 DimClusterBridge.ClusterTbtState。
+ */
+class ClusterRouteGuidanceParser {
+    private data class ManeuverSlot(
+        val maneuverType: Int? = null,
+        val nextRoadName: String? = null,
+        val instruction: String? = null,
+    )
+
+    private var active = false
+    private var currentRoadName = ""
+    private var distanceToNextM = 0L
+    private var distanceRemainingM = 0L
+    private var timeRemainingSec = 0L
+    private var activeManeuverOrder: List<Int> = emptyList()
+    private val maneuvers = LinkedHashMap<Int, ManeuverSlot>()
+    private var currentLaneIndex: Int? = null
+    private val laneEvents = LinkedHashMap<Int, List<DimClusterBridge.ClusterLaneArrow>>()
+
+    @Synchronized
+    fun onFrame(frame: Iap2Frame): DimClusterBridge.ClusterTbtState? {
+        return when (frame.messageId) {
+            MSG_ROUTE_GUIDANCE_UPDATE -> parseRouteUpdate(frame)
+            MSG_ROUTE_GUIDANCE_MANEUVER_UPDATE -> parseManeuverUpdate(frame)
+            MSG_ROUTE_GUIDANCE_LANE_UPDATE -> parseLaneUpdate(frame)
+            else -> null
+        }
+    }
+
+    @Synchronized
+    fun reset() {
+        active = false
+        currentRoadName = ""
+        distanceToNextM = 0L
+        distanceRemainingM = 0L
+        timeRemainingSec = 0L
+        activeManeuverOrder = emptyList()
+        maneuvers.clear()
+        currentLaneIndex = null
+        laneEvents.clear()
+    }
+
+    private fun parseRouteUpdate(frame: Iap2Frame): DimClusterBridge.ClusterTbtState {
+        val body = Iap2Messages.reader(frame)
+        body.optionalU8(PARAM_ROUTE_STATE)?.let { routeState ->
+            active = routeState != 0
+            if (!active) {
+                maneuvers.clear()
+                laneEvents.clear()
+                activeManeuverOrder = emptyList()
+            }
+        }
+        body.optionalString(PARAM_CURRENT_ROAD_NAME)?.let { currentRoadName = it }
+        body.optionalRaw(PARAM_DISTANCE_REMAINING)?.let { distanceRemainingM = readUnsignedBe(it) }
+        body.optionalRaw(PARAM_TIME_REMAINING)?.let { timeRemainingSec = readUnsignedBe(it) }
+        body.optionalRaw(PARAM_DISTANCE_TO_NEXT)?.let { distanceToNextM = readUnsignedBe(it) }
+        body.optionalRaw(PARAM_MANEUVER_ORDER)?.let { raw ->
+            val order = ArrayList<Int>(raw.size / 2)
+            var i = 0
+            while (i + 1 < raw.size) {
+                order.add(((raw[i].toInt() and 0xFF) shl 8) or (raw[i + 1].toInt() and 0xFF))
+                i += 2
+            }
+            activeManeuverOrder = order
+        }
+        body.optionalRaw(PARAM_CURRENT_LANE_INDEX)?.let {
+            currentLaneIndex = readUnsignedBe(it).toInt()
+        }
+        return snapshotLocked()
+    }
+
+    private fun parseManeuverUpdate(frame: Iap2Frame): DimClusterBridge.ClusterTbtState {
+        val body = Iap2Messages.reader(frame)
+        val index = body.optionalU16(PARAM_MANEUVER_INDEX) ?: 0
+        val maneuverType = body.optionalRaw(PARAM_MANEUVER_TYPE)?.firstOrNull()?.let { it.toInt() and 0xFF }
+        val instruction = body.optionalString(PARAM_MANEUVER_INSTRUCTION)
+        val nextRoad = body.optionalString(PARAM_MANEUVER_NEXT_ROAD)
+        val prev = maneuvers[index]
+        maneuvers[index] = ManeuverSlot(
+            maneuverType = maneuverType ?: prev?.maneuverType,
+            nextRoadName = nextRoad ?: prev?.nextRoadName,
+            instruction = instruction ?: prev?.instruction,
+        )
+        return snapshotLocked()
+    }
+
+    private fun parseLaneUpdate(frame: Iap2Frame): DimClusterBridge.ClusterTbtState {
+        val body = Iap2Messages.reader(frame)
+        val index = body.optionalU16(PARAM_LANE_INDEX) ?: 0
+        val laneGroups = body.all(PARAM_LANE_INFO_GROUP)
+        val arrows = laneGroups.mapIndexed { idx, _ ->
+            DimClusterBridge.ClusterLaneArrow(laneNumber = idx)
+        }
+        laneEvents[index] = arrows
+        return snapshotLocked()
+    }
+
+    private fun snapshotLocked(): DimClusterBridge.ClusterTbtState {
+        if (!active) {
+            return DimClusterBridge.ClusterTbtState(active = false, status = DimClusterBridge.STATUS_UNNAVI)
+        }
+        val activeSlot = activeManeuverOrder.firstNotNullOfOrNull { maneuvers[it] }
+            ?: maneuvers.values.firstOrNull()
+        val mappedTurnId = ClusterTurnMapper.toVehicleTurnId(activeSlot?.maneuverType).let { id ->
+            if (id == ClusterTurnMapper.UNCALIBRATED) ClusterTurnMapper.TURN_STRAIGHT else id
+        }
+        val roadName = activeSlot?.nextRoadName?.takeIf { it.isNotBlank() }
+            ?: activeSlot?.instruction?.takeIf { it.isNotBlank() }
+            ?: currentRoadName.ifBlank { "当前道路" }
+        val lanes = currentLaneIndex?.let { laneEvents[it] }.orEmpty()
+        return DimClusterBridge.ClusterTbtState(
+            active = true,
+            status = DimClusterBridge.STATUS_START,
+            turnId = mappedTurnId,
+            nextGuidancePointName = roadName,
+            distanceToNextGuidancePointM = distanceToNextM,
+            distanceToDestinationM = distanceRemainingM,
+            etaSeconds = timeRemainingSec,
+            drivingDirection = DimClusterBridge.DIRECTION_NORTH,
+            lanes = lanes,
+        )
+    }
+
+    private fun readUnsignedBe(bytes: ByteArray): Long {
+        var acc = 0L
+        for (b in bytes) {
+            acc = (acc shl 8) or (b.toLong() and 0xFFL)
+        }
+        return acc
+    }
+
+    companion object {
+        const val MSG_ROUTE_GUIDANCE_UPDATE = 0x5201
+        const val MSG_ROUTE_GUIDANCE_MANEUVER_UPDATE = 0x5202
+        const val MSG_ROUTE_GUIDANCE_LANE_UPDATE = 0x5204
+
+        // iAP2 RouteGuidanceUpdate (0x5201) standard parameter IDs
+        private const val PARAM_ROUTE_STATE = 1
+        private const val PARAM_CURRENT_ROAD_NAME = 3
+        private const val PARAM_TIME_REMAINING = 6
+        private const val PARAM_DISTANCE_REMAINING = 7
+        private const val PARAM_DISTANCE_TO_NEXT = 9
+        private const val PARAM_MANEUVER_ORDER = 11
+        private const val PARAM_CURRENT_LANE_INDEX = 13
+
+        // iAP2 RouteGuidanceManeuverUpdate (0x5202) standard parameter IDs
+        private const val PARAM_MANEUVER_INDEX = 1
+        private const val PARAM_MANEUVER_INSTRUCTION = 2
+        private const val PARAM_MANEUVER_TYPE = 3
+        private const val PARAM_MANEUVER_NEXT_ROAD = 6
+
+        // iAP2 LaneGuidanceInfoUpdate (0x5204) standard parameter IDs
+        private const val PARAM_LANE_INDEX = 1
+        private const val PARAM_LANE_INFO_GROUP = 2
     }
 }

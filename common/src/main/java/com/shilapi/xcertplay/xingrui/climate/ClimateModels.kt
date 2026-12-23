@@ -57,6 +57,11 @@ data class ClimatePreferences(
     val nightEyeShieldDimPercent: Int = DEFAULT_NIGHT_SHIELD_DIM_PERCENT,
     val autoBrightnessEnabled: Boolean = true,
     val screenBrightnessPercent: Int = DEFAULT_SCREEN_BRIGHTNESS_PERCENT,
+    val defaultSeatVentLevel: Int = DEFAULT_SEAT_VENT_LEVEL,
+    val defaultSeatVentTempC: Float = DEFAULT_SEAT_VENT_TEMP_C,
+    val defaultSeatHeatLevel: Int = DEFAULT_SEAT_HEAT_LEVEL,
+    val defaultSeatHeatTempC: Float = DEFAULT_SEAT_HEAT_TEMP_C,
+    val seatPresetLinkTempEnabled: Boolean = true,
 ) {
     fun normalized(): ClimatePreferences = copy(
         nightEyeShieldDimPercent = nightEyeShieldDimPercent.coerceIn(
@@ -67,6 +72,10 @@ data class ClimatePreferences(
             MIN_SCREEN_BRIGHTNESS_PERCENT,
             MAX_SCREEN_BRIGHTNESS_PERCENT,
         ),
+        defaultSeatVentLevel = defaultSeatVentLevel.coerceIn(1, 3),
+        defaultSeatVentTempC = (((defaultSeatVentTempC * 2f).toInt() / 2f)).coerceIn(16.0f, 32.0f),
+        defaultSeatHeatLevel = defaultSeatHeatLevel.coerceIn(1, 3),
+        defaultSeatHeatTempC = (((defaultSeatHeatTempC * 2f).toInt() / 2f)).coerceIn(16.0f, 32.0f),
     )
 
     companion object {
@@ -76,6 +85,10 @@ data class ClimatePreferences(
         const val MIN_SCREEN_BRIGHTNESS_PERCENT = 10
         const val MAX_SCREEN_BRIGHTNESS_PERCENT = 100
         const val DEFAULT_SCREEN_BRIGHTNESS_PERCENT = 75
+        const val DEFAULT_SEAT_VENT_LEVEL = 2
+        const val DEFAULT_SEAT_VENT_TEMP_C = 23.0f
+        const val DEFAULT_SEAT_HEAT_LEVEL = 2
+        const val DEFAULT_SEAT_HEAT_TEMP_C = 26.0f
     }
 }
 
@@ -95,12 +108,17 @@ data class ClimateCockpitState(
     val fanDirection: XingruiVehicleActuator.FanDirection = XingruiVehicleActuator.FanDirection.FACE,
     val recirculationMode: XingruiVehicleActuator.RecirculationMode =
         XingruiVehicleActuator.RecirculationMode.INNER,
-    // 座椅冷暖与重力感应
+    // 座椅冷暖与重力感应（含一键默认档位与联动温度预设）
     val driverSeatVentLevel: Int = 0,
     val driverSeatHeatLevel: Int = 0,
     val passengerSeatVentLevel: Int = 0,
     val passengerSeatHeatLevel: Int = 0,
     val passengerOccupied: Boolean? = null,
+    val defaultSeatVentLevel: Int = ClimatePreferences.DEFAULT_SEAT_VENT_LEVEL,
+    val defaultSeatVentTempC: Float = ClimatePreferences.DEFAULT_SEAT_VENT_TEMP_C,
+    val defaultSeatHeatLevel: Int = ClimatePreferences.DEFAULT_SEAT_HEAT_LEVEL,
+    val defaultSeatHeatTempC: Float = ClimatePreferences.DEFAULT_SEAT_HEAT_TEMP_C,
+    val seatPresetLinkTempEnabled: Boolean = true,
     val cabinTempC: Float? = null,
     val outsideTempC: Float? = null,
     val engineOilTempC: Float? = null,
@@ -200,4 +218,9 @@ data class ClimateDrawerActions(
     val onSetScreenBrightnessPercent: (Int) -> Unit = {},
     val onToggleAutoSeatComfort: (Boolean) -> Unit = {},
     val onToggleAutoRecircStrategy: (Boolean) -> Unit = {},
+    val onQuickToggleSeatVentPreset: () -> Unit = {},
+    val onQuickToggleSeatHeatPreset: () -> Unit = {},
+    val onSetSeatPresetLinkTempEnabled: (Boolean) -> Unit = {},
+    val onSetDefaultSeatVentPreset: (level: Int, tempC: Float) -> Unit = { _, _ -> },
+    val onSetDefaultSeatHeatPreset: (level: Int, tempC: Float) -> Unit = { _, _ -> },
 )

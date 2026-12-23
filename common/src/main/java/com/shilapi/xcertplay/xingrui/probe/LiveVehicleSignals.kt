@@ -39,6 +39,7 @@ data class LiveVehicleSignalsSnapshot(
     val fuelRemainingLiters: Float? = null,
     val fuelPercentExact: Int? = null,
     val oilTempFromVendor: Boolean = false,
+    val engineRpm: Float? = null,
 ) {
     fun formatDriveMode(): String = driveModeRaw?.let { "$it (0x${it.toUInt().toString(16)})" } ?: "—"
 
@@ -62,6 +63,9 @@ data class LiveVehicleSignalsSnapshot(
 
     fun formatOutsideTempUi(): String =
         outsideTempC?.let { String.format(Locale.US, "%.1f°C", it) } ?: "—"
+
+    fun formatEngineRpm(): String =
+        engineRpm?.let { "${it.toInt()} RPM" } ?: "—"
 
     fun estimatedRangeKm(avgLitersPer100Km: Float = 6.9f): Int? =
         fuelRemainingLiters?.takeIf { it > 0f }?.let { liters ->
@@ -102,6 +106,7 @@ data class LiveVehicleSignalsSnapshot(
         const val PROP_OUTSIDE_TEMP = 0x11600703 // 5 份实车探针恒定 25.0(st=3) 假桩，严禁放行 st=3
         const val PROP_FUEL_LEVEL = 0x11600307 // 实车恒定 15000.0(st=3) 假桩，严禁放行 st=3
         val PROP_FUEL_PERCENT_VENDOR: Int get() = ObfuscatedVault.propFuelPercentVendor
+        const val PROP_ENGINE_RPM_VENDOR = 0x2140A609 // 实车热车怠速 3230..3256 (st=3) -> raw / 4.0f RPM
 
         const val XINGRUI_TANK_CAPACITY_LITERS = 50.0f
 
@@ -127,6 +132,7 @@ data class LiveVehicleSignalsSnapshot(
             PROP_OUTSIDE_TEMP,
             PROP_FUEL_PERCENT_VENDOR,
             PROP_FUEL_LEVEL,
+            PROP_ENGINE_RPM_VENDOR,
         )
 
         /** 解码 12V 蓄电池电压（0x21408006: raw/10.0V），过滤 CAN 0/255 哨兵与非物理量程（仅放行 8.5V..16.5V）。 */
@@ -150,6 +156,13 @@ data class LiveVehicleSignalsSnapshot(
             return (rawInt - 40).toFloat()
         }
 
+        /** 解码星瑞厂商真实发动机转速（0x2140A609: raw / 4.0f RPM），过滤 0 / 65535 哨兵与超物理量程值（放行 1..40000 -> 0.25..10000 RPM）。 */
+        fun decodeEngineRpm(raw: Any?): Float? {
+            val rawInt = (raw as? Number)?.toInt() ?: return null
+            if (rawInt <= 0 || rawInt == 65535 || rawInt > 40_000) return null
+            return rawInt / 4.0f
+        }
+
         /** 判定给定 VHAL 属性的 status 是否可接受（彻底封堵 0x11600703/0x11600307/0x11600304 的 st=3 假桩值）。 */
         fun isAcceptedPropertyStatus(propertyId: Int, status: Int): Boolean {
             if (status == VHAL_STATUS_AVAILABLE) return true
@@ -159,7 +172,8 @@ data class LiveVehicleSignalsSnapshot(
                     propertyId == PROP_TIRE_TEMP_FR ||
                     propertyId == PROP_TIRE_TEMP_RL ||
                     propertyId == PROP_TIRE_TEMP_RR ||
-                    propertyId == PROP_COOLANT_OIL_TEMP_VENDOR
+                    propertyId == PROP_COOLANT_OIL_TEMP_VENDOR ||
+                    propertyId == PROP_ENGINE_RPM_VENDOR
             }
             return false
         }
@@ -245,6 +259,10 @@ data class LiveVehicleSignalsSnapshot(
                         current
                     }
                 }
+                PROP_ENGINE_RPM_VENDOR ->
+                    decodeEngineRpm(value)?.let {
+                        if (it == current.engineRpm) current else current.copy(engineRpm = it)
+                    } ?: current
                 else -> current
             }
         }
@@ -299,7 +317,9 @@ class LiveVehicleSignalsMonitor(
             if (closed) return
             if (subscriptions.isEmpty()) {
                 LiveVehicleSignalsSnapshot.WATCHED_PROPERTIES.forEach { propId ->
-                    val mode = if (propId == LiveVehicleSignalsSnapshot.PROP_ENGINE_OIL_TEMP) {
+                    val mode = if (propId == LiveVehicleSignalsSnapshot.PROP_ENGINE_OIL_TEMP ||
+                        propId == LiveVehicleSignalsSnapshot.PROP_ENGINE_RPM_VENDOR
+                    ) {
                         VhalDeadbandFilter.CHANGE_MODE_CONTINUOUS
                     } else {
                         VhalDeadbandFilter.CHANGE_MODE_ONCHANGE
@@ -339,6 +359,7 @@ class LiveVehicleSignalsMonitor(
             PropertyKey(LiveVehicleSignalsSnapshot.PROP_OUTSIDE_TEMP, 0),
             PropertyKey(LiveVehicleSignalsSnapshot.PROP_FUEL_PERCENT_VENDOR, 0),
             PropertyKey(LiveVehicleSignalsSnapshot.PROP_FUEL_LEVEL, 0),
+            PropertyKey(LiveVehicleSignalsSnapshot.PROP_ENGINE_RPM_VENDOR, 0),
         )
         var next = synchronized(lock) { snapshot.copy(connected = true, statusNote = "实时同步中") }
         for (key in keys) {

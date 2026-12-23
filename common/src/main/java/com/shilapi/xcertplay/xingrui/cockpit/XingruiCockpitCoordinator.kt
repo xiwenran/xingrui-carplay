@@ -1,6 +1,8 @@
 package com.shilapi.xcertplay.xingrui.cockpit
 
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -10,6 +12,12 @@ import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
+import android.view.Surface
+import com.shilapi.xcertplay.airplay.AirPlayDisplayConfig
+import com.shilapi.xcertplay.iap2.message.Iap2MediaRemoteCommand
+import com.shilapi.xcertplay.iap2.message.Iap2NowPlayingState
+import com.shilapi.xcertplay.iap2.message.Iap2PlaybackStatus
+import com.shilapi.xcertplay.iap2.wire.Iap2Frame
 import com.shilapi.xcertplay.media.AudioDspHook
 import com.shilapi.xcertplay.vehicle.AndroidCarPropertyBackend
 import com.shilapi.xcertplay.vehicle.VhalDeadbandFilter
@@ -19,11 +27,13 @@ import com.shilapi.xcertplay.xingrui.audio.BoomDspConfig
 import com.shilapi.xcertplay.xingrui.audio.BoomDspEngine
 import com.shilapi.xcertplay.xingrui.audio.BoomPreset
 import com.shilapi.xcertplay.xingrui.audio.CarAudioCoordinator
+import com.shilapi.xcertplay.xingrui.audio.FlymeMediaCenterBridge
 import com.shilapi.xcertplay.xingrui.audio.VoiceAlertPlayer
 import com.shilapi.xcertplay.xingrui.climate.ClimateCockpitState
 import com.shilapi.xcertplay.xingrui.climate.ClimateDrawerActions
 import com.shilapi.xcertplay.xingrui.climate.VehicleGear
 import com.shilapi.xcertplay.xingrui.climate.XingruiClimateController
+import com.shilapi.xcertplay.xingrui.cluster.ClusterMapPresentationController
 import com.shilapi.xcertplay.xingrui.cluster.DimClusterBridge
 import com.shilapi.xcertplay.xingrui.cluster.ParkingGuideExporter
 import com.shilapi.xcertplay.xingrui.core.CarReturnCoordinator
@@ -33,6 +43,7 @@ import com.shilapi.xcertplay.xingrui.probe.SignalBurstRecorder
 import com.shilapi.xcertplay.xingrui.dvr.AutoIncidentLocker
 import com.shilapi.xcertplay.xingrui.dvr.DvrLanStreamServer
 import com.shilapi.xcertplay.xingrui.dvr.DvrStorageResolver
+import com.shilapi.xcertplay.xingrui.dvr.SharedBdstarEvsPipeline
 import com.shilapi.xcertplay.xingrui.probe.LiveVehicleSignalsSnapshot
 import com.shilapi.xcertplay.xingrui.trip.ActiveVehicleGuard
 import com.shilapi.xcertplay.xingrui.trip.MaintenanceLedger
@@ -44,6 +55,7 @@ import com.shilapi.xcertplay.xingrui.vision.BdstarAvmBridge
 import com.shilapi.xcertplay.xingrui.vision.CornerRadarEvaluator
 import com.shilapi.xcertplay.xingrui.vision.RadarDistanceSnapshot
 import com.shilapi.xcertplay.xingrui.vision.SteeringSignal
+import com.shilapi.xcertplay.xingrui.vision.TurnBlindSpotController
 import fi.iki.elonen.NanoHTTPD
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -54,6 +66,7 @@ import java.lang.reflect.Proxy
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * 方向盘物理键 0.8s 长按快捷呼出检测器（纯 JVM 可测）：
@@ -153,6 +166,15 @@ data class CockpitUiSnapshot(
     val todayAvgFuelL100: Float? = null,
     val longTermAvgFuelL100: Float? = null,
     val recentSegmentFuelBarsL100: List<Float> = emptyList(),
+    val clusterMapEnabled: Boolean = true,
+    val turnBlindSpotEnabled: Boolean = true,
+    val turnBlindSpotState: TurnBlindSpotController.TurnBlindSpotState =
+        TurnBlindSpotController.TurnBlindSpotState(),
+    val isAvnOffPaused: Boolean = false,
+    val isStrSleeping: Boolean = false,
+    val isParkedSafeForVideo: Boolean = false,
+    val usbDvrAutoRecordEnabled: Boolean = true,
+    val usbDvrRecordingActive: Boolean = false,
 )
 
 /**
@@ -169,18 +191,29 @@ object XingruiCockpitCoordinator {
     private const val KEY_BOOM_GAIN = "boom_gain"
     private const val KEY_BOOM_WIDTH = "boom_width"
     private const val KEY_BOOM_BASS = "boom_bass"
+    private const val KEY_BOOM_BAND_OFFSETS = "boom_band_offsets"
     private const val KEY_REVERSE_DUCK = "reverse_duck_enabled"
     private const val KEY_CALL_FAN_REDUCE = "call_fan_reduce_enabled"
+    private const val KEY_CLUSTER_MAP_ENABLED = "cluster_map_enabled"
+    private const val KEY_TURN_BLIND_SPOT_ENABLED = "turn_blind_spot_enabled"
+    private const val KEY_USB_DVR_AUTO_RECORD = "usb_dvr_auto_record_enabled"
 
     // VHAL 属性常量（严格对齐 Android VehiclePropertyIds 与 SignalRegistry 实车真源）
     private const val VHAL_VEHICLE_SPEED = 0x11600207
+    private const val VHAL_VEHICLE_SPEED_VENDOR = 0x2140A258
     private const val VHAL_PERF_ODOMETER = 0x11600204
     private const val VHAL_PERF_STEERING_ANGLE = 0x11600209
     private const val VHAL_ENGINE_RPM = 0x11600305
+    private const val VHAL_ENGINE_RPM_VENDOR = 0x2140A609
     private const val VHAL_ENGINE_OIL_TEMP = 0x11600304
     private const val VHAL_FUEL_LEVEL = 0x11600307
     private const val VHAL_FUEL_DOOR_OPEN = 0x11200308
     private const val VHAL_CURRENT_GEAR = 0x11400401
+    private const val VHAL_TURN_SIGNAL_STD = 0x11400408
+    private const val VHAL_TURN_LAMP_LEFT_VENDOR = 0x2140209C
+    private const val VHAL_TURN_LAMP_RIGHT_VENDOR = 0x2140209D
+    private const val VHAL_AVM_DISPLAY_SWITCH_VENDOR = 0x2140A654
+    private const val VHAL_AVM_SHOW_MODE_CALLBACK_ONLY = 0x2140A668
     private const val VHAL_ABS_ACTIVE = 0x1120040A
     private const val VHAL_TRACTION_ACTIVE = 0x1120040B
     private const val VHAL_OUTSIDE_TEMP = 0x11600703
@@ -216,8 +249,16 @@ object XingruiCockpitCoordinator {
     private var appContext: Context? = null
     private var initialized = false
     @Volatile private var strSleeping = false
+    @Volatile private var avnOffPaused = false
+    @Volatile private var clusterMapPrefEnabled = true
+    @Volatile private var turnBlindSpotPrefEnabled = true
+    @Volatile private var usbDvrAutoRecordPref = true
+    @Volatile private var speedSignalObservedFlag = false
+    @Volatile private var gearSignalObservedFlag = false
 
     private var boomEngine: BoomDspEngine? = null
+    private var flymeMediaBridge: FlymeMediaCenterBridge? = null
+    @Volatile private var activeMediaCommandSink: ((Iap2MediaRemoteCommand) -> Boolean)? = null
     private var voiceAlertPlayer: VoiceAlertPlayer? = null
     private var climateController: XingruiClimateController? = null
     private var audioCoordinator: CarAudioCoordinator? = null
@@ -229,7 +270,25 @@ object XingruiCockpitCoordinator {
     private var parkingRecorder = ParkingGuideExporter.IndoorParkingTrailRecorder()
     private var parkingServer: ParkingGuideExporter.ParkingGuideServer? = null
     private var clusterBridge: DimClusterBridge? = null
+    private var clusterMapController: ClusterMapPresentationController? = null
+    private var turnBlindSpotController: TurnBlindSpotController? = null
     private val avmSessionController = BdstarAvmBridge.SessionCoordinator()
+
+    private val blindSpotHoldTickRunnable = object : Runnable {
+        override fun run() {
+            if (strSleeping) return
+            val ctrl = synchronized(lock) { turnBlindSpotController } ?: return
+            val st = ctrl.tick()
+            synchronized(lock) {
+                if (_uiState.value.turnBlindSpotState != st) {
+                    _uiState.value = _uiState.value.copy(turnBlindSpotState = st)
+                }
+            }
+            if (st.isHoldingAfterLampOff || st.suppressionReason == TurnBlindSpotController.SuppressionReason.REVERSE_GEAR_HOLD) {
+                mainHandler.postDelayed(this, 250L)
+            }
+        }
+    }
 
     private var vhalBus: VhalEventBus? = null
     private val vhalSubscriptions = mutableListOf<Closeable>()
@@ -361,6 +420,10 @@ object XingruiCockpitCoordinator {
                     climate.setFanSpeed(level, urgentReset = urgentReset).isApplied
             }
             val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            clusterMapPrefEnabled = prefs.getBoolean(KEY_CLUSTER_MAP_ENABLED, true)
+            turnBlindSpotPrefEnabled = prefs.getBoolean(KEY_TURN_BLIND_SPOT_ENABLED, true)
+            usbDvrAutoRecordPref = prefs.getBoolean(KEY_USB_DVR_AUTO_RECORD, true)
+            avnOffPaused = false
             val audioCoord = CarAudioCoordinator(
                 volumeBackend = volBackend,
                 hvacFanBackend = fanBackend,
@@ -370,6 +433,25 @@ object XingruiCockpitCoordinator {
                 callFanReduceEnabled = prefs.getBoolean(KEY_CALL_FAN_REDUCE, true)
             }
             audioCoordinator = audioCoord
+
+            val mediaBridge = FlymeMediaCenterBridge(
+                context = ctx,
+                commandSink = { cmd -> dispatchRemoteMediaCommand(cmd) },
+                launchIntentProvider = { buildHostLaunchPendingIntent(ctx) },
+            ).also {
+                it.bindReturnHook()
+                runCatching { it.start() }
+            }
+            flymeMediaBridge = mediaBridge
+
+            val blindSpot = TurnBlindSpotController().apply {
+                setEnabled(turnBlindSpotPrefEnabled)
+            }
+            turnBlindSpotController = blindSpot
+            SharedBdstarEvsPipeline.updateAttachPolicy(
+                mayAttach = blindSpot.state.value.mayAttachEvsStream,
+                isAvnOff = avnOffPaused,
+            )
 
             val tripStorage = File(ctx.filesDir, "xingrui_trip").apply { mkdirs() }
             val trip = NightOwlTripEngine(storageDir = tripStorage)
@@ -391,6 +473,8 @@ object XingruiCockpitCoordinator {
 
             val dim = DimClusterBridge(ctx).also { it.bindReturnHook() }
             clusterBridge = dim
+            val clusterCtrl = ClusterMapPresentationController(ctx, dim).also { it.bindReturnHook() }
+            clusterMapController = clusterCtrl
 
             VehiclePowerManager.ensureRegistered(ctx)
             VehiclePowerManager.addListener(powerListener)
@@ -451,11 +535,18 @@ object XingruiCockpitCoordinator {
 
     private val powerListener = object : VehiclePowerManager.Listener {
         override fun onEnterPoweredBackground(reason: String) {
+            avnOffPaused = true
+            val mayAttach = turnBlindSpotController?.state?.value?.mayAttachEvsStream ?: true
+            SharedBdstarEvsPipeline.updateAttachPolicy(mayAttach = mayAttach, isAvnOff = true)
             runCatching { SignalBurstRecorder.cancelActiveCapture() }
             runCatching { avmSessionController.releaseHandleSynchronously() }
+            synchronized(lock) { refreshUiSnapshotLocked() }
         }
 
         override fun onExitPoweredBackground(reason: String) {
+            avnOffPaused = false
+            val mayAttach = turnBlindSpotController?.state?.value?.mayAttachEvsStream ?: true
+            SharedBdstarEvsPipeline.updateAttachPolicy(mayAttach = mayAttach, isAvnOff = false)
             val ctx = appContext ?: return
             synchronized(lock) {
                 refreshActive5GhzCredentialsLocked(ctx)
@@ -468,11 +559,15 @@ object XingruiCockpitCoordinator {
             performStrSleepShutdown()
         }
 
-        override fun onExitStrWake(reason: String) {
+            override fun onExitStrWake(reason: String) {
             val ctx = appContext ?: return
+            SharedBdstarEvsPipeline.onExitStrWake()
             synchronized(lock) {
                 strSleeping = false
+                avnOffPaused = false
                 val settled = runCatching { tripEngine?.onPowerOn(System.currentTimeMillis())?.settledDailyReport }.getOrNull()
+                runCatching { flymeMediaBridge?.start() }
+                turnBlindSpotController?.setEnabled(turnBlindSpotPrefEnabled)
                 startVhalTelemetrySubscriptionsAsync(ctx)
                 startAdaptTelemetryListenersAsync(ctx)
                 startLightSensorListenerLocked(ctx)
@@ -494,32 +589,57 @@ object XingruiCockpitCoordinator {
         }
     }
 
-    /** 前台轻量步进（仅在 Activity RESUMED 期每 2 秒调用一次，退后台/熄火 0 唤醒）。 */
+    /** 前台轻量步进（仅在 Activity RESUMED 期调用，退后台/熄火 0 唤醒）。 */
     fun tickForeground() {
-        val climate = synchronized(lock) {
-            if (strSleeping) null else climateController
-        } ?: return
-        runCatching { climate.tick() }
+        val (climate, blindSpot) = synchronized(lock) {
+            if (strSleeping) null to null else climateController to turnBlindSpotController
+        }
+        runCatching { climate?.tick() }
+        val st = runCatching { blindSpot?.tick() }.getOrNull()
+        if (st != null) {
+            SharedBdstarEvsPipeline.updateAttachPolicy(
+                mayAttach = st.mayAttachEvsStream,
+                isAvnOff = avnOffPaused,
+            )
+            synchronized(lock) {
+                if (_uiState.value.turnBlindSpotState != st) {
+                    _uiState.value = _uiState.value.copy(turnBlindSpotState = st)
+                }
+            }
+        }
     }
 
     /**
      * STRMODE 熄火断电 <=100ms 幂等安全收口：
-     * 雾灯/后视镜加热复位、老家内循环落锁、音量与空调风量 urgentReset 还原、行程原子落盘、局域网服务全关。
+     * 雾灯/后视镜加热复位、老家内循环落锁、音量与空调风量 urgentReset 还原、媒体中心注销、
+     * 仪表飞屏归还、360 共享流与原车 360 成对复位、行程原子落盘、局域网服务全关。
      */
     fun performStrSleepShutdown() {
         synchronized(lock) {
             if (strSleeping) return
             strSleeping = true
+            avnOffPaused = true
             mainHandler.removeCallbacks(endTelephonyCallRunnable)
             mainHandler.removeCallbacks(endMediaAudioRunnable)
             mainHandler.removeCallbacks(publishMediaPlayingRunnable)
+            mainHandler.removeCallbacks(blindSpotHoldTickRunnable)
             telephonyStreamActive = false
             mediaAudioActive = false
             if (_uiState.value.isMediaAudioPlaying) {
                 _uiState.value = _uiState.value.copy(isMediaAudioPlaying = false)
             }
             runCatching { SignalBurstRecorder.cancelActiveCapture() }
-            runCatching { avmSessionController.releaseHandleSynchronously() }
+            runCatching { SharedBdstarEvsPipeline.onStrSleepShutdown() }
+            runCatching { turnBlindSpotController?.onStrSleepShutdown() }
+            runCatching {
+                BdstarAvmBridge.onStrSleepShutdown(
+                    context = appContext,
+                    actuator = climateController?.internalActuator,
+                    sessionCoordinator = avmSessionController,
+                )
+            }
+            runCatching { flymeMediaBridge?.closeForStrSleepOrReturn() }
+            runCatching { clusterMapController?.closeForStrSleepOrReturn() }
             runCatching { stopDvrLanServerLocked() }
             runCatching { stopParkingGuideServerLocked() }
             runCatching { audioCoordinator?.restoreAllSnapshotsForShutdown() }
@@ -538,12 +658,18 @@ object XingruiCockpitCoordinator {
         synchronized(lock) {
             performStrSleepShutdown()
             AudioDspHook.register(null)
+            activeMediaCommandSink = null
+            runCatching { flymeMediaBridge?.close() }
+            runCatching { clusterMapController?.close() }
             runCatching { climateController?.close() }
             runCatching { audioCoordinator?.close() }
             runCatching { incidentLocker?.close() }
             runCatching { clusterBridge?.close() }
             runCatching { voiceAlertPlayer?.close() }
             runCatching { boomEngine?.close() }
+            flymeMediaBridge = null
+            clusterMapController = null
+            turnBlindSpotController = null
             boomEngine = null
             voiceAlertPlayer = null
             climateController = null
@@ -552,6 +678,7 @@ object XingruiCockpitCoordinator {
             clusterBridge = null
             initialized = false
             strSleeping = false
+            avnOffPaused = false
         }
     }
 
@@ -570,12 +697,236 @@ object XingruiCockpitCoordinator {
     fun selectBoomPreset(preset: BoomPreset) {
         synchronized(lock) {
             val engine = boomEngine ?: return
-            val next = BoomDspConfig.forPreset(preset, enabled = engine.currentConfig.enabled)
+            val nextEnabled = if (preset == BoomPreset.FLAT_BYPASS) false else true
+            val next = BoomDspConfig.forPreset(preset, enabled = nextEnabled)
             engine.updateConfig(next)
             appContext?.let { saveBoomConfig(it, next) }
             refreshUiSnapshotLocked()
         }
     }
+
+    fun setBoomBandOffset(bandIndex: Int, offsetDb: Float) {
+        synchronized(lock) {
+            val engine = boomEngine ?: return
+            if (!engine.currentConfig.enabled) {
+                engine.updateConfig(engine.currentConfig.copy(enabled = true))
+            }
+            engine.setCustomBandOffset(bandIndex, offsetDb)
+            appContext?.let { saveBoomConfig(it, engine.currentConfig) }
+            refreshUiSnapshotLocked()
+        }
+    }
+
+    fun resetBoomBandOffsets() {
+        synchronized(lock) {
+            val engine = boomEngine ?: return
+            val cur = engine.currentConfig
+            val next = cur.copy(customBandOffsetsDb = FloatArray(BoomDspConfig.EQ_BAND_COUNT))
+            engine.updateConfig(next)
+            appContext?.let { saveBoomConfig(it, next) }
+            refreshUiSnapshotLocked()
+        }
+    }
+
+    fun setClusterMapEnabled(enabled: Boolean) {
+        val ctrl: ClusterMapPresentationController?
+        synchronized(lock) {
+            clusterMapPrefEnabled = enabled
+            appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                ?.edit()?.putBoolean(KEY_CLUSTER_MAP_ENABLED, enabled)?.apply()
+            ctrl = clusterMapController
+            refreshUiSnapshotLocked()
+        }
+        runCatching { ctrl?.setAutoOpenOnNavigation(enabled) }
+        if (!enabled) {
+            runCatching { ctrl?.dismissProjectionKeepSessionBinding() }
+        }
+    }
+
+    fun setTurnBlindSpotEnabled(enabled: Boolean) {
+        synchronized(lock) {
+            turnBlindSpotPrefEnabled = enabled
+            appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                ?.edit()?.putBoolean(KEY_TURN_BLIND_SPOT_ENABLED, enabled)?.apply()
+            turnBlindSpotController?.setEnabled(enabled)
+            refreshUiSnapshotLocked()
+        }
+    }
+
+    fun setUsbDvrAutoRecordEnabled(enabled: Boolean) {
+        val ctx: Context?
+        synchronized(lock) {
+            usbDvrAutoRecordPref = enabled
+            appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                ?.edit()?.putBoolean(KEY_USB_DVR_AUTO_RECORD, enabled)?.apply()
+            ctx = appContext
+            refreshUiSnapshotLocked()
+        }
+        if (ctx != null) {
+            refreshDvrStorageAsync(ctx)
+        } else {
+            SharedBdstarEvsPipeline.configureUsbAutoRecording(null, enabled)
+        }
+    }
+
+    /** 三指左滑飞屏 / 三指右滑收回飞屏：立即打开或归还正前方 10.2 寸全液晶仪表导航地图。 */
+    fun triggerManualClusterFlyScreen(
+        hostClassName: String,
+        flyToCluster: Boolean,
+        onSurfaceChanged: (Surface?, Int, Int) -> Unit,
+    ): Boolean {
+        val ctrl = synchronized(lock) {
+            if (strSleeping) return false
+            if (flyToCluster && !clusterMapPrefEnabled) {
+                clusterMapPrefEnabled = true
+                appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    ?.edit()?.putBoolean(KEY_CLUSTER_MAP_ENABLED, true)?.apply()
+                refreshUiSnapshotLocked()
+            }
+            clusterMapController
+        } ?: return false
+        return if (flyToCluster) {
+            runCatching {
+                // 不硬覆盖 hasActiveNavigation：若当前正在导航则直接以真实导航模式飞屏，未导航则以手动巡航态飞屏
+                ctrl.openProjection(
+                    hostClassName = hostClassName,
+                    hasActiveNavigation = null,
+                    manualPinned = null,
+                    onSurfaceChanged = onSurfaceChanged,
+                )
+                true
+            }.getOrDefault(false)
+        } else {
+            runCatching {
+                ctrl.dismissProjectionKeepSessionBinding(manualDismiss = true)
+                true
+            }.getOrDefault(false)
+        }
+    }
+
+    // ==================== Flyme 媒体中心语音切歌 & 10.2 寸仪表双屏协调 ====================
+
+    fun bindActiveCarPlayMediaSink(sink: ((Iap2MediaRemoteCommand) -> Boolean)?) {
+        activeMediaCommandSink = sink
+    }
+
+    private fun dispatchRemoteMediaCommand(command: Iap2MediaRemoteCommand): Boolean {
+        val sink = activeMediaCommandSink ?: return false
+        return runCatching { sink(command) }.getOrDefault(false)
+    }
+
+    /** 供物理按键或方控广播在非 MediaCenter 通路下做 350ms 去重切歌/播控转发。 */
+    fun dispatchPhysicalMediaKeyCommand(
+        command: Iap2MediaRemoteCommand,
+        onlyWhenFlymeSilent: Boolean = false,
+    ): Boolean {
+        val bridge = synchronized(lock) { flymeMediaBridge }
+        if (onlyWhenFlymeSilent && bridge?.flymeDispatchesMediaKeys == true) {
+            return false
+        }
+        if (command == Iap2MediaRemoteCommand.NEXT || command == Iap2MediaRemoteCommand.PREVIOUS) {
+            if (bridge != null && !bridge.claimTrackChange()) {
+                return true
+            }
+        }
+        return dispatchRemoteMediaCommand(command)
+    }
+
+    fun onCarPlayNowPlayingUpdated(state: Iap2NowPlayingState?) {
+        val (mediaBridge, clusterCtrl) = synchronized(lock) {
+            if (strSleeping) null to null else flymeMediaBridge to clusterMapController
+        }
+        runCatching { mediaBridge?.updateNowPlaying(state) }
+        if (clusterCtrl != null) {
+            if (state == null) {
+                runCatching { synchronized(lock) { clusterBridge }?.clearMediaPlayback() }
+            } else {
+                val title = state.title?.takeIf { it.isNotBlank() }
+                    ?: state.appName?.takeIf { it.isNotBlank() }
+                    ?: ""
+                if (title.isNotEmpty() || !state.artist.isNullOrBlank()) {
+                    val playing = state.status == Iap2PlaybackStatus.PLAYING ||
+                        state.status == Iap2PlaybackStatus.SEEKING_FORWARD ||
+                        state.status == Iap2PlaybackStatus.SEEKING_BACKWARD
+                    runCatching {
+                        clusterCtrl.publishMediaMetadata(
+                            DimClusterBridge.ClusterDimMediaInfo(
+                                title = title,
+                                artist = state.artist.orEmpty(),
+                                album = state.album.orEmpty(),
+                                durationMs = (state.durationMillis ?: 0L).coerceAtLeast(0L),
+                                isPlaying = playing,
+                                queueIndex = (state.queueIndex ?: -1L).toInt(),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun resolveClusterAirPlayDisplayConfig(): AirPlayDisplayConfig? {
+        val (enabled, ctrl, bridge) = synchronized(lock) {
+            Triple(clusterMapPrefEnabled, clusterMapController, clusterBridge)
+        }
+        if (!enabled || ctrl == null) return null
+        ctrl.buildAirPlayClusterConfig()?.let { return it }
+        // 若真车 DimInteraction 在线而 "DashboardMapDisplay" 需在点亮后动态挂出，按星瑞 10.2" 仪表标准 1920x720@30fps 预协商副屏流
+        if (bridge?.isAvailable == true) {
+            return ClusterMapPresentationController.ClusterDisplayMetrics(
+                displayId = -1,
+                name = "DashboardMapDisplay",
+                widthPx = 1920,
+                heightPx = 720,
+            ).toAirPlayDisplayConfig()
+        }
+        return null
+    }
+
+    /**
+     * CarPlay 连接就绪后仅登记宿主 Surface 回调，平时保持原车默认仪表；
+     * 待用户点击「开始导航」触发 iAP2 0x5201 active=true 时自动飞屏点亮，结束导航自动退回原车仪表。
+     */
+    fun bindClusterSessionForAutoNavigation(
+        hostClassName: String,
+        onSurfaceChanged: (Surface?, Int, Int) -> Unit,
+    ) {
+        val (ctrl, enabled) = synchronized(lock) {
+            if (strSleeping) null to false else clusterMapController to clusterMapPrefEnabled
+        }
+        if (ctrl == null) return
+        runCatching {
+            ctrl.bindHostSessionForAutoNavigation(
+                hostClassName = hostClassName,
+                autoFlyEnabled = enabled,
+                onSurfaceChanged = onSurfaceChanged,
+            )
+        }
+    }
+
+    fun closeClusterProjection() {
+        val ctrl = synchronized(lock) { clusterMapController } ?: return
+        runCatching { ctrl.closeForStrSleepOrReturn() }
+    }
+
+    fun onRouteGuidanceFrame(frame: Iap2Frame) {
+        val ctrl = synchronized(lock) {
+            if (strSleeping) null else clusterMapController
+        } ?: return
+        runCatching { ctrl.onRouteGuidanceFrame(frame) }
+    }
+
+    private fun buildHostLaunchPendingIntent(context: Context): PendingIntent? = runCatching {
+        val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)
+            ?: Intent().setPackage(context.packageName)
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        PendingIntent.getActivity(
+            context,
+            0,
+            launch,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }.getOrNull()
 
     fun setReverseDuckEnabled(enabled: Boolean) {
         synchronized(lock) {
@@ -598,6 +949,7 @@ object XingruiCockpitCoordinator {
     /** 唯一权威通话降风噪入口（严格受 audioCoordinator.callFanReduceEnabled 开关控制，不走双路径）。 */
     fun notifyCallActiveChanged(inCall: Boolean) {
         synchronized(lock) {
+            flymeMediaBridge?.inCall = inCall
             runCatching { audioCoordinator?.onCallStateChanged(inCall) }
         }
     }
@@ -623,7 +975,28 @@ object XingruiCockpitCoordinator {
         }
     }
 
-    // ==================== 360 零冲突切换 ====================
+    // ==================== 360 零冲突切换与官方安全闸全屏唤起 ====================
+
+    fun requestOemFullscreen360(context: Context): BdstarAvmBridge.OemFullscreen360Result {
+        val (actuator, speedKmh, speedKnown) = synchronized(lock) {
+            val known = speedSignalObservedFlag || _uiState.value.isEmulatorDemo
+            Triple(climateController?.internalActuator, latestSpeedKmh, known)
+        }
+        if (!speedKnown) {
+            return BdstarAvmBridge.OemFullscreen360Result(
+                triggered = false,
+                channel = BdstarAvmBridge.Oem360TriggerChannel.BLOCKED,
+                blockedReason = "speed_signal_unverified",
+                message = "尚未收到实时车速信号，请使用车上实体 360 按键开启",
+            )
+        }
+        return BdstarAvmBridge.requestOemFullscreen360(
+            context = context,
+            actuator = actuator,
+            currentSpeedKmh = speedKmh,
+            sessionCoordinator = avmSessionController,
+        )
+    }
 
     fun switchToOriginalCar360(context: Context): BdstarAvmBridge.SwitchToOemOutcome =
         avmSessionController.switchToOemAvm360(context)
@@ -820,20 +1193,35 @@ object XingruiCockpitCoordinator {
                     // 仅对真实高频运动信号启用 CONTINUOUS（移除假桩 0x11600304 避免无效唤醒）
                     val continuousProps = setOf(
                         VHAL_VEHICLE_SPEED,
+                        VHAL_VEHICLE_SPEED_VENDOR,
                         VHAL_ENGINE_RPM,
+                        VHAL_ENGINE_RPM_VENDOR,
                         VHAL_PERF_STEERING_ANGLE,
                     )
                     val watched = listOf(
                         VHAL_VEHICLE_SPEED,
+                        VHAL_VEHICLE_SPEED_VENDOR,
                         VHAL_PERF_ODOMETER,
                         VHAL_PERF_STEERING_ANGLE,
                         VHAL_ENGINE_RPM,
+                        VHAL_ENGINE_RPM_VENDOR,
                         LiveVehicleSignalsSnapshot.PROP_COOLANT_OIL_TEMP_VENDOR,
                         LiveVehicleSignalsSnapshot.PROP_FUEL_PERCENT_VENDOR,
                         VHAL_ENGINE_OIL_TEMP,
                         VHAL_FUEL_LEVEL,
                         VHAL_FUEL_DOOR_OPEN,
                         VHAL_CURRENT_GEAR,
+                        VHAL_TURN_SIGNAL_STD,
+                        VHAL_TURN_LAMP_LEFT_VENDOR,
+                        VHAL_TURN_LAMP_RIGHT_VENDOR,
+                        VHAL_AVM_DISPLAY_SWITCH_VENDOR,
+                        VHAL_AVM_SHOW_MODE_CALLBACK_ONLY,
+                        XingruiVehicleActuator.VHAL_HVAC_POWER_ON,
+                        XingruiVehicleActuator.VHAL_HVAC_FAN_SPEED,
+                        XingruiVehicleActuator.VHAL_HVAC_TEMP_SET,
+                        XingruiVehicleActuator.VHAL_HVAC_AC_ON,
+                        XingruiVehicleActuator.VHAL_HVAC_FAN_DIRECTION,
+                        XingruiVehicleActuator.VHAL_HVAC_RECIRC,
                         VHAL_ABS_ACTIVE,
                         VHAL_TRACTION_ACTIVE,
                         VHAL_OUTSIDE_TEMP,
@@ -859,12 +1247,16 @@ object XingruiCockpitCoordinator {
                         }
                     }
                 }
-                // 主动首读核心车况初值（解决 ONCHANGE 属性上车未再次跳变时小组件一直显示 — 的问题）
+                // 主动首读核心车况初值（严禁把仅回调属性 0x2140A668 放入 initialKeys 静态直读！）
                 if (backend.isConnected && !strSleeping) {
                     val initialKeys = listOf(
                         PropertyKey(LiveVehicleSignalsSnapshot.PROP_FUEL_PERCENT_VENDOR, 0),
                         PropertyKey(LiveVehicleSignalsSnapshot.PROP_COOLANT_OIL_TEMP_VENDOR, 0),
                         PropertyKey(LiveVehicleSignalsSnapshot.PROP_BATTERY_12V_RAW, 0),
+                        PropertyKey(VHAL_ENGINE_RPM_VENDOR, 0),
+                        PropertyKey(VHAL_TURN_LAMP_LEFT_VENDOR, 0),
+                        PropertyKey(VHAL_TURN_LAMP_RIGHT_VENDOR, 0),
+                        PropertyKey(VHAL_AVM_DISPLAY_SWITCH_VENDOR, 0),
                         PropertyKey(LiveVehicleSignalsSnapshot.PROP_TIRE_PRESSURE, LiveVehicleSignalsSnapshot.AREA_TIRE_FL),
                         PropertyKey(LiveVehicleSignalsSnapshot.PROP_TIRE_PRESSURE, LiveVehicleSignalsSnapshot.AREA_TIRE_FR),
                         PropertyKey(LiveVehicleSignalsSnapshot.PROP_TIRE_PRESSURE, LiveVehicleSignalsSnapshot.AREA_TIRE_RL),
@@ -876,6 +1268,11 @@ object XingruiCockpitCoordinator {
                         PropertyKey(LiveVehicleSignalsSnapshot.PROP_DRIVE_MODE_CANDIDATE, 0),
                         PropertyKey(VHAL_CURRENT_GEAR, 0),
                         PropertyKey(VHAL_PERF_ODOMETER, 0),
+                        PropertyKey(XingruiVehicleActuator.VHAL_HVAC_POWER_ON, XingruiVehicleActuator.VHAL_AREA_HVAC_ALL),
+                        PropertyKey(XingruiVehicleActuator.VHAL_HVAC_FAN_SPEED, XingruiVehicleActuator.VHAL_AREA_HVAC_ALL),
+                        PropertyKey(XingruiVehicleActuator.VHAL_HVAC_TEMP_SET, XingruiVehicleActuator.VHAL_AREA_TEMP_DRIVER),
+                        PropertyKey(XingruiVehicleActuator.VHAL_HVAC_TEMP_SET, XingruiVehicleActuator.VHAL_AREA_TEMP_PASSENGER),
+                        PropertyKey(XingruiVehicleActuator.VHAL_HVAC_AC_ON, XingruiVehicleActuator.VHAL_AREA_HVAC_ALL),
                     )
                     for (key in initialKeys) {
                         if (strSleeping) break
@@ -1036,6 +1433,15 @@ object XingruiCockpitCoordinator {
                                         }
                                         Unit
                                     }
+                                    "onCustomizeFunctionValueChanged" -> {
+                                        val funcId = (args?.getOrNull(0) as? Number)?.toInt()
+                                        val zone = (args?.getOrNull(1) as? Number)?.toInt() ?: 0
+                                        val value = (args?.getOrNull(2) as? Number)?.toFloat()
+                                        if (funcId != null && value != null) {
+                                            handleAdaptCustomizeFloatChanged(funcId, zone, value)
+                                        }
+                                        Unit
+                                    }
                                     else -> Unit
                                 }
                             }
@@ -1050,6 +1456,14 @@ object XingruiCockpitCoordinator {
                                     ADAPT_FUNC_DOOR_STATE,
                                     ADAPT_FUNC_DIPPED_BEAM,
                                     ADAPT_FUNC_FRONT_WIPER,
+                                    XingruiVehicleActuator.ADAPT_HVAC_POWER,
+                                    XingruiVehicleActuator.ADAPT_HVAC_FAN_SPEED,
+                                    XingruiVehicleActuator.ADAPT_HVAC_TEMP_SET,
+                                    XingruiVehicleActuator.ADAPT_HVAC_AC,
+                                    XingruiVehicleActuator.ADAPT_HVAC_FAN_DIRECTION,
+                                    XingruiVehicleActuator.ADAPT_HVAC_RECIRC,
+                                    XingruiVehicleActuator.ADAPT_SEAT_VENTILATION,
+                                    XingruiVehicleActuator.ADAPT_SEAT_HEATING,
                                 )
                                 ids.forEach { fid ->
                                     runCatching {
@@ -1239,6 +1653,58 @@ object XingruiCockpitCoordinator {
         }
         readZone(ADAPT_FUNC_DIPPED_BEAM, 0)?.let { handleAdaptFunctionChanged(ADAPT_FUNC_DIPPED_BEAM, 0, it) }
         readZone(ADAPT_FUNC_FRONT_WIPER, 0)?.let { handleAdaptFunctionChanged(ADAPT_FUNC_FRONT_WIPER, 0, it) }
+
+        // 首读原车 Flyme 底栏空调开关、风量、双区温度与座椅通风状态，保证启动即与原车底栏 1:1 一致
+        (readZone(XingruiVehicleActuator.ADAPT_HVAC_POWER, XingruiVehicleActuator.ADAPT_AREA_HVAC_FRONT)
+            ?: readZone(XingruiVehicleActuator.ADAPT_HVAC_POWER, XingruiVehicleActuator.ADAPT_AREA_HVAC_ALL)
+            ?: readZone(XingruiVehicleActuator.ADAPT_HVAC_POWER, 0))?.let {
+            handleAdaptFunctionChanged(XingruiVehicleActuator.ADAPT_HVAC_POWER, 0, it)
+        }
+        (readZone(XingruiVehicleActuator.ADAPT_HVAC_FAN_SPEED, XingruiVehicleActuator.ADAPT_AREA_HVAC_FRONT)
+            ?: readZone(XingruiVehicleActuator.ADAPT_HVAC_FAN_SPEED, 1)
+            ?: readZone(XingruiVehicleActuator.ADAPT_HVAC_FAN_SPEED, 0))?.let {
+            handleAdaptFunctionChanged(XingruiVehicleActuator.ADAPT_HVAC_FAN_SPEED, 0, it)
+        }
+        (readZone(XingruiVehicleActuator.ADAPT_HVAC_AC, XingruiVehicleActuator.ADAPT_AREA_HVAC_ALL)
+            ?: readZone(XingruiVehicleActuator.ADAPT_HVAC_AC, XingruiVehicleActuator.ADAPT_AREA_HVAC_FRONT)
+            ?: readZone(XingruiVehicleActuator.ADAPT_HVAC_AC, 0))?.let {
+            handleAdaptFunctionChanged(XingruiVehicleActuator.ADAPT_HVAC_AC, 0, it)
+        }
+        readZone(XingruiVehicleActuator.ADAPT_SEAT_VENTILATION, XingruiVehicleActuator.ADAPT_AREA_SEAT_DRIVER)?.let {
+            handleAdaptFunctionChanged(XingruiVehicleActuator.ADAPT_SEAT_VENTILATION, XingruiVehicleActuator.ADAPT_AREA_SEAT_DRIVER, it)
+        }
+        readZone(XingruiVehicleActuator.ADAPT_SEAT_VENTILATION, XingruiVehicleActuator.ADAPT_AREA_SEAT_PASSENGER)?.let {
+            handleAdaptFunctionChanged(XingruiVehicleActuator.ADAPT_SEAT_VENTILATION, XingruiVehicleActuator.ADAPT_AREA_SEAT_PASSENGER, it)
+        }
+        val getFloat = carFuncObj.javaClass.methods.firstOrNull {
+            it.name == "getCustomizeFunctionValue" && it.parameterCount == 2
+        }
+        if (getFloat != null) {
+            fun readFloatZone(fid: Int, zone: Int): Float? =
+                runCatching { (getFloat.invoke(carFuncObj, fid, zone) as? Number)?.toFloat() }
+                    .getOrNull()
+                    ?.takeIf { it.isFinite() && it in 15.0f..33.0f }
+            readFloatZone(XingruiVehicleActuator.ADAPT_HVAC_TEMP_SET, XingruiVehicleActuator.ADAPT_AREA_TEMP_DRIVER)?.let {
+                handleAdaptCustomizeFloatChanged(XingruiVehicleActuator.ADAPT_HVAC_TEMP_SET, XingruiVehicleActuator.ADAPT_AREA_TEMP_DRIVER, it)
+            }
+            readFloatZone(XingruiVehicleActuator.ADAPT_HVAC_TEMP_SET, XingruiVehicleActuator.ADAPT_AREA_TEMP_PASSENGER)?.let {
+                handleAdaptCustomizeFloatChanged(XingruiVehicleActuator.ADAPT_HVAC_TEMP_SET, XingruiVehicleActuator.ADAPT_AREA_TEMP_PASSENGER, it)
+            }
+        }
+    }
+
+    private fun handleAdaptCustomizeFloatChanged(funcId: Int, zone: Int, value: Float) {
+        if (!value.isFinite()) return
+        if (funcId == XingruiVehicleActuator.ADAPT_HVAC_TEMP_SET && value in 15.0f..33.0f) {
+            when (zone) {
+                XingruiVehicleActuator.ADAPT_AREA_TEMP_PASSENGER ->
+                    climateController?.applyVehicleHvacFeedback(passengerTempC = value)
+                XingruiVehicleActuator.ADAPT_AREA_TEMP_SYNC ->
+                    climateController?.applyVehicleHvacFeedback(driverTempC = value, passengerTempC = value)
+                else ->
+                    climateController?.applyVehicleHvacFeedback(driverTempC = value)
+            }
+        }
     }
 
     private fun handleAdaptFunctionChanged(funcId: Int, zone: Int, value: Int) {
@@ -1288,13 +1754,87 @@ object XingruiCockpitCoordinator {
                 // 仅显式匹配 553713922(低速) 与 553713923/553713924(高速/快速)，严格排除 553713921(AUTO待机)
                 climateController?.onRainLevelChanged(mapAdaptFrontWiperToRainLevel(value))
             }
+            XingruiVehicleActuator.ADAPT_HVAC_POWER -> {
+                if (value != 255) {
+                    climateController?.applyVehicleHvacFeedback(hvacPowerOn = value > 0)
+                }
+            }
+            XingruiVehicleActuator.ADAPT_HVAC_FAN_SPEED -> {
+                if (value in 0..XingruiVehicleActuator.FAN_SPEED_MAX) {
+                    climateController?.applyVehicleHvacFeedback(fanSpeed = value)
+                }
+            }
+            XingruiVehicleActuator.ADAPT_HVAC_AC -> {
+                if (value != 255) {
+                    climateController?.applyVehicleHvacFeedback(acEnabled = value > 0)
+                }
+            }
+            XingruiVehicleActuator.ADAPT_HVAC_FAN_DIRECTION -> {
+                climateController?.applyVehicleHvacFeedback(fanDirectionCode = value)
+            }
+            XingruiVehicleActuator.ADAPT_HVAC_RECIRC -> {
+                climateController?.applyVehicleHvacFeedback(recircCode = value)
+            }
+            XingruiVehicleActuator.ADAPT_SEAT_VENTILATION -> {
+                if (value in 0..XingruiVehicleActuator.SEAT_LEVEL_MAX) {
+                    if (zone == XingruiVehicleActuator.ADAPT_AREA_SEAT_PASSENGER) {
+                        climateController?.applyVehicleHvacFeedback(passengerVent = value)
+                    } else {
+                        climateController?.applyVehicleHvacFeedback(driverVent = value)
+                    }
+                }
+            }
+            XingruiVehicleActuator.ADAPT_SEAT_HEATING -> {
+                if (value in 0..XingruiVehicleActuator.SEAT_LEVEL_MAX) {
+                    if (zone == XingruiVehicleActuator.ADAPT_AREA_SEAT_PASSENGER) {
+                        climateController?.applyVehicleHvacFeedback(passengerHeat = value)
+                    } else {
+                        climateController?.applyVehicleHvacFeedback(driverHeat = value)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun publishTurnBlindSpotState(st: TurnBlindSpotController.TurnBlindSpotState?) {
+        if (st == null) return
+        SharedBdstarEvsPipeline.updateAttachPolicy(
+            mayAttach = st.mayAttachEvsStream,
+            isAvnOff = avnOffPaused,
+        )
+        var changed = false
+        synchronized(lock) {
+            if (_uiState.value.turnBlindSpotState != st) {
+                _uiState.value = _uiState.value.copy(turnBlindSpotState = st)
+                changed = true
+            }
+        }
+        if (changed && (st.isHoldingAfterLampOff || st.suppressionReason == TurnBlindSpotController.SuppressionReason.REVERSE_GEAR_HOLD)) {
+            mainHandler.removeCallbacks(blindSpotHoldTickRunnable)
+            mainHandler.postDelayed(blindSpotHoldTickRunnable, 250L)
         }
     }
 
     private fun onVhalSampleReceived(sample: RawPropertySample) {
         val propId = sample.key.propertyId
-        // 严格按属性状态白名单放行（允许 0x21408006/0x2140A460..463/0x2140A379 的吉利 st=3，拦截 0x11600703/0x11600307/0x11600304 假桩）
-        if (!LiveVehicleSignalsSnapshot.isAcceptedPropertyStatus(propId, sample.status)) return
+        val isHvacOrTurnCallback = propId == VHAL_TURN_LAMP_LEFT_VENDOR ||
+            propId == VHAL_TURN_LAMP_RIGHT_VENDOR ||
+            propId == VHAL_TURN_SIGNAL_STD ||
+            propId == VHAL_VEHICLE_SPEED_VENDOR ||
+            propId == VHAL_AVM_DISPLAY_SWITCH_VENDOR ||
+            propId == VHAL_AVM_SHOW_MODE_CALLBACK_ONLY ||
+            propId == XingruiVehicleActuator.VHAL_HVAC_POWER_ON ||
+            propId == XingruiVehicleActuator.VHAL_HVAC_FAN_SPEED ||
+            propId == XingruiVehicleActuator.VHAL_HVAC_TEMP_SET ||
+            propId == XingruiVehicleActuator.VHAL_HVAC_AC_ON ||
+            propId == XingruiVehicleActuator.VHAL_HVAC_FAN_DIRECTION ||
+            propId == XingruiVehicleActuator.VHAL_HVAC_RECIRC
+        // 严格按属性状态白名单放行（允许 0x21408006/0x2140A460..463/0x2140A379/0x2140A609 的吉利 st=3，拦截 0x11600703/0x11600307/0x11600304 假桩）
+        if (!LiveVehicleSignalsSnapshot.isAcceptedPropertyStatus(propId, sample.status) &&
+            !(isHvacOrTurnCallback && sample.status == 0)
+        ) {
+            return
+        }
         val raw = sample.value ?: return
         val nowMs = System.currentTimeMillis()
         val liveSignalsChanged = synchronized(liveSignalsLock) {
@@ -1355,10 +1895,13 @@ object XingruiCockpitCoordinator {
                 prevSpeedMpsForDecel = speedMps
                 prevSpeedSampleMs = nowMs
                 latestSpeedKmh = speedKmh
+                speedSignalObservedFlag = true
 
                 climateController?.onVehicleSpeedChanged(speedKmh)
                 audioCoordinator?.onVehicleStateChanged(gear = latestGearCode, speedMps = speedMps)
+                publishTurnBlindSpotState(turnBlindSpotController?.onStandardSpeedKmh(speedKmh))
                 updateRadarDistances(latestRadarSnapshot.copy(speedKmh = speedKmh))
+                synchronized(lock) { refreshUiSnapshotLocked() }
 
                 if (latestGearCode != VehicleGear.PARK.rawCode) {
                     parkingRecorder.recordSample(
@@ -1390,12 +1933,15 @@ object XingruiCockpitCoordinator {
                 val gearCode = (raw as? Number)?.toInt() ?: return
                 val prevGear = latestGearCode
                 latestGearCode = gearCode
+                gearSignalObservedFlag = true
                 val gear = VehicleGear.fromRawCode(gearCode)
                 climateController?.onGearChanged(gear)
                 audioCoordinator?.onVehicleStateChanged(gear = gearCode, speedMps = latestSpeedKmh / 3.6f)
+                publishTurnBlindSpotState(turnBlindSpotController?.onGearChanged(gearCode))
 
                 synchronized(lock) {
                     _uiState.value = _uiState.value.copy(isInReverseGear = (gear == VehicleGear.REVERSE))
+                    refreshUiSnapshotLocked()
                     if (gear == VehicleGear.PARK && prevGear != VehicleGear.PARK.rawCode) {
                         val rec = tripEngine?.onParkOrStrSleep(nowMs)
                         refreshTripAndMaintenanceSummariesLocked(
@@ -1415,7 +1961,83 @@ object XingruiCockpitCoordinator {
                 }
             }
             VHAL_ENGINE_RPM -> {
-                latestEngineRpm = (raw as? Number)?.toInt()
+                val stdRpm = (raw as? Number)?.toInt()
+                if (stdRpm != null && stdRpm > 0) {
+                    latestEngineRpm = stdRpm
+                }
+            }
+            VHAL_ENGINE_RPM_VENDOR -> {
+                val decodedRpm = LiveVehicleSignalsSnapshot.decodeEngineRpm(raw)?.roundToInt()
+                if (decodedRpm != null && decodedRpm > 0) {
+                    latestEngineRpm = decodedRpm
+                    synchronized(lock) { evaluateGuardAndPublishLocked(nowMs) }
+                }
+            }
+            VHAL_VEHICLE_SPEED_VENDOR -> {
+                val rawSpd = (raw as? Number)?.toInt() ?: return
+                TurnBlindSpotController.decodeGeelyVendorSpeedKmh(rawSpd)?.let { decodedKmh ->
+                    latestSpeedKmh = decodedKmh
+                    speedSignalObservedFlag = true
+                }
+                publishTurnBlindSpotState(turnBlindSpotController?.onVendorSpeedCallback(rawSpd))
+                synchronized(lock) { refreshUiSnapshotLocked() }
+            }
+            VHAL_TURN_LAMP_LEFT_VENDOR -> {
+                val lamp = (raw as? Number)?.toInt() ?: return
+                publishTurnBlindSpotState(turnBlindSpotController?.onVendorLampLeft(lamp))
+            }
+            VHAL_TURN_LAMP_RIGHT_VENDOR -> {
+                val lamp = (raw as? Number)?.toInt() ?: return
+                publishTurnBlindSpotState(turnBlindSpotController?.onVendorLampRight(lamp))
+            }
+            VHAL_TURN_SIGNAL_STD -> {
+                val stdTurn = (raw as? Number)?.toInt() ?: return
+                publishTurnBlindSpotState(turnBlindSpotController?.onStandardTurnSignal(stdTurn))
+            }
+            VHAL_AVM_DISPLAY_SWITCH_VENDOR -> {
+                val sw = (raw as? Number)?.toInt() ?: return
+                publishTurnBlindSpotState(turnBlindSpotController?.onAvmDisplaySwitchChanged(sw))
+            }
+            VHAL_AVM_SHOW_MODE_CALLBACK_ONLY -> {
+                val mode = (raw as? Number)?.toInt() ?: return
+                publishTurnBlindSpotState(turnBlindSpotController?.onAvmShowModeCallback(mode))
+            }
+            XingruiVehicleActuator.VHAL_HVAC_POWER_ON -> {
+                val powerOn = (raw as? Boolean) ?: ((raw as? Number)?.toInt()?.let { it > 0 }) ?: return
+                climateController?.applyVehicleHvacFeedback(hvacPowerOn = powerOn)
+            }
+            XingruiVehicleActuator.VHAL_HVAC_FAN_SPEED -> {
+                val fan = (raw as? Number)?.toInt() ?: return
+                if (fan in 0..XingruiVehicleActuator.FAN_SPEED_MAX) {
+                    climateController?.applyVehicleHvacFeedback(fanSpeed = fan)
+                }
+            }
+            XingruiVehicleActuator.VHAL_HVAC_TEMP_SET -> {
+                val temp = (raw as? Number)?.toFloat() ?: return
+                if (temp.isFinite() && temp in 15.0f..33.0f) {
+                    if (sample.key.areaId == XingruiVehicleActuator.VHAL_AREA_TEMP_PASSENGER) {
+                        climateController?.applyVehicleHvacFeedback(passengerTempC = temp)
+                    } else {
+                        climateController?.applyVehicleHvacFeedback(driverTempC = temp)
+                    }
+                }
+            }
+            XingruiVehicleActuator.VHAL_HVAC_AC_ON -> {
+                val ac = (raw as? Boolean) ?: ((raw as? Number)?.toInt()?.let { it > 0 }) ?: return
+                climateController?.applyVehicleHvacFeedback(acEnabled = ac)
+            }
+            XingruiVehicleActuator.VHAL_HVAC_FAN_DIRECTION -> {
+                val dir = (raw as? Number)?.toInt() ?: return
+                climateController?.applyVehicleHvacFeedback(fanDirectionCode = dir)
+            }
+            XingruiVehicleActuator.VHAL_HVAC_RECIRC -> {
+                val recircOn = (raw as? Boolean) ?: ((raw as? Number)?.toInt()?.let { it > 0 }) ?: return
+                val code = if (recircOn) {
+                    XingruiVehicleActuator.RecirculationMode.INNER.e02Code
+                } else {
+                    XingruiVehicleActuator.RecirculationMode.OUTER.e02Code
+                }
+                climateController?.applyVehicleHvacFeedback(recircCode = code)
             }
             VHAL_ENGINE_OIL_TEMP -> {
                 val oil = (raw as? Number)?.toFloat() ?: return
@@ -1837,6 +2459,21 @@ object XingruiCockpitCoordinator {
             doorSignalObserved = doorSignalObservedFlag,
             anyDoorOrTrunkOpen = anyDoorOpen,
             recentSegmentFuelBarsL100 = effectiveBars,
+            clusterMapEnabled = clusterMapPrefEnabled,
+            turnBlindSpotEnabled = turnBlindSpotPrefEnabled,
+            turnBlindSpotState = turnBlindSpotController?.state?.value ?: cur.turnBlindSpotState,
+            isAvnOffPaused = avnOffPaused,
+            isStrSleeping = strSleeping,
+            isParkedSafeForVideo = if (isDemo) {
+                !emulatorMockReverseActive
+            } else {
+                gearSignalObservedFlag &&
+                    latestGearCode == VehicleGear.PARK.rawCode &&
+                    speedSignalObservedFlag &&
+                    latestSpeedKmh <= 0.5f
+            },
+            usbDvrAutoRecordEnabled = usbDvrAutoRecordPref,
+            usbDvrRecordingActive = SharedBdstarEvsPipeline.isRecordingActive,
         )
     }
 
@@ -1862,6 +2499,14 @@ object XingruiCockpitCoordinator {
         Thread(
             {
                 if (strSleeping) return@Thread
+                val extUsbDvrDir = runCatching {
+                    SharedBdstarEvsPipeline.resolveWritableExternalUsbDvrDir(appCtx)
+                }.getOrNull()
+                SharedBdstarEvsPipeline.configureUsbAutoRecording(
+                    externalDvrDir = extUsbDvrDir,
+                    enabled = usbDvrAutoRecordPref,
+                    onSegmentFinalized = { refreshDvrStorageAsync(appCtx) },
+                )
                 val resolved = runCatching { DvrStorageResolver.resolveAsyncSafe(appCtx) }.getOrNull() ?: return@Thread
                 cachedDvrResolution = resolved
                 cachedLockedIncidentCount = resolved.lockedIncidentCount
@@ -1905,22 +2550,35 @@ object XingruiCockpitCoordinator {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val presetName = prefs.getString(KEY_BOOM_PRESET, BoomPreset.XINGRUI_BOOM.name)
         val preset = BoomPreset.entries.firstOrNull { it.name == presetName } ?: BoomPreset.XINGRUI_BOOM
+        val offsetsRaw = prefs.getString(KEY_BOOM_BAND_OFFSETS, null)
+        val offsets = FloatArray(BoomDspConfig.EQ_BAND_COUNT)
+        if (!offsetsRaw.isNullOrBlank()) {
+            val parts = offsetsRaw.split(',')
+            for (i in 0 until minOf(parts.size, BoomDspConfig.EQ_BAND_COUNT)) {
+                offsets[i] = parts[i].toFloatOrNull() ?: 0f
+            }
+        }
         return BoomDspConfig(
             enabled = prefs.getBoolean(KEY_BOOM_ENABLED, true),
             preset = preset,
             gainLinear = prefs.getFloat(KEY_BOOM_GAIN, preset.defaultGainLinear),
             stereoWidth = prefs.getFloat(KEY_BOOM_WIDTH, preset.defaultStereoWidth),
             bassBoostDb = prefs.getFloat(KEY_BOOM_BASS, preset.defaultBassBoostDb),
+            customBandOffsetsDb = offsets,
         ).clamped()
     }
 
     internal fun saveBoomConfig(context: Context, cfg: BoomDspConfig) {
+        val offsetsStr = cfg.customBandOffsetsDb.joinToString(",") {
+            String.format(Locale.US, "%.2f", it)
+        }
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_BOOM_ENABLED, cfg.enabled)
             .putString(KEY_BOOM_PRESET, cfg.preset.name)
             .putFloat(KEY_BOOM_GAIN, cfg.gainLinear)
             .putFloat(KEY_BOOM_WIDTH, cfg.stereoWidth)
             .putFloat(KEY_BOOM_BASS, cfg.bassBoostDb)
+            .putString(KEY_BOOM_BAND_OFFSETS, offsetsStr)
             .apply()
     }
 
@@ -1981,5 +2639,29 @@ object XingruiCockpitCoordinator {
         synchronized(lock) {
             _uiState.value = _uiState.value.copy(activeAlert = alert)
         }
+    }
+
+    fun injectEmulatorTurnBlindSpotDemo(side: TurnBlindSpotController.BlindSpotSide) {
+        val ctrl = synchronized(lock) { turnBlindSpotController } ?: return
+        ctrl.onGearChanged(VehicleGear.DRIVE.rawCode)
+        ctrl.onStandardSpeedKmh(16f)
+        val st = when (side) {
+            TurnBlindSpotController.BlindSpotSide.LEFT -> {
+                ctrl.onVendorLampRight(2)
+                ctrl.onVendorLampLeft(1)
+            }
+            TurnBlindSpotController.BlindSpotSide.RIGHT -> {
+                ctrl.onVendorLampLeft(2)
+                ctrl.onVendorLampRight(1)
+            }
+            TurnBlindSpotController.BlindSpotSide.NONE -> {
+                ctrl.onVendorLampLeft(2)
+                ctrl.onVendorLampRight(2)
+                // 演示关闭时直接复位保持窗口以便立即截图切换
+                ctrl.onGearChanged(VehicleGear.PARK.rawCode)
+                ctrl.onGearChanged(VehicleGear.DRIVE.rawCode)
+            }
+        }
+        publishTurnBlindSpotState(st)
     }
 }

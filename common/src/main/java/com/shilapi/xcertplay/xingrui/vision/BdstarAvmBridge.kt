@@ -5,7 +5,11 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.SurfaceTexture
 import android.os.IBinder
+import android.os.SystemClock
 import com.shilapi.xcertplay.xingrui.core.LogSanitizer
+import com.shilapi.xcertplay.xingrui.vhal.XingruiVehicleActuator
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -18,17 +22,310 @@ import java.util.concurrent.atomic.AtomicReference
  */
 object BdstarAvmBridge {
     const val BDSTAR_RENDER_ENGINE_SERVICE = "bdstar.render.engine"
+    const val EAS_SERVICE_AVM = "avm"
+    const val EAS_MODULE_AVM_API = "AvmAPI"
+    const val EAS_METHOD_OPEN_AVM = "openAvm"
+    const val EAS_METHOD_CLOSE_AVM = "closeAvm"
+    const val OEM_PARKING_PACKAGE = "com.ecarx.parking"
+
+    const val OEM_FULLSCREEN_360_MAX_SPEED_KMH = 30.0f
+    const val OEM_FULLSCREEN_360_VHAL_FALLBACK_MAX_SPEED_KMH = 15.0f
+    const val OEM_FULLSCREEN_360_COOLDOWN_MS = 500L
 
     val OEM_AVM_CANDIDATE_PACKAGES = listOf(
         "cn.carlinx.avm",
         "com.ecarx.oneos.avm",
         "com.bdstar.avm",
+        OEM_PARKING_PACKAGE,
     )
 
     val OEM_AVM_COMPONENT_HINTS = listOf(
         "OneOSAvmApp",
         "cn.carlinx.avm",
+        OEM_PARKING_PACKAGE,
     )
+
+    enum class Oem360TriggerChannel {
+        EAS_AVM_API,
+        PARKING_ACTIVITY,
+        VHAL_LOW_SPEED_FALLBACK,
+        BLOCKED,
+        FAILED,
+    }
+
+    data class OemFullscreen360Result(
+        val triggered: Boolean,
+        val channel: Oem360TriggerChannel,
+        val blockedReason: String? = null,
+        val message: String,
+    )
+
+    /** 抽象亿咖通 EAS `AvmAPI` 与 `com.ecarx.parking` 唤起网关，解耦真机反射与纯 JVM 单元测试。 */
+    interface OemAvmGateway {
+        fun callEasOpenAvm(): Boolean
+        fun callEasCloseAvm(): Boolean
+        fun launchParkingActivity(): Boolean
+    }
+
+    private val oemAvmLock = Any()
+    private val lastOem360RequestMs = AtomicLong(Long.MIN_VALUE)
+    private val avmOpenedByAppFlag = AtomicBoolean(false)
+    private val avmOpenedChannelRef = AtomicReference<Oem360TriggerChannel?>(null)
+
+    val isOem360OpenedByApp: Boolean
+        get() = avmOpenedByAppFlag.get()
+
+    /** 仅用于测试重置防抖与开闭跟踪状态。 */
+    internal fun resetOem360TriggerStateForTest() {
+        synchronized(oemAvmLock) {
+            lastOem360RequestMs.set(Long.MIN_VALUE)
+            avmOpenedByAppFlag.set(false)
+            avmOpenedChannelRef.set(null)
+        }
+    }
+
+    /**
+     * 官方安全闸一键唤起原车全屏 360（严格遵守车速闸门、>=500ms 防抖与白名单红线）：
+     * 1) 强制车速 `< 30 km/h` + `>= 500ms` 防抖；
+     * 2) 若传入本地 `sessionCoordinator`，先同步释放本地句柄避免冲突；
+     * 3) 优先调用亿咖通 `EAS` `serviceName="avm", moduleName="AvmAPI", method="openAvm"` / `com.ecarx.parking`；
+     * 4) 仅当 EAS 与 `com.ecarx.parking` 均不可达且车速 `< 15 km/h`（低速挪车态）时，
+     *    经 `XingruiVehicleActuator` 单动作白名单写 `0x2140A654 = 3`。
+     */
+    fun requestOemFullscreen360(
+        context: Context,
+        actuator: XingruiVehicleActuator?,
+        currentSpeedKmh: Float,
+        sessionCoordinator: SessionCoordinator? = null,
+        nowMillis: () -> Long = { SystemClock.elapsedRealtime() },
+    ): OemFullscreen360Result = requestOemFullscreen360(
+        currentSpeedKmh = currentSpeedKmh,
+        actuator = actuator,
+        gateway = EcarxReflectiveAvmGateway(context.applicationContext),
+        sessionCoordinator = sessionCoordinator,
+        nowMillis = nowMillis,
+    )
+
+    fun requestOemFullscreen360(
+        currentSpeedKmh: Float,
+        actuator: XingruiVehicleActuator?,
+        gateway: OemAvmGateway,
+        sessionCoordinator: SessionCoordinator? = null,
+        nowMillis: () -> Long = { SystemClock.elapsedRealtime() },
+    ): OemFullscreen360Result {
+        if (!currentSpeedKmh.isFinite() || currentSpeedKmh < 0f || currentSpeedKmh >= OEM_FULLSCREEN_360_MAX_SPEED_KMH) {
+            return OemFullscreen360Result(
+                triggered = false,
+                channel = Oem360TriggerChannel.BLOCKED,
+                blockedReason = "speed_limit_30kmh",
+                message = "当前车速超过 30 km/h 安全闸门，已禁止呼出全屏 360",
+            )
+        }
+        val now = nowMillis()
+        synchronized(oemAvmLock) {
+            val prev = lastOem360RequestMs.get()
+            if (prev != Long.MIN_VALUE) {
+                val elapsed = now - prev
+                if (elapsed in 0L until OEM_FULLSCREEN_360_COOLDOWN_MS) {
+                    val rem = OEM_FULLSCREEN_360_COOLDOWN_MS - elapsed
+                    return OemFullscreen360Result(
+                        triggered = false,
+                        channel = Oem360TriggerChannel.BLOCKED,
+                        blockedReason = "cooldown_${rem}ms",
+                        message = "全屏 360 操作防抖中（剩余 ${rem}ms）",
+                    )
+                }
+            }
+            lastOem360RequestMs.set(now)
+        }
+
+        // 先释放本端 360 句柄再切原车，确保零冲突
+        sessionCoordinator?.releaseHandleSynchronously()
+
+        // 1) 优先亿咖通 EAS AvmAPI.openAvm
+        if (runCatching { gateway.callEasOpenAvm() }.getOrDefault(false)) {
+            avmOpenedByAppFlag.set(true)
+            avmOpenedChannelRef.set(Oem360TriggerChannel.EAS_AVM_API)
+            return OemFullscreen360Result(
+                triggered = true,
+                channel = Oem360TriggerChannel.EAS_AVM_API,
+                message = "已通过原车 EAS AvmAPI 安全闸拉起全屏 360",
+            )
+        }
+
+        // 2) 次选拉起 com.ecarx.parking
+        if (runCatching { gateway.launchParkingActivity() }.getOrDefault(false)) {
+            avmOpenedByAppFlag.set(true)
+            avmOpenedChannelRef.set(Oem360TriggerChannel.PARKING_ACTIVITY)
+            return OemFullscreen360Result(
+                triggered = true,
+                channel = Oem360TriggerChannel.PARKING_ACTIVITY,
+                message = "已通过 $OEM_PARKING_PACKAGE 拉起原车全屏 360",
+            )
+        }
+
+        // 3) 仅当 EAS 不可达且确认车速 < 15 km/h（低速挪车态）时经单动作白名单写 0x2140A654 = 3
+        if (currentSpeedKmh >= OEM_FULLSCREEN_360_VHAL_FALLBACK_MAX_SPEED_KMH) {
+            return OemFullscreen360Result(
+                triggered = false,
+                channel = Oem360TriggerChannel.BLOCKED,
+                blockedReason = "vhal_fallback_speed_limit_15kmh",
+                message = "原车 EAS 不可达且车速 >= 15 km/h，出于安全禁止兜底写 0x2140A654",
+            )
+        }
+        if (actuator == null) {
+            return OemFullscreen360Result(
+                triggered = false,
+                channel = Oem360TriggerChannel.FAILED,
+                blockedReason = "actuator_unavailable",
+                message = "原车 EAS 不可达且车控执行器未初始化",
+            )
+        }
+        val vhalRes = actuator.setOemAvmDisplaySwitch(
+            open = true,
+            currentSpeedKmh = currentSpeedKmh,
+            urgentReset = false,
+        )
+        return when (vhalRes) {
+            is XingruiVehicleActuator.ActuatorResult.Applied -> {
+                avmOpenedByAppFlag.set(true)
+                avmOpenedChannelRef.set(Oem360TriggerChannel.VHAL_LOW_SPEED_FALLBACK)
+                OemFullscreen360Result(
+                    triggered = true,
+                    channel = Oem360TriggerChannel.VHAL_LOW_SPEED_FALLBACK,
+                    message = "已通过低速安全闸白名单 (0x2140A654=3) 开启原车全屏 360",
+                )
+            }
+            is XingruiVehicleActuator.ActuatorResult.Throttled -> OemFullscreen360Result(
+                triggered = false,
+                channel = Oem360TriggerChannel.BLOCKED,
+                blockedReason = "actuator_throttled_${vhalRes.remainingMs}ms",
+                message = "全屏 360 切换防抖中（${vhalRes.remainingMs}ms）",
+            )
+            is XingruiVehicleActuator.ActuatorResult.Rejected -> OemFullscreen360Result(
+                triggered = false,
+                channel = Oem360TriggerChannel.BLOCKED,
+                blockedReason = vhalRes.reason,
+                message = vhalRes.reason,
+            )
+            else -> OemFullscreen360Result(
+                triggered = false,
+                channel = Oem360TriggerChannel.FAILED,
+                blockedReason = "vhal_write_failed",
+                message = "原车 360 兜底通道调用未成功",
+            )
+        }
+    }
+
+    /**
+     * 成对复位关闭入口：仅当原车全屏 360 由本应用触发开启（`avmOpenedByApp == true`）时，
+     * 单次调用 `closeAvm` 或经白名单写 `0x2140A654 = 4` 复位；适配一键退出与 `STRMODE <= 100ms` 熄火收口。
+     */
+    fun closeOemFullscreen360IfOpenedByApp(
+        context: Context?,
+        actuator: XingruiVehicleActuator?,
+        urgentReset: Boolean = true,
+    ): Boolean = closeOemFullscreen360IfOpenedByApp(
+        actuator = actuator,
+        gateway = context?.let { EcarxReflectiveAvmGateway(it.applicationContext) },
+        urgentReset = urgentReset,
+    )
+
+    fun closeOemFullscreen360IfOpenedByApp(
+        actuator: XingruiVehicleActuator?,
+        gateway: OemAvmGateway?,
+        urgentReset: Boolean = true,
+    ): Boolean {
+        if (!avmOpenedByAppFlag.get()) {
+            return false
+        }
+        val openedBy = avmOpenedChannelRef.get()
+        var closed = false
+        if (openedBy == Oem360TriggerChannel.EAS_AVM_API || openedBy == Oem360TriggerChannel.PARKING_ACTIVITY) {
+            closed = runCatching { gateway?.callEasCloseAvm() ?: false }.getOrDefault(false)
+        }
+        if (!closed && actuator != null) {
+            closed = actuator.setOemAvmDisplaySwitch(
+                open = false,
+                currentSpeedKmh = 0f,
+                urgentReset = urgentReset,
+            ).isApplied
+        }
+        if (closed || urgentReset) {
+            avmOpenedByAppFlag.set(false)
+            avmOpenedChannelRef.set(null)
+        }
+        return closed
+    }
+
+    /** `STRMODE` 真实熄火 `<= 100ms` 快速收口：释放本地句柄并在本应用曾拉起全屏 360 时单次成对关闭复位。 */
+    fun onStrSleepShutdown(
+        context: Context?,
+        actuator: XingruiVehicleActuator?,
+        sessionCoordinator: SessionCoordinator? = null,
+    ) {
+        sessionCoordinator?.releaseHandleSynchronously()
+        closeOemFullscreen360IfOpenedByApp(context = context, actuator = actuator, urgentReset = true)
+    }
+
+    private class EcarxReflectiveAvmGateway(
+        private val appContext: Context,
+    ) : OemAvmGateway {
+        override fun callEasOpenAvm(): Boolean = invokeEasAvmMethod(EAS_METHOD_OPEN_AVM)
+
+        override fun callEasCloseAvm(): Boolean = invokeEasAvmMethod(EAS_METHOD_CLOSE_AVM)
+
+        @SuppressLint("QueryPermissionsNeeded")
+        override fun launchParkingActivity(): Boolean {
+            val pm = appContext.packageManager
+            val launch = pm.getLaunchIntentForPackage(OEM_PARKING_PACKAGE) ?: return false
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            return runCatching {
+                appContext.startActivity(launch)
+                true
+            }.getOrDefault(false)
+        }
+
+        private fun invokeEasAvmMethod(methodName: String): Boolean {
+            // 优先兼容亿咖通 EAS Framework (EASFramework.getInstance().call(service, module, method, ...))
+            val easCandidates = listOf(
+                "com.ecarx.eas.framework.sdk.EASFramework",
+                "com.ecarx.eas.sdk.common.vr.EASFramework",
+                "com.ecarx.eas.xsf.EASFramework",
+            )
+            for (clsName in easCandidates) {
+                val ok = runCatching {
+                    val cls = Class.forName(clsName)
+                    val inst = runCatching { cls.getMethod("getInstance").invoke(null) }.getOrNull()
+                        ?: runCatching { cls.getMethod("getInstance", Context::class.java).invoke(null, appContext) }.getOrNull()
+                        ?: return@runCatching false
+                    val call3 = runCatching {
+                        cls.getMethod("call", String::class.java, String::class.java, String::class.java)
+                    }.getOrNull()
+                    if (call3 != null) {
+                        val res = call3.invoke(inst, EAS_SERVICE_AVM, EAS_MODULE_AVM_API, methodName)
+                        return@runCatching res != false
+                    }
+                    val call4 = runCatching {
+                        cls.getMethod(
+                            "call",
+                            String::class.java,
+                            String::class.java,
+                            String::class.java,
+                            ByteArray::class.java,
+                        )
+                    }.getOrNull()
+                    if (call4 != null) {
+                        val res = call4.invoke(inst, EAS_SERVICE_AVM, EAS_MODULE_AVM_API, methodName, ByteArray(0))
+                        return@runCatching res != false
+                    }
+                    false
+                }.getOrDefault(false)
+                if (ok) return true
+            }
+            return false
+        }
+    }
 
     /**
      * GL_TEXTURE_EXTERNAL_OES 标准顶点着色器（支持 SurfaceTexture 4x4 变换矩阵与 UV 区域裁剪）。

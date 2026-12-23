@@ -92,6 +92,7 @@ class XingruiVehicleActuatorTest {
             comfortValue = 22,
             sportValue = 33,
             smartValue = 44,
+            verifiedOnVehicle = true,
         )
         val actuator = XingruiVehicleActuator(transport, nowMillis = { now }, initialDriveModeCalibration = calib)
 
@@ -243,10 +244,36 @@ class XingruiVehicleActuatorTest {
     }
 
     @Test
+    fun unverifiedDefaultDriveModeStrictlyBlocksVhal0x2140A595Write() {
+        var now = 40_000L
+        val transport = FakeTransport()
+        // 默认 DriveModeCalibration.DEFAULT 的 verifiedOnVehicle == false
+        val actuator = XingruiVehicleActuator(transport, nowMillis = { now })
+        assertFalse(actuator.currentDriveModeCalibration().verifiedOnVehicle)
+
+        // 1) 后台自动恢复 (allowSettingsFallback=false)：静默拦截，0 写入、0 弹设置
+        val bgRes = actuator.setDriveMode(XingruiVehicleActuator.DriveMode.SPORT, allowSettingsFallback = false)
+        assertTrue(bgRes is XingruiVehicleActuator.ActuatorResult.Rejected)
+        assertTrue(transport.writes.none { it.id == 0x2140A595 })
+        assertEquals(0, transport.fallbackLaunchCount)
+
+        // 2) 手动点按 (allowSettingsFallback=true)：严禁写 0x2140A595，直接拉起原车设置兜底
+        val manualRes = actuator.setDriveMode(XingruiVehicleActuator.DriveMode.SPORT, allowSettingsFallback = true)
+        assertTrue(manualRes is XingruiVehicleActuator.ActuatorResult.FallbackLaunched)
+        assertTrue(transport.writes.none { it.id == 0x2140A595 })
+        assertEquals(1, transport.fallbackLaunchCount)
+    }
+
+    @Test
     fun driveModeDetectsUnignitedSt3OfflineAndFrontSyncSplitsToDriverAndPassenger() {
         var now = 30_000L
         val transport = FakeTransport()
-        val actuator = XingruiVehicleActuator(transport, nowMillis = { now })
+        val verifiedCalib = XingruiVehicleActuator.DriveModeCalibration.DEFAULT.copy(verifiedOnVehicle = true)
+        val actuator = XingruiVehicleActuator(
+            transport,
+            nowMillis = { now },
+            initialDriveModeCalibration = verifiedCalib,
+        )
 
         // 1) 实车未点火 ACC 通电时 0x2140A595 报 st=3 (STATUS_ERROR)：
         //    a) 后台自动点火恢复 (allowSettingsFallback=false) 绝不抢屏弹设置，且不占 1s 节流槽；

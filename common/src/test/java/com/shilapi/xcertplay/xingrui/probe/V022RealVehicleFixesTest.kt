@@ -73,6 +73,24 @@ class V022RealVehicleFixesTest {
         assertEquals(21, snap.tireTempFlC)
         assertEquals(70.0f, snap.oilTempC ?: -1f, 0.01f)
         assertTrue(snap.oilTempFromVendor)
+
+        // 新增真实发动机转速 0x2140A609 (st=3 白名单放行，raw / 4.0f RPM)
+        snap = LiveVehicleSignalsSnapshot.applySample(
+            snap,
+            sample(LiveVehicleSignalsSnapshot.PROP_ENGINE_RPM_VENDOR, 3230, status = 3),
+        )
+        assertEquals(807.5f, snap.engineRpm ?: -1f, 0.01f)
+        assertEquals("807 RPM", snap.formatEngineRpm())
+
+        // 0 与 65535 哨兵严格过滤，不覆盖有效转速
+        for (sentinel in listOf(0, 65535, -1, 40_001)) {
+            val before = snap
+            snap = LiveVehicleSignalsSnapshot.applySample(
+                snap,
+                sample(LiveVehicleSignalsSnapshot.PROP_ENGINE_RPM_VENDOR, sentinel, status = 3),
+            )
+            assertSame(before, snap)
+        }
     }
 
     @Test

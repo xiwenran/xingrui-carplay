@@ -67,6 +67,9 @@ class XingruiClimateControllerTest {
             ClimatePreferences(
                 preferredDriveMode = XingruiVehicleActuator.DriveMode.SMART,
                 autoRestoreDriveModeOnIgnition = true,
+                driveModeCalibration = XingruiVehicleActuator.DriveModeCalibration.DEFAULT.copy(
+                    verifiedOnVehicle = true,
+                ),
             ),
         )
         val controller = XingruiClimateController(actuator, store, nowMillis = { now })
@@ -459,5 +462,120 @@ class XingruiClimateControllerTest {
         assertEquals(2, lowBatt.severity)
         val coldOil = disp.evaluateOil(36f, isDemo = false)
         assertEquals("冷车", coldOil.statusText)
+    }
+
+    @Test
+    fun ignitionSkipsUnverifiedDriveModeWriteWithoutFallbackPopup() {
+        var now = 10_000L
+        val transport = RecordingTransport()
+        val actuator = XingruiVehicleActuator(transport, nowMillis = { now })
+        val store = InMemoryClimatePreferencesStore(
+            ClimatePreferences(
+                preferredDriveMode = XingruiVehicleActuator.DriveMode.SPORT,
+                autoRestoreDriveModeOnIgnition = true,
+                // 默认 verifiedOnVehicle = false
+            ),
+        )
+        val controller = XingruiClimateController(actuator, store, nowMillis = { now })
+
+        val res = controller.onVehicleIgnitionOn(XingruiVehicleActuator.DriveMode.COMFORT)
+        assertNull(res)
+        assertEquals(0, transport.ops.count { it.id == 0x2140A595 })
+        assertEquals(0, transport.fallbackCount)
+        assertEquals(XingruiVehicleActuator.DriveMode.COMFORT, controller.state.value.driveMode)
+    }
+
+    @Test
+    fun vehicleHvacFeedbackSyncsFlymeOffTempFanWith1500msOptimisticGuard() {
+        var now = 100_000L
+        val transport = RecordingTransport()
+        val actuator = XingruiVehicleActuator(transport, nowMillis = { now })
+        val controller = XingruiClimateController(actuator, InMemoryClimatePreferencesStore(), nowMillis = { now })
+
+        // 1) 本端主动把主驾温度调到 22.0°C -> 1500ms 内保护主驾温度不被旧回读倒灌
+        assertTrue(controller.setDriverTemperature(22.0f).isApplied)
+        assertEquals(22.0f, controller.state.value.driverTempC, 0.01f)
+
+        now += 1_499L
+        val ignoredDuringGuard = controller.applyVehicleHvacFeedback(driverTempC = 26.0f)
+        assertFalse("1500ms 乐观防抖保护期内不得被旧温度回读倒灌", ignoredDuringGuard)
+        assertEquals(22.0f, controller.state.value.driverTempC, 0.01f)
+
+        // 2) 未刚写过的其他字段（例如原车底栏调风量/A/C/副驾温度/座椅加热）可立即双向同步
+        val otherFieldsChanged = controller.applyVehicleHvacFeedback(
+            fanSpeed = 5,
+            acEnabled = true,
+            fanDirectionCode = 3,
+            recircCode = 3,
+            driverHeat = 2,
+            passengerVent = 1,
+        )
+        assertTrue(otherFieldsChanged)
+        assertEquals(5, controller.state.value.fanSpeed)
+        assertTrue(controller.state.value.acEnabled)
+        assertEquals(XingruiVehicleActuator.FanDirection.FACE_FOOT, controller.state.value.fanDirection)
+        assertEquals(XingruiVehicleActuator.RecirculationMode.OUTER, controller.state.value.recirculationMode)
+        assertEquals(2, controller.state.value.driverSeatHeatLevel)
+        assertEquals(1, controller.state.value.passengerSeatVentLevel)
+
+        // 3) 满 1500ms 后原车底栏调主驾温度到 25.5°C -> 立即同步生效
+        now += 1L
+        val afterGuard = controller.applyVehicleHvacFeedback(driverTempC = 25.5f, passengerTempC = 23.0f)
+        assertTrue(afterGuard)
+        assertEquals(25.5f, controller.state.value.driverTempC, 0.01f)
+        assertEquals(23.0f, controller.state.value.passengerTempC, 0.01f)
+        assertFalse(controller.state.value.dualZoneSync)
+
+        // 4) 原车 Flyme 底栏点 OFF 关闭空调（hvacPowerOn = false）-> 同步 hvacPowerOn=false 且风量归 0
+        now += 500L
+        assertTrue(controller.applyVehicleHvacFeedback(hvacPowerOn = false))
+        assertFalse(controller.state.value.hvacPowerOn)
+        assertEquals(0, controller.state.value.fanSpeed)
+
+        // 5) 原车底栏调风量到 3 -> 自动同步开机且风量=3；再回读风量 0 -> 同步关闭
+        now += 500L
+        assertTrue(controller.applyVehicleHvacFeedback(fanSpeed = 3))
+        assertTrue(controller.state.value.hvacPowerOn)
+        assertEquals(3, controller.state.value.fanSpeed)
+
+        now += 500L
+        assertTrue(controller.applyVehicleHvacFeedback(fanSpeed = 0))
+        assertFalse(controller.state.value.hvacPowerOn)
+        assertEquals(0, controller.state.value.fanSpeed)
+    }
+
+    @Test
+    fun quickSeatVentAndHeatPresetsApplyDefaultLevelAndLinkedTemperature() {
+        var now = 30_000L
+        val transport = RecordingTransport()
+        val actuator = XingruiVehicleActuator(transport, nowMillis = { now })
+        val store = InMemoryClimatePreferencesStore(
+            ClimatePreferences(
+                defaultSeatVentLevel = 3,
+                defaultSeatVentTempC = 22.5f,
+                defaultSeatHeatLevel = 2,
+                defaultSeatHeatTempC = 26.5f,
+                seatPresetLinkTempEnabled = true,
+            ),
+        )
+        val controller = XingruiClimateController(actuator, store, nowMillis = { now })
+
+        // 1) 点按座椅通风预设 -> 自动开 3 档通风并联动调温至 22.5°C
+        controller.toggleQuickSeatVentPreset()
+        assertEquals(3, controller.state.value.driverSeatVentLevel)
+        assertEquals(0, controller.state.value.driverSeatHeatLevel)
+        assertEquals(22.5f, controller.state.value.driverTempC, 0.01f)
+
+        // 2) 切换到座椅加热预设 -> 自动互斥关停通风、开 2 档加热并联动调温至 26.5°C
+        now += 500L
+        controller.toggleQuickSeatHeatPreset()
+        assertEquals(0, controller.state.value.driverSeatVentLevel)
+        assertEquals(2, controller.state.value.driverSeatHeatLevel)
+        assertEquals(26.5f, controller.state.value.driverTempC, 0.01f)
+
+        // 3) 再次点按座椅加热预设 -> 一键关闭加热
+        now += 500L
+        controller.toggleQuickSeatHeatPreset()
+        assertEquals(0, controller.state.value.driverSeatHeatLevel)
     }
 }

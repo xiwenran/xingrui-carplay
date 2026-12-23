@@ -1,5 +1,6 @@
 package com.shilapi.xcertplay.airplay
 
+import android.os.Looper
 import android.util.Log
 import com.shilapi.xcertplay.mfi.MfiAuthenticator
 import com.shilapi.xcertplay.transport.BlockingDuplexByteStream
@@ -14,6 +15,8 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class AirPlayDeviceInfo(
@@ -82,7 +85,11 @@ class AirPlaySession(
     private var keepAliveThread: Thread? = null
     private val eventWriteLock = Any()
     private val eventThreads = CopyOnWriteArrayList<Thread>()
+    private val hidExecutor: ExecutorService = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "airplay-hid").apply { isDaemon = true }
+    }
     private val displayControl = AirPlayDisplayControlFactory.create(config, ::sendCommand) { debugLog(it) }
+    private val touchBplistBuffer = TOUCH_BPLIST_TEMPLATE.copyOf()
 
     val host: String = socket.inetAddress?.hostAddress ?: ""
     val localAddress: InetAddress? = socket.localAddress
@@ -125,23 +132,31 @@ class AirPlaySession(
     }
 
     private fun sendCommandLocked(command: Map<String, Any?>): Boolean {
+        val body = BplistCodec.encode(command)
+        return sendRawPlistCommandLocked(body, command["type"])
+    }
+
+    private fun sendRawPlistCommandLocked(body: ByteArray, commandTypeForLog: Any?): Boolean {
         val socket = eventSocket ?: return false
         val cipher = eventCipher ?: return false
         eventCseq++
-        val body = BplistCodec.encode(command)
         val head = "POST /command RTSP/1.0\r\n" +
             "Content-Type: $PLIST_CONTENT_TYPE\r\n" +
             "Content-Length: ${body.size}\r\n" +
             "CSeq: $eventCseq\r\n\r\n"
         traceLazy { "airplay event tx headers=$head bodyHex=${body.toHex()}" }
         return try {
-            val bytes = cipher.encrypt(head.toByteArray(Charsets.US_ASCII) + body)
+            val headBytes = head.toByteArray(Charsets.US_ASCII)
+            val plain = ByteArray(headBytes.size + body.size)
+            System.arraycopy(headBytes, 0, plain, 0, headBytes.size)
+            System.arraycopy(body, 0, plain, headBytes.size, body.size)
+            val bytes = cipher.encrypt(plain)
             val output = socket.getOutputStream()
             output.write(bytes)
             output.flush()
             true
         } catch (error: Exception) {
-            Log.w(TAG, "airplay event command failed type=${command["type"]}", error)
+            Log.w(TAG, "airplay event command failed type=$commandTypeForLog", error)
             close()
             false
         }
@@ -153,11 +168,18 @@ class AirPlaySession(
     fun showViewArea(index: Int): Boolean = displayControl.showViewArea(index)
 
     fun sendTouch(contacts: List<AirPlayContact>): Boolean {
-        val scaled = contacts.map {
-            it.copy(x = it.x * config.main.widthPixels, y = it.y * config.main.heightPixels)
+        val scaled = ArrayList<AirPlayContact>(contacts.size)
+        val w = config.main.widthPixels
+        val h = config.main.heightPixels
+        for (index in contacts.indices) {
+            val c = contacts[index]
+            scaled.add(AirPlayContact(id = c.id, x = c.x * w, y = c.y * h, down = c.down))
         }
         val report = AirPlayHid.touchReport(scaled)
-        val sent = sendHidReport(AirPlayHid.TOUCH_HID_UID, report)
+        val sent = synchronized(eventWriteLock) {
+            val fastPlist = encodeTouchCommandBplistFast(report, touchBplistBuffer)
+            sendRawPlistCommandLocked(fastPlist, "hidSendReport")
+        }
         if (sent && firstTouchSendLogged.compareAndSet(false, true)) {
             val first = scaled.firstOrNull()
             Log.i(
@@ -179,9 +201,29 @@ class AirPlaySession(
     fun sendKnobSelect(down: Boolean) =
         sendHidReport(AirPlayHid.KNOB_HID_UID, AirPlayHid.knobReport(AirPlayKnobState(select = down)))
 
-    fun sendMedia(index: Int) {
-        sendHidReport(AirPlayHid.MEDIA_HID_UID, AirPlayHid.mediaReport(index))
-        sendHidReport(AirPlayHid.MEDIA_HID_UID, AirPlayHid.mediaReport(0))
+    fun sendMedia(index: Int): Boolean {
+        if (closed.get()) return false
+        if (isMainThread()) {
+            return try {
+                hidExecutor.execute { sendMediaBlocking(index) }
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+        return sendMediaBlocking(index)
+    }
+
+    private fun sendMediaBlocking(index: Int): Boolean {
+        if (closed.get()) return false
+        val pressed = sendHidReport(AirPlayHid.MEDIA_HID_UID, AirPlayHid.mediaReport(index))
+        if (!pressed) return false
+        try {
+            Thread.sleep(MEDIA_HID_HOLD_MILLIS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        return sendHidReport(AirPlayHid.MEDIA_HID_UID, AirPlayHid.mediaReport(0))
     }
 
     fun sendTelephony(index: Int) {
@@ -189,10 +231,17 @@ class AirPlaySession(
         sendHidReport(AirPlayHid.TELEPHONY_HID_UID, AirPlayHid.telephonyReport(0))
     }
 
-    fun invokeSiri() {
-        sendCommand(linkedMapOf("type" to "requestSiri", "params" to linkedMapOf("siriAction" to 2)))
-        sendCommand(linkedMapOf("type" to "requestSiri", "params" to linkedMapOf("siriAction" to 3)))
+    fun invokeSiri(): Boolean {
+        if (closed.get()) return false
+        val pressed = sendCommand(linkedMapOf("type" to "requestSiri", "params" to linkedMapOf("siriAction" to 2)))
+        val released = sendCommand(linkedMapOf("type" to "requestSiri", "params" to linkedMapOf("siriAction" to 3)))
+        return pressed && released
     }
+
+    private fun isMainThread(): Boolean = runCatching {
+        val main = Looper.getMainLooper()
+        main != null && Looper.myLooper() === main
+    }.getOrDefault(false)
 
     fun sendIapMessage(data: ByteArray, timeoutMillis: Long = 0L): Boolean {
         require(timeoutMillis >= 0) { "timeoutMillis must not be negative" }
@@ -253,7 +302,7 @@ class AirPlaySession(
         )
 
     private fun runControl() {
-        runCatching { socket.tcpNoDelay = true }
+        applyLowLatencySocketOptions(socket)
         val input = BufferedInputStream(socket.getInputStream())
         val output = BufferedOutputStream(socket.getOutputStream())
         var accumulated = ByteArray(0)
@@ -635,12 +684,13 @@ class AirPlaySession(
         eventCipher = null
         eventThreads.forEach { it.interrupt() }
         eventThreads.clear()
+        hidExecutor.shutdownNow()
     }
 
     private fun acceptEvent(server: ServerSocket) {
         try {
             val socket = server.accept()
-            runCatching { socket.tcpNoDelay = true }
+            applyLowLatencySocketOptions(socket)
             socket.setSoLinger(true, 0)
             debugLog("airplay event connection accepted from ${socket.remoteSocketAddress}")
             eventSocket = socket
@@ -756,7 +806,64 @@ class AirPlaySession(
 
         private const val READ_CHUNK_BYTES = 16 * 1024
         private const val EVENT_READY_POLL_MILLIS = 25L
+        private const val MEDIA_HID_HOLD_MILLIS = 50L
         private const val NANOS_PER_MILLISECOND = 1_000_000L
+        /** DSCP EF (0xB8) 映射至 802.11e Wi-Fi WMM AC_VO 最高优先级无线发送队列，避免翻页高码率视频拥塞触控包。 */
+        private const val IPTOS_DSCP_EF = 0xB8
+        private const val IPTOS_LOWDELAY = 0x10
+
+        private val TOUCH_SENTINEL = byteArrayOf(
+            0x13, 0x24, 0x35, 0x46, 0x57, 0x68,
+            0x79, 0x8A.toByte(), 0x9B.toByte(), 0xAC.toByte(), 0xBD.toByte(), 0xCE.toByte(),
+        )
+        private val TOUCH_BPLIST_TEMPLATE: ByteArray = BplistCodec.encode(
+            linkedMapOf(
+                "type" to "hidSendReport",
+                "uuid" to AirPlayHid.TOUCH_HID_UID.toString(16),
+                "hidReport" to TOUCH_SENTINEL,
+            ),
+        )
+        private val TOUCH_BPLIST_REPORT_OFFSET: Int = run {
+            var found = -1
+            outer@ for (i in 0..(TOUCH_BPLIST_TEMPLATE.size - TOUCH_SENTINEL.size)) {
+                for (j in TOUCH_SENTINEL.indices) {
+                    if (TOUCH_BPLIST_TEMPLATE[i + j] != TOUCH_SENTINEL[j]) continue@outer
+                }
+                found = i
+                break
+            }
+            check(found >= 0) { "Failed to locate touch hidReport payload in bplist template" }
+            found
+        }
+
+        private fun applyLowLatencySocketOptions(sock: Socket) {
+            runCatching { sock.tcpNoDelay = true }
+            if (runCatching { sock.trafficClass = IPTOS_DSCP_EF }.isFailure) {
+                runCatching { sock.trafficClass = IPTOS_LOWDELAY }
+            }
+        }
+
+        internal fun encodeTouchCommandBplistFast(
+            report: ByteArray,
+            reuseBuffer: ByteArray? = null,
+        ): ByteArray {
+            if (report.size != TOUCH_SENTINEL.size) {
+                return BplistCodec.encode(
+                    linkedMapOf(
+                        "type" to "hidSendReport",
+                        "uuid" to AirPlayHid.TOUCH_HID_UID.toString(16),
+                        "hidReport" to report,
+                    ),
+                )
+            }
+            val out = if (reuseBuffer != null && reuseBuffer.size == TOUCH_BPLIST_TEMPLATE.size) {
+                reuseBuffer
+            } else {
+                TOUCH_BPLIST_TEMPLATE.copyOf()
+            }
+            System.arraycopy(report, 0, out, TOUCH_BPLIST_REPORT_OFFSET, TOUCH_SENTINEL.size)
+            return out
+        }
     }
 }
 

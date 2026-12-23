@@ -127,6 +127,7 @@ object KeyEventProbeRecorder {
     @Suppress("DEPRECATION")
     fun registerEcarxSteeringReceiver(
         context: Context,
+        onBroadcastIntent: (action: String, eventType: Any?, actionType: Any?) -> Unit = { _, _, _ -> },
         onCaptured: (String) -> Unit,
     ): BroadcastReceiver? {
         val filter = IntentFilter().apply {
@@ -149,6 +150,7 @@ object KeyEventProbeRecorder {
                     actionType = actionType,
                     extraSummary = extrasText,
                 )
+                runCatching { onBroadcastIntent(act, eventType, actionType) }
                 onCaptured(latestSummary())
             }
         }

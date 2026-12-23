@@ -33,5 +33,5 @@
 
 5. **E02 车机芯片极致性能与闪存防磨损红线**：
    - 实时视频与 360 相机预览渲染管线一律走硬件零拷贝（`MediaCodec` 直出 `SurfaceView`；`CAMERA_ID_AVM` 走 `GL_TEXTURE_EXTERNAL_OES` GPU 顶点 UV 裁剪或鱼眼网格着色器，实时预览期严禁 `Bitmap` / `glReadPixels` CPU 像素拷贝；仅挂 P 档驻车单次防剐蹭留证允许后台异步编码 4 张静态 JPEG）。
-   - Android 9 界面严禁使用实时动态高斯模糊（改用预烘焙多层半透明纹理与 `drawWithCache` 局部重组隔离）；清除 `shared/` 内遗留的 200ms 传感器轮询与每包音频 `ByteArray` 分配，统一改为事件回调（`ON_CHANGE` / `≤10Hz` 死区过滤）与 Rust/C++ NEON 0-GC 原生音频管线。
+   - 严禁在 60fps CarPlay 视频解码主画面上逐帧执行全屏 CPU 像素模糊；原生分屏卡片、车控弹窗与设置页允许使用 GPU/降采样缓存毛玻璃（Backdrop Blur + Vibrancy 混色，静止期缓存复用）、多层柔和悬浮景深阴影与 `Regular / Medium / SemiBold` 原生级字重层次，以还原真实 Apple CarPlay 与 iOS Liquid Glass 质感；清除 `shared/` 内遗留的 200ms 传感器轮询与每包音频 `ByteArray` 分配，统一改为事件回调（`ON_CHANGE` / `≤10Hz` 死区过滤）与 Rust/C++ NEON 0-GC 原生音频管线。
    - 彻底关闭 `common/` 原有 `SessionLogFile` 30MB 持续刷盘会话日志，日常日志仅驻留 `≤512 KB` 内存环形缓冲区，仅在行程驻车结账或用户手动导出诊断时原子落盘，保护车机 eMMC 闪存寿命。

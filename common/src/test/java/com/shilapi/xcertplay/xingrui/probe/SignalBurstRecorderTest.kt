@@ -62,6 +62,21 @@ class SignalBurstRecorderTest {
         assertEquals(2, filtered.size)
         assertTrue(filtered[0].contains("OPEN_AVM"))
         assertTrue(filtered[1].contains("mtkfastavm"))
+
+        val expanded = SignalBurstRecorder.filterLogcatLines(
+            sequenceOf(
+                "12-22 21:44:01.001 D/VehicleModules: onPropertyChange 557885032 -> 1",
+                "12-22 21:44:01.100 D/CarPropertyManager: setIntProperty 0x2140A654=3",
+                "12-22 21:44:01.200 D/property.service: dispatch event",
+                "12-22 21:44:01.300 D/DM_FUNC: DM_FUNC_STEERING_WHEEL_FEEL_SYNC_DRIVEMODE=1",
+                "12-22 21:44:01.400 I/AutoKeyServer: custom key triggered",
+                "12-22 21:44:01.500 I/KeyServer: handle seek next",
+                "12-22 21:44:01.600 D/MediaSession: active state=3",
+                "12-22 21:44:01.700 D/IrrelevantTag: drop me",
+            ),
+            maxLines = 20,
+        )
+        assertEquals(7, expanded.size)
     }
 
     @Test

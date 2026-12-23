@@ -13,7 +13,7 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * 25 款吉利星瑞 8 喇叭原生 Boom 音效预设（10 段参量 EQ 单位 dB）。
+ * FineTune 12 组 10 段参量 EQ 音效预设（单位 dB，与 xingrui_dsp.cpp 1:1 同构）。
  * 中心频点：32 / 64 / 125 / 250 / 500 / 1k / 2k / 4k / 8k / 16k Hz。
  */
 enum class BoomPreset(
@@ -24,34 +24,98 @@ enum class BoomPreset(
     val defaultStereoWidth: Float,
     val defaultBassBoostDb: Float,
 ) {
-    XINGRUI_BOOM(
-        nativeId = 0,
-        displayName = "空间环绕",
-        presetGainsDb = floatArrayOf(3.5f, 4.5f, 2.0f, -1.5f, 0.5f, 1.5f, 2.5f, 3.0f, 2.5f, 2.0f),
-        defaultGainLinear = 1.35f,
-        defaultStereoWidth = 1.25f,
-        defaultBassBoostDb = 4.5f,
-    ),
-    VOCAL_PODCAST(
-        nativeId = 1,
-        displayName = "清澈人声",
-        presetGainsDb = floatArrayOf(-3.0f, -2.0f, -1.0f, 0.5f, 2.0f, 3.5f, 3.5f, 2.0f, 0.5f, -1.0f),
-        defaultGainLinear = 1.25f,
-        defaultStereoWidth = 1.00f,
-        defaultBassBoostDb = 0.0f,
-    ),
-    DEEP_BASS(
-        nativeId = 2,
-        displayName = "澎湃低音",
-        presetGainsDb = floatArrayOf(5.5f, 6.0f, 3.5f, -1.0f, -0.5f, 0.5f, 1.5f, 2.0f, 2.0f, 1.5f),
-        defaultGainLinear = 1.40f,
-        defaultStereoWidth = 1.30f,
-        defaultBassBoostDb = 6.5f,
-    ),
     FLAT_BYPASS(
-        nativeId = 3,
+        nativeId = 0,
         displayName = "原车原声",
         presetGainsDb = floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
+        defaultGainLinear = 1.0f,
+        defaultStereoWidth = 1.0f,
+        defaultBassBoostDb = 0.0f,
+    ),
+    LOUDNESS(
+        nativeId = 1,
+        displayName = "等响饱满",
+        presetGainsDb = floatArrayOf(5f, 4f, 2f, 0f, -2f, -2f, 0f, 2f, 4f, 5f),
+        defaultGainLinear = 1.0f,
+        defaultStereoWidth = 1.0f,
+        defaultBassBoostDb = 0.0f,
+    ),
+    MOVIE(
+        nativeId = 2,
+        displayName = "影院环绕",
+        presetGainsDb = floatArrayOf(4f, 4f, 3f, -1f, -1f, 1f, 3f, 3f, 2f, 1f),
+        defaultGainLinear = 1.0f,
+        defaultStereoWidth = 1.22f,
+        defaultBassBoostDb = 0.0f,
+    ),
+    LATE_NIGHT(
+        nativeId = 3,
+        displayName = "深夜柔音",
+        presetGainsDb = floatArrayOf(-6f, -4f, -2f, 0f, 0f, 1f, 2f, 2f, 1f, 0f),
+        defaultGainLinear = 1.0f,
+        defaultStereoWidth = 1.0f,
+        defaultBassBoostDb = 0.0f,
+    ),
+    POP(
+        nativeId = 4,
+        displayName = "流行",
+        presetGainsDb = floatArrayOf(3f, 3f, 2f, 0f, -1f, 1f, 2f, 3f, 3f, 4f),
+        defaultGainLinear = 1.0f,
+        defaultStereoWidth = 1.0f,
+        defaultBassBoostDb = 0.0f,
+    ),
+    BASS_BOOST(
+        nativeId = 5,
+        displayName = "重低音",
+        presetGainsDb = floatArrayOf(6f, 6f, 5f, -1f, 0f, 0f, 0f, 0f, 0f, 0f),
+        defaultGainLinear = 1.0f,
+        defaultStereoWidth = 1.0f,
+        defaultBassBoostDb = 0.0f,
+    ),
+    ROCK(
+        nativeId = 6,
+        displayName = "摇滚",
+        presetGainsDb = floatArrayOf(4f, 3f, 2f, 0f, -1f, 0f, 2f, 3f, 2f, 1f),
+        defaultGainLinear = 1.0f,
+        defaultStereoWidth = 1.0f,
+        defaultBassBoostDb = 0.0f,
+    ),
+    ELECTRONIC(
+        nativeId = 7,
+        displayName = "电子",
+        presetGainsDb = floatArrayOf(7f, 6f, 4f, 0f, -2f, -2f, 1f, 3f, 4f, 3f),
+        defaultGainLinear = 1.0f,
+        defaultStereoWidth = 1.0f,
+        defaultBassBoostDb = 0.0f,
+    ),
+    RNB(
+        nativeId = 8,
+        displayName = "嘻哈 R&B",
+        presetGainsDb = floatArrayOf(4f, 4f, 3f, 1f, -1f, 0f, 2f, 3f, 3f, 2f),
+        defaultGainLinear = 1.0f,
+        defaultStereoWidth = 1.0f,
+        defaultBassBoostDb = 0.0f,
+    ),
+    ACOUSTIC(
+        nativeId = 9,
+        displayName = "古典原声",
+        presetGainsDb = floatArrayOf(0f, 1f, 2f, 2f, 1f, 0f, 1f, 2f, 2f, 1f),
+        defaultGainLinear = 1.0f,
+        defaultStereoWidth = 1.0f,
+        defaultBassBoostDb = 0.0f,
+    ),
+    VOCAL_CLARITY(
+        nativeId = 10,
+        displayName = "清澈人声",
+        presetGainsDb = floatArrayOf(-4f, -2f, -1f, -3f, 0f, 2f, 4f, 4f, 1f, 0f),
+        defaultGainLinear = 1.0f,
+        defaultStereoWidth = 1.0f,
+        defaultBassBoostDb = 0.0f,
+    ),
+    PODCAST(
+        nativeId = 11,
+        displayName = "听书播客",
+        presetGainsDb = floatArrayOf(-6f, -4f, -2f, -1f, 0f, 2f, 4f, 3f, 1f, 0f),
         defaultGainLinear = 1.0f,
         defaultStereoWidth = 1.0f,
         defaultBassBoostDb = 0.0f,
@@ -61,6 +125,12 @@ enum class BoomPreset(
     fun bandGainDb(bandIndex: Int): Float = presetGainsDb[bandIndex]
 
     fun copyBandGainsDb(): FloatArray = presetGainsDb.copyOf()
+
+    companion object {
+        val XINGRUI_BOOM: BoomPreset = MOVIE
+        val VOCAL_PODCAST: BoomPreset = VOCAL_CLARITY
+        val DEEP_BASS: BoomPreset = BASS_BOOST
+    }
 }
 
 data class BoomDspConfig(

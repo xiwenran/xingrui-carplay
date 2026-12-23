@@ -32,6 +32,8 @@ import com.shilapi.xcertplay.airplay.PairingStore
 import com.shilapi.xcertplay.iap2.message.Iap2HidMessages
 import com.shilapi.xcertplay.iap2.message.Iap2MediaRemoteCommand
 import com.shilapi.xcertplay.iap2.message.Iap2NowPlayingAccumulator
+import com.shilapi.xcertplay.iap2.message.Iap2NowPlayingState
+import com.shilapi.xcertplay.iap2.message.Iap2PlaybackStatus
 import com.shilapi.xcertplay.iap2.session.Iap2FileTransferReceiver
 import com.shilapi.xcertplay.iap2.session.Iap2Session
 import com.shilapi.xcertplay.iap2.wire.Iap2Frame
@@ -178,7 +180,17 @@ class CarPlayController(
         },
     )
     private val executor: ExecutorService = Executors.newSingleThreadExecutor()
-    private val touchExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val touchExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(
+            {
+                runCatching {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
+                }
+                runnable.run()
+            },
+            "carplay-touch",
+        ).apply { isDaemon = true }
+    }
     private val touchQueue = TouchCoalescingQueue()
     private val tunnelExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -223,6 +235,9 @@ class CarPlayController(
     private val wirelessActiveReported = AtomicBoolean(false)
     private val wirelessGeneration = AtomicInteger(0)
     private val nowPlaying = Iap2NowPlayingAccumulator()
+    @Volatile private var latestNowPlaying: Iap2NowPlayingState? = null
+    @Volatile var routeGuidanceListener: ((Iap2Frame) -> Unit)? = null
+    @Volatile var nowPlayingListener: ((Iap2NowPlayingState?) -> Unit)? = null
 
     private var permissionCloseable: Closeable? = null
     private var attachCloseable: Closeable? = null
@@ -251,6 +266,7 @@ class CarPlayController(
                     wirelessPerformanceLock.acquire()
                 }
             }
+            CarPlayMediaSessionBridge.setControlsAvailable(this@CarPlayController, true)
             val area = viewAreaIndex
             val token = viewAreaGeneration.get()
             if (area != airPlayConfig.main.initialViewArea) {
@@ -275,6 +291,9 @@ class CarPlayController(
                     activeSession = null
                     wirelessPerformanceLock.close()
                 }
+            }
+            if (activeSession == null && activeMediaRemoteSession == null) {
+                CarPlayMediaSessionBridge.setControlsAvailable(this@CarPlayController, false)
             }
             touchQueue.reset()
             debugLog("AirPlay session ended peer=${session.host}")
@@ -415,12 +434,48 @@ class CarPlayController(
         }
     }
 
+    fun nowPlayingState(): Iap2NowPlayingState? = latestNowPlaying
+
+    fun triggerSiri(): Boolean {
+        if (closed) return false
+        val session = activeSession ?: return false
+        return try {
+            touchExecutor.execute {
+                if (closed || activeSession !== session) return@execute
+                val ok = session.invokeSiri()
+                debugLog("CarPlay Siri trigger dispatched ok=$ok")
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun onIap2Incoming(frame: Iap2Frame) {
-        if (frame.messageId != NOW_PLAYING_UPDATE) return
-        try {
-            CarPlayMediaSessionBridge.publish(this, nowPlaying.update(frame))
-        } catch (error: RuntimeException) {
-            debugLog("Could not decode iAP2 NowPlayingUpdate", error)
+        when (frame.messageId) {
+            NOW_PLAYING_UPDATE -> {
+                try {
+                    val state = nowPlaying.update(frame)
+                    latestNowPlaying = state
+                    CarPlayMediaSessionBridge.publish(this, state)
+                    runCatching { nowPlayingListener?.invoke(state) }
+                } catch (error: RuntimeException) {
+                    debugLog("Could not decode iAP2 NowPlayingUpdate", error)
+                }
+            }
+            ROUTE_GUIDANCE_UPDATE,
+            ROUTE_GUIDANCE_MANEUVER_UPDATE,
+            ROUTE_GUIDANCE_LANE_UPDATE,
+            -> {
+                try {
+                    routeGuidanceListener?.invoke(frame)
+                } catch (error: RuntimeException) {
+                    debugLog(
+                        "Route guidance listener failed msg=0x${frame.messageId.toString(16)}",
+                        error,
+                    )
+                }
+            }
         }
     }
 
@@ -434,7 +489,9 @@ class CarPlayController(
         stopFileTransferReceiver(session)
         if (activeMediaRemoteSession !== session) return
         activeMediaRemoteSession = null
-        CarPlayMediaSessionBridge.setControlsAvailable(this, false)
+        if (activeSession == null) {
+            CarPlayMediaSessionBridge.setControlsAvailable(this, false)
+        }
     }
 
     private fun startFileTransferReceiver(session: Iap2Session) {
@@ -472,28 +529,55 @@ class CarPlayController(
         receivers.forEach { it.close() }
     }
 
-    private fun sendMediaRemoteCommand(command: Iap2MediaRemoteCommand): Boolean {
+    fun sendMediaRemoteCommand(command: Iap2MediaRemoteCommand): Boolean {
         if (closed) return false
-        val session = activeMediaRemoteSession ?: return false
-        if (session.isClosed) return false
+        val airPlay = activeSession
+        val iap2 = activeMediaRemoteSession?.takeIf { !it.isClosed }
+        if (airPlay == null && iap2 == null) return false
         return try {
             touchExecutor.execute {
-                if (closed || activeMediaRemoteSession !== session || session.isClosed) return@execute
-                try {
-                    session.send(Iap2HidMessages.mediaReport(command), MEDIA_REMOTE_SEND_TIMEOUT_MILLIS)
-                    // Consumer Control buttons are momentary: hold the press long enough for the
-                    // phone to register the 0→1 edge before releasing, otherwise it may debounce
-                    // the button as a glitch and never change track.
-                    Thread.sleep(HID_REPORT_HOLD_MILLIS)
-                    session.send(Iap2HidMessages.releaseMediaButtons(), MEDIA_REMOTE_SEND_TIMEOUT_MILLIS)
-                } catch (error: Exception) {
-                    debugLog("Could not send iAP2 media command $command", error)
+                if (closed) return@execute
+                val currentAirPlay = activeSession
+                val currentIap2 = activeMediaRemoteSession?.takeIf { !it.isClosed }
+                val shouldReinforcePlayViaIap2 = command == Iap2MediaRemoteCommand.PLAY &&
+                    latestNowPlaying?.status != Iap2PlaybackStatus.PLAYING
+
+                var sentOverAirPlay = false
+                if (currentAirPlay != null) {
+                    val hidIndex = airPlayMediaIndex(command)
+                    sentOverAirPlay = currentAirPlay.sendMedia(hidIndex)
+                    debugLog("Media command $command sent over AirPlay index=$hidIndex ok=$sentOverAirPlay")
+                }
+
+                if (currentIap2 != null && (!sentOverAirPlay || shouldReinforcePlayViaIap2)) {
+                    try {
+                        currentIap2.send(Iap2HidMessages.mediaReport(command), MEDIA_REMOTE_SEND_TIMEOUT_MILLIS)
+                        // Consumer Control buttons are momentary: hold the press long enough for the
+                        // phone to register the 0→1 edge before releasing, otherwise it may debounce
+                        // the button as a glitch and never change track.
+                        Thread.sleep(HID_REPORT_HOLD_MILLIS)
+                        currentIap2.send(Iap2HidMessages.releaseMediaButtons(), MEDIA_REMOTE_SEND_TIMEOUT_MILLIS)
+                        if (sentOverAirPlay && shouldReinforcePlayViaIap2) {
+                            debugLog("Media PLAY reinforced through iAP2 0x6802 wakeup pulse")
+                        } else {
+                            debugLog("Media command $command sent over iAP2 0x6802")
+                        }
+                    } catch (error: Exception) {
+                        debugLog("Could not send iAP2 media command $command", error)
+                    }
                 }
             }
             true
         } catch (_: Exception) {
             false
         }
+    }
+
+    private fun airPlayMediaIndex(command: Iap2MediaRemoteCommand): Int = when (command) {
+        Iap2MediaRemoteCommand.PLAY -> AIRPLAY_MEDIA_PLAY
+        Iap2MediaRemoteCommand.PAUSE -> AIRPLAY_MEDIA_PAUSE
+        Iap2MediaRemoteCommand.NEXT -> AIRPLAY_MEDIA_NEXT
+        Iap2MediaRemoteCommand.PREVIOUS -> AIRPLAY_MEDIA_PREVIOUS
     }
 
     /**
@@ -523,6 +607,10 @@ class CarPlayController(
         wirelessGeneration.incrementAndGet()
         permissionPollGeneration.incrementAndGet()
         activeMediaRemoteSession = null
+        latestNowPlaying = null
+        routeGuidanceListener = null
+        runCatching { nowPlayingListener?.invoke(null) }
+        nowPlayingListener = null
         CarPlayMediaSessionBridge.detach(appContext, this)
         touchQueue.reset()
         touchExecutor.shutdownNow()
@@ -1092,8 +1180,10 @@ class CarPlayController(
                 bringUpTimeoutMillis = CONTROL_BRING_UP_TIMEOUT_MILLIS,
                 locationProvider = null,
                 vehicleStatusProvider = null,
-                onReady = { activateMediaRemote(channel) },
-                onStopped = { deactivateMediaRemote(channel) },
+                // Bluetooth bootstrap is transient and closes on Wi-Fi handoff; media remote is
+                // activated only on the persistent wired or Wi-Fi tunnel iAP2 session.
+                onReady = {},
+                onStopped = {},
                 onIncoming = ::onIap2Incoming,
                 onProgress = ::debugLog,
             )
@@ -2111,6 +2201,13 @@ class CarPlayController(
 
     companion object {
         private const val NOW_PLAYING_UPDATE = 0x5001
+        private const val ROUTE_GUIDANCE_UPDATE = 0x5201
+        private const val ROUTE_GUIDANCE_MANEUVER_UPDATE = 0x5202
+        private const val ROUTE_GUIDANCE_LANE_UPDATE = 0x5204
+        private const val AIRPLAY_MEDIA_PLAY = 1
+        private const val AIRPLAY_MEDIA_PAUSE = 2
+        private const val AIRPLAY_MEDIA_NEXT = 4
+        private const val AIRPLAY_MEDIA_PREVIOUS = 5
         private const val MEDIA_REMOTE_SEND_TIMEOUT_MILLIS = 2_000L
         private const val HID_REPORT_HOLD_MILLIS = 50L
         private const val IAP2_IPHONE_UUID = "00000000-deca-fade-deca-deafdecacafe"

@@ -202,4 +202,57 @@ class AirPlayInfoPlistTest {
             .toSet()
         assertEquals(setOf(100, 101, 102), types)
     }
+
+    @Test
+    fun mainDisplayRemovesKnobHidAndKnobFeatureToEliminateAmapCornerArrows() {
+        val info = AirPlayInfoPlist.build(
+            AirPlayConfig(
+                deviceName = "xingrui",
+                deviceId = "02:00:00:00:00:02",
+                btMac = "02:00:00:00:00:02",
+                sourceVersion = "366.0",
+                main = AirPlayDisplayConfig(widthPixels = 1920, heightPixels = 968, primaryInputDevice = 0),
+            ),
+        )
+
+        val mainDisplay = (info["displays"] as List<*>).single() as Map<*, *>
+        assertEquals(0x08, mainDisplay["features"])
+        assertEquals(1, mainDisplay["primaryInputDevice"])
+
+        val hidUuids = (info["hidDevices"] as List<*>)
+            .map { (it as Map<*, *>)["uuid"] }
+        assertFalse(AirPlayHid.KNOB_HID_UID.toString(16) in hidUuids)
+        assertEquals(
+            listOf(
+                AirPlayHid.TOUCH_HID_UID.toString(16),
+                AirPlayHid.MEDIA_HID_UID.toString(16),
+                AirPlayHid.TELEPHONY_HID_UID.toString(16),
+            ),
+            hidUuids,
+        )
+    }
+
+    @Test
+    fun clusterDisplayExposesAltScreen111At30FpsWithDefaultInstrumentMapUrl() {
+        val info = AirPlayInfoPlist.build(
+            AirPlayConfig(
+                deviceName = "xingrui",
+                deviceId = "02:00:00:00:00:02",
+                btMac = "02:00:00:00:00:02",
+                sourceVersion = "366.0",
+                main = AirPlayDisplayConfig(widthPixels = 1920, heightPixels = 968),
+                cluster = AirPlayDisplayConfig(widthPixels = 1920, heightPixels = 720, fps = 60, primaryInputDevice = 0),
+            ),
+        )
+
+        val displays = (info["displays"] as List<*>).map { it as Map<*, *> }
+        assertEquals(2, displays.size)
+        val alt = displays[1]
+        assertEquals(111, alt["type"])
+        assertEquals(AirPlayInfoPlist.ALT_UUID, alt["uuid"])
+        assertEquals(30, alt["maxFPS"])
+        assertEquals("maps:/car/instrumentcluster/map", alt["initialURL"])
+        assertEquals(listOf("maps:/car/instrumentcluster/map"), info["uiContextNowOnDisplayURLs"])
+        assertEquals(emptyList<String>(), info["uiContextLastOnDisplayURLs"])
+    }
 }

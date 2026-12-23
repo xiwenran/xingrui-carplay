@@ -18,7 +18,7 @@
 namespace xingrui::dsp {
 
 constexpr int kEqBandCount = 10;
-constexpr int kPresetCount = 4;
+constexpr int kPresetCount = 12;
 constexpr int kBlockFrames = 64;
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kInvS16Scale = 1.0f / 32768.0f;
@@ -33,13 +33,23 @@ constexpr float kEqCenterFrequencies[kEqBandCount] = {
     1000.0f, 2000.0f, 4000.0f, 8000.0f, 16000.0f
 };
 
-// 4 built-in presets for Geely Xingrui 8-speaker cabin acoustics (in dB):
-// 0 = XINGRUI_BOOM, 1 = VOCAL_PODCAST, 2 = DEEP_BASS, 3 = FLAT_BYPASS
+// 12 FineTune 10-band parametric EQ presets (32/64/125/250/500/1k/2k/4k/8k/16k Hz, in dB):
+//  0 = FLAT_BYPASS, 1 = LOUDNESS, 2 = MOVIE, 3 = LATE_NIGHT,
+//  4 = POP, 5 = BASS_BOOST, 6 = ROCK, 7 = ELECTRONIC,
+//  8 = RNB, 9 = ACOUSTIC, 10 = VOCAL_CLARITY, 11 = PODCAST
 constexpr float kPresetBandGainsDb[kPresetCount][kEqBandCount] = {
-    {  3.5f,  4.5f,  2.0f, -1.5f,  0.5f,  1.5f,  2.5f,  3.0f,  2.5f,  2.0f },
-    { -3.0f, -2.0f, -1.0f,  0.5f,  2.0f,  3.5f,  3.5f,  2.0f,  0.5f, -1.0f },
-    {  5.5f,  6.0f,  3.5f, -1.0f, -0.5f,  0.5f,  1.5f,  2.0f,  2.0f,  1.5f },
-    {  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f }
+    {  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f }, // 0: FLAT_BYPASS
+    {  5.0f,  4.0f,  2.0f,  0.0f, -2.0f, -2.0f,  0.0f,  2.0f,  4.0f,  5.0f }, // 1: LOUDNESS
+    {  4.0f,  4.0f,  3.0f, -1.0f, -1.0f,  1.0f,  3.0f,  3.0f,  2.0f,  1.0f }, // 2: MOVIE
+    { -6.0f, -4.0f, -2.0f,  0.0f,  0.0f,  1.0f,  2.0f,  2.0f,  1.0f,  0.0f }, // 3: LATE_NIGHT
+    {  3.0f,  3.0f,  2.0f,  0.0f, -1.0f,  1.0f,  2.0f,  3.0f,  3.0f,  4.0f }, // 4: POP
+    {  6.0f,  6.0f,  5.0f, -1.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f }, // 5: BASS_BOOST
+    {  4.0f,  3.0f,  2.0f,  0.0f, -1.0f,  0.0f,  2.0f,  3.0f,  2.0f,  1.0f }, // 6: ROCK
+    {  7.0f,  6.0f,  4.0f,  0.0f, -2.0f, -2.0f,  1.0f,  3.0f,  4.0f,  3.0f }, // 7: ELECTRONIC
+    {  4.0f,  4.0f,  3.0f,  1.0f, -1.0f,  0.0f,  2.0f,  3.0f,  3.0f,  2.0f }, // 8: RNB
+    {  0.0f,  1.0f,  2.0f,  2.0f,  1.0f,  0.0f,  1.0f,  2.0f,  2.0f,  1.0f }, // 9: ACOUSTIC
+    { -4.0f, -2.0f, -1.0f, -3.0f,  0.0f,  2.0f,  4.0f,  4.0f,  1.0f,  0.0f }, // 10: VOCAL_CLARITY
+    { -6.0f, -4.0f, -2.0f, -1.0f,  0.0f,  2.0f,  4.0f,  3.0f,  1.0f,  0.0f }  // 11: PODCAST
 };
 
 inline float clampFloat(float v, float lo, float hi) noexcept {
@@ -221,9 +231,9 @@ inline BiquadCoeffs designSubBassBandpass(float sampleRate) noexcept {
 struct DspConfig {
     bool enabled = true;
     int presetId = 0;
-    float gainLinear = 1.35f;
-    float stereoWidth = 1.25f;
-    float bassBoostDb = 4.5f;
+    float gainLinear = 1.0f;
+    float stereoWidth = 1.0f;
+    float bassBoostDb = 0.0f;
     float customBandOffsetsDb[kEqBandCount] = {0};
 };
 

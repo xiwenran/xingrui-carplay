@@ -78,7 +78,7 @@ class ScreenStream(private val key: ByteArray) : Closeable {
 
     private fun run(sock: Socket) {
         // Receive and decrypt feed the decoder directly; a late frame is a visible stutter.
-        runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) }
+        runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY) }
         runCatching { sock.tcpNoDelay = true }
         runCatching { sock.receiveBufferSize = SOCKET_RCVBUF_BYTES }
         var failure: Throwable? = null
