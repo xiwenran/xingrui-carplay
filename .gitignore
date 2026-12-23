@@ -15,6 +15,9 @@ local.properties
 captures/
 
 # Local agent working notes
+.tmp/
+__pycache__/
+*.pyc
 agent_docs/
 research/
 .claude/

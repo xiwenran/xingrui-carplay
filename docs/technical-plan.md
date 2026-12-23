@@ -3,6 +3,16 @@
 > **硬件与系统基线**：亿咖通 E02 车机芯片 / 设备 `IHU623G` / Flyme Auto / Android 9 (API 28) / AOSP `platform` 系统公签（`android.uid.system`, `uid 1000`）
 > **配套文档**：功能与交互定义见 [`docs/product-plan.md`](product-plan.md)；分期里程碑与待采样清单见 [`docs/roadmap.md`](roadmap.md)；全车 5 套数据库原始 ID 字典见 [`docs/e02-database-catalog.md`](e02-database-catalog.md)。
 
+## `v0.3.0` 实盘落地架构基线（2026-12-23 实车探针校准与双审收口版）
+
+> 本节记录经 `v0.2` 实车探针校准与 `v0.3.0` 云端共签构建（提交 `dab022c`）落地的真实技术架构；下文保留初始设计脉络，凡与实车硬件结论冲突处（如 `CameraManager=0`、UI 光学策略、双屏触发与 OTA 结构）一律以本节为准。
+
+1. **双屏仪表边沿状态机（`ClusterMapPresentationController` + `DimClusterBridge`）**：锁定真实 `"DashboardMapDisplay"`（过滤中控桌面 3 个 `ActivityViewVirtualDisplay`），AirPlay 预协商 `SCREEN_TYPE_ALT=111` (`1920×720@30fps`) 并移除 `DISPLAY_FEATURE_KNOBS` 消除高德四角框；采用导航上升沿/下降沿触发 + `userDismissedDuringCurrentNav` 抑制 + 主线程 `Looper` 安全实例化 `Presentation`，`STRMODE <= 100ms` 零轮询归还原车仪表。
+2. **单消费者 `bdstar.render.engine` 盲区与外置 USB 录像（`SharedBdstarEvsPipeline`）**：实测 `CameraManager=0`，由进程内唯一 EGL14 OES 消费者绑定 `bdstar.render.engine` (`1920×800`) 零拷贝分发至低速转向盲区浮窗与外置 USB `MediaCodec` H.264 循环录像（内置 eMMC 零写入）；由 `XingruiCockpitCoordinator` 直推绑定策略在 `R` 档/原车 360 时自动释放让路，`STRMODE` 配 `55ms` 双保险释放编码器句柄。
+3. **亿咖通媒体中心语音桥（`FlymeMediaCenterBridge`）与 C++ `FineTune` 核**：纯手写 Binder 对接 `ecarx.xsf.MEDIA_CENTER_SERVICE`（`SOURCE_TYPE_ONLINE=6`、`isSupportVrCtrlPlayStatus=true` + 350ms 去重），配 AirPlay HID 与 `iAP2 0x6802` 50ms 脉冲双路唤醒 QQ 音乐；原生 `xingrui_dsp.cpp` 内置精确 `FineTune` 12×10 段均衡表；未完成全部 4 档着车标定的 `0x2140A595` 保持安全拒写锁。
+4. **左右滑动跟手度全链路提速**：开启 `view.requestUnbufferedDispatch(event)` 零缓冲直通并关闭左上角 1/8 单指边缘拦截；`CarPlayTouchMapper` 按 `pointerId` 固定归槽并提取紧邻历史点，`TouchCoalescingQueue` 采用 2 帧滑动测速窗口；触控与视频收解三线程提至 `THREAD_PRIORITY_URGENT_DISPLAY (-8)`，`eventSocket` 打 `IPTOS_DSCP_EF (0xB8)` Wi-Fi WMM 高优标记并复用预编译零分配 `bplist00` 模板；E02 MTK VDEC 设 `120` 帧率档位并将 `OUTPUT_WAIT_US` 收紧至 `1500us`。
+5. **自研 `:installer` 与成对 Recovery 整包 OTA 签名架构**：`:installer`（`com.xili.xingrui.installer`, `android.uid.system`, `targetSdk=28`）零肥胖依赖仅 `63.5 KB`；旧包卸载执行「白名单 + 非系统应用 flags」双硬锁，临时 WiFi ADB `5555` 禁 `persist.*` 且 `STRMODE` 30ms 成对复位；`installer/ota/build_ota_packages.py` 强验 AOSP `platform` 证书（SHA-1 `27196e...`），生成无 `NULL` 参数 SHA-1 PKCS#7 whole-file 尾部签名（`b406ffffc606`）与严格 32 字节无换行 `OS/md5.txt`，先写新包非空校验后再清旧 `DeviceManager.apk`。
+
 ---
 
 ## 一、全栈架构选型：「极薄 Android 系统胶水壳 ＋ Rust / C++ 原生零拷贝核」
