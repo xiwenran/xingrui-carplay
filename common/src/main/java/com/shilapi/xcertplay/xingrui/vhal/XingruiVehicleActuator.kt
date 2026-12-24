@@ -104,6 +104,7 @@ class XingruiVehicleActuator(
         val sportValue: Int,
         val smartValue: Int,
         val verifiedOnVehicle: Boolean = false,
+        val useAdaptDriveModeSelect: Boolean = false,
     ) {
         init {
             val all = setOf(ecoValue, comfortValue, sportValue, smartValue)
@@ -134,6 +135,20 @@ class XingruiVehicleActuator(
                 sportValue = 3,
                 smartValue = 4,
                 verifiedOnVehicle = false,
+                useAdaptDriveModeSelect = false,
+            )
+
+            /**
+             * 2026-12-24 实车探针 (185158/185534) 100% 标定确认的亿咖通官方可写驾驶模式通道：
+             * IDriveMode.DM_FUNC_DRIVE_MODE_SELECT (570491136 / 0x22010100)，严禁写未确认的 VHAL 0x2140A595。
+             */
+            val VERIFIED_E02_ADAPT = DriveModeCalibration(
+                ecoValue = ADAPT_DRIVE_MODE_ECO,
+                comfortValue = ADAPT_DRIVE_MODE_COMFORT,
+                sportValue = ADAPT_DRIVE_MODE_SPORT,
+                smartValue = ADAPT_DRIVE_MODE_SMART,
+                verifiedOnVehicle = true,
+                useAdaptDriveModeSelect = true,
             )
         }
     }
@@ -252,6 +267,52 @@ class XingruiVehicleActuator(
                 )
             } else {
                 ActuatorResult.Rejected(unverifiedReason)
+            }
+        }
+
+        if (calib.useAdaptDriveModeSelect) {
+            // 25 款星瑞实车 Vendor VHAL st 恒为 3，通过真实发动机转速 (0x2140A609: raw/4.0 RPM) 判断是否仅通 ACC 电未点火
+            val rpmSample = transport.readVhalIntWithStatus(VHAL_ENGINE_RPM_VENDOR, 0)?.first
+            if (rpmSample != null && rpmSample in 0..800) {
+                val unignitedMsg = "当前仅通电未启动发动机（转速 0 RPM），启动发动机后将自动切换"
+                if (!allowSettingsFallback) {
+                    return ActuatorResult.Failed("powertrain_offline_rpm=$rpmSample")
+                }
+                val launched = runCatching { transport.launchCarDriveModeSettingsFallback() }.getOrDefault(false)
+                return if (launched) {
+                    ActuatorResult.FallbackLaunched(reason = unignitedMsg, detail = "$unignitedMsg，已打开原车设置")
+                } else {
+                    ActuatorResult.Failed(unignitedMsg)
+                }
+            }
+
+            val throttle = checkAndMarkThrottle(
+                actionKey = "drive_mode",
+                cooldownMs = DRIVE_MODE_COOLDOWN_MS,
+                urgentReset = false,
+            )
+            if (throttle != null) return throttle
+
+            val attemptArea0 = transport.writeAdaptInt(ADAPT_DRIVE_MODE_SELECT, 0, rawValue)
+            val finalAttempt = if (attemptArea0.success) {
+                attemptArea0
+            } else {
+                transport.writeAdaptInt(ADAPT_DRIVE_MODE_SELECT, 1, rawValue)
+            }
+            if (finalAttempt.success) {
+                return ActuatorResult.Applied(finalAttempt.channelName, rawValue, "驾驶模式已切换为 $label")
+            }
+            if (!allowSettingsFallback) {
+                return ActuatorResult.Failed("驾驶模式后台恢复未成功: ${finalAttempt.detail}")
+            }
+            val launched = runCatching { transport.launchCarDriveModeSettingsFallback() }.getOrDefault(false)
+            return if (launched) {
+                ActuatorResult.FallbackLaunched(
+                    reason = finalAttempt.detail.ifBlank { "网关拒绝直写驾驶模式" },
+                    detail = "已拉起原车设置供手动切换「$label」",
+                )
+            } else {
+                ActuatorResult.Failed("驾驶模式写入失败且未找到原车设置入口: ${finalAttempt.detail}")
             }
         }
 
@@ -711,6 +772,14 @@ class XingruiVehicleActuator(
         const val VHAL_SUNROOF_TILT = 0x21030400
 
         // E02 AdaptAPI Function 十进制 ID（与 SignalRegistry / e02-database-catalog.md 100% 对齐）
+        val ADAPT_DRIVE_MODE_SELECT: Int =
+            SignalRegistry.byKey("drive_mode_select_e02")?.adaptApiId ?: 570491136
+        const val ADAPT_DRIVE_MODE_ECO = 570491137
+        const val ADAPT_DRIVE_MODE_COMFORT = 570491138
+        const val ADAPT_DRIVE_MODE_SPORT = 570491139
+        const val ADAPT_DRIVE_MODE_SMART = 570491201
+        const val VHAL_ENGINE_RPM_VENDOR = 0x2140A609
+
         const val ADAPT_HVAC_POWER = 354419984
         const val ADAPT_HVAC_AC = 354419976
         val ADAPT_HVAC_TEMP_SET: Int =

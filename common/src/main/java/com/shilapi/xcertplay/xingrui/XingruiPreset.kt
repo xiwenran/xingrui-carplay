@@ -27,7 +27,9 @@ object XingruiPreset {
     private const val KEY_EDGE_GESTURE_V1_APPLIED = "preset_edge_gesture_v1_applied"
     private const val KEY_EDGE_GESTURE_OFF_V3_APPLIED = "preset_edge_gesture_off_v3_applied"
     private const val KEY_LIQUID_LIGHT_V3_APPLIED = "preset_liquid_light_v3_applied"
+    private const val KEY_AUTO_START_BOOT_V4_APPLIED = "preset_auto_start_boot_v4_applied"
     private const val KEY_QUICK_CAPSULE_ENABLED = "quick_capsule_enabled"
+    private const val KEY_STEERING_STAR_KEY_360_ENABLED = "steering_star_key_360_enabled"
     private const val KEY_APPEARANCE_MODE = "appearance_mode"
     private const val MIN_MFI_FILE_BYTES = 64L
 
@@ -128,6 +130,11 @@ object XingruiPreset {
                 .putString(KEY_APPEARANCE_MODE, AppearanceMode.LIGHT.name)
                 .putBoolean(KEY_LIQUID_LIGHT_V3_APPLIED, true)
                 .apply()
+        }
+        if (!prefs.getBoolean(KEY_AUTO_START_BOOT_V4_APPLIED, false)) {
+            // 默认启动即自动进入 CarPlay 页面（若用户后续在退出弹窗勾选暂停自启，仅单次迁移不覆盖后续选择）
+            AirPlayPersistence.saveAutoStartOnBoot(context, true)
+            prefs.edit().putBoolean(KEY_AUTO_START_BOOT_V4_APPLIED, true).apply()
         }
         bindCachedInternalMfiIfPresent(context)
     }
@@ -305,6 +312,16 @@ object XingruiPreset {
     fun saveQuickCapsuleEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_QUICK_CAPSULE_ENABLED, enabled)
+            .apply()
+    }
+
+    fun loadSteeringStarKey360Enabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_STEERING_STAR_KEY_360_ENABLED, true)
+
+    fun saveSteeringStarKey360Enabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_STEERING_STAR_KEY_360_ENABLED, enabled)
             .apply()
     }
 }

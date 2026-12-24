@@ -36,13 +36,29 @@ object BdstarEvsSurfaceClient {
     const val INITIAL_RETRY_MS = 1_000L
     const val MAX_RETRY_MS = 12_000L
 
-    /** 实时 360 共享流视角模式（四宫格 / 单路前 / 后 / 左 / 右）。 */
-    enum class EvsCameraViewMode(val label: String, val shortLabel: String) {
-        QUAD_ALL("四路全景", "四路"),
-        FRONT("前视", "前"),
-        REAR("后视", "后"),
-        LEFT("左视", "左"),
-        RIGHT("右视", "右"),
+    /**
+     * 实时 360 共享流视角模式：
+     * - `BEV_FRONT / BEV_REAR / BEV_LEFT / BEV_RIGHT`：左 36% 全车身 2D 鸟瞰俯视拼接 + 右 62.5% 去畸变高清主视角；
+     * - `QUAD_ALL`：原始四宫格（后台 U 盘取证录像与四路同看）；
+     * - `FRONT / REAR / LEFT / RIGHT`：单路全画布（如 540x340dp 转向盲区画中画）。
+     */
+    enum class EvsCameraViewMode(
+        val label: String,
+        val shortLabel: String,
+        val bevMainFocusCode: Int = 0,
+    ) {
+        BEV_FRONT("全景+前视", "前视", bevMainFocusCode = 1),
+        BEV_REAR("全景+后视", "后视", bevMainFocusCode = 2),
+        BEV_LEFT("全景+左盲区", "左侧", bevMainFocusCode = 3),
+        BEV_RIGHT("全景+右盲区", "右侧", bevMainFocusCode = 4),
+        QUAD_ALL("四路原图", "四路", bevMainFocusCode = 0),
+        FRONT("前视", "前", bevMainFocusCode = 0),
+        REAR("后视", "后", bevMainFocusCode = 0),
+        LEFT("左视", "左", bevMainFocusCode = 0),
+        RIGHT("右视", "右", bevMainFocusCode = 0),
+        ;
+
+        val isBevSplitMode: Boolean get() = bevMainFocusCode in 1..4
     }
 
     /** 乘以 SurfaceTexture uTexMatrix 之前的原始归一化 UV 裁剪矩形 `[0, 1] x [0, 1]`。 */
@@ -90,15 +106,22 @@ object BdstarEvsSurfaceClient {
 
     /** 返回单个相机的精确源 UV 裁剪矩形。 */
     fun sourceRectFor(mode: EvsCameraViewMode): UvRect = when (mode) {
-        EvsCameraViewMode.FRONT -> SOURCE_FRONT
-        EvsCameraViewMode.REAR -> SOURCE_REAR
-        EvsCameraViewMode.LEFT -> SOURCE_LEFT
-        EvsCameraViewMode.RIGHT -> SOURCE_RIGHT
+        EvsCameraViewMode.FRONT, EvsCameraViewMode.BEV_FRONT -> SOURCE_FRONT
+        EvsCameraViewMode.REAR, EvsCameraViewMode.BEV_REAR -> SOURCE_REAR
+        EvsCameraViewMode.LEFT, EvsCameraViewMode.BEV_LEFT -> SOURCE_LEFT
+        EvsCameraViewMode.RIGHT, EvsCameraViewMode.BEV_RIGHT -> SOURCE_RIGHT
         EvsCameraViewMode.QUAD_ALL -> UvRect(0.0f, 0.0f, 1.0f, 1.0f)
     }
 
-    /** 按视角模式生成渲染瓦片列表：四宫格返回 4 块田字格，单视角返回全画布单块。 */
+    /** 按视角模式生成渲染瓦片列表：BEV 双栏合成模式由单张全屏画布交由 GPU 片元着色器一次性完成左鸟瞰+右主视渲染。 */
     fun tilesForMode(mode: EvsCameraViewMode): List<RenderTile> = when (mode) {
+        EvsCameraViewMode.BEV_FRONT,
+        EvsCameraViewMode.BEV_REAR,
+        EvsCameraViewMode.BEV_LEFT,
+        EvsCameraViewMode.BEV_RIGHT,
+        -> listOf(
+            RenderTile(mode, 0.0f, 0.0f, 1.0f, 1.0f, UvRect(0.0f, 0.0f, 1.0f, 1.0f)),
+        )
         EvsCameraViewMode.QUAD_ALL -> listOf(
             RenderTile(EvsCameraViewMode.FRONT, 0.0f, 0.0f, 0.5f, 0.5f, SOURCE_FRONT),
             RenderTile(EvsCameraViewMode.REAR, 0.5f, 0.0f, 1.0f, 0.5f, SOURCE_REAR),

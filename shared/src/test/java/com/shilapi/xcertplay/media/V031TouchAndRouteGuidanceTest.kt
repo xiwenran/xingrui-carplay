@@ -1,6 +1,10 @@
 package com.shilapi.xcertplay.transport
 
+import com.shilapi.xcertplay.airplay.AirPlayConfig
 import com.shilapi.xcertplay.airplay.AirPlayContact
+import com.shilapi.xcertplay.airplay.AirPlayDisplayConfig
+import com.shilapi.xcertplay.airplay.AirPlayDisplayControlFactory
+import com.shilapi.xcertplay.airplay.AirPlayInfoPlist
 import com.shilapi.xcertplay.iap2.message.Iap2ControlMessages
 import com.shilapi.xcertplay.iap2.message.Iap2Messages
 import com.shilapi.xcertplay.iap2.session.Iap2Session
@@ -185,6 +189,49 @@ class V031TouchAndRouteGuidanceTest {
         phone.join(3_000L)
         assertEquals(2, identAttempts)
         assertFalse(acceptedCfg.routeGuidanceDisplayEnabled)
+    }
+
+    @Test
+    fun airPlayInfoBeforeSetupBindsAltScreenClusterUrlAndDeclaresStream111() {
+        val cfg = AirPlayConfig(
+            deviceName = "xcertplay",
+            deviceId = "02:00:00:00:00:02",
+            btMac = "02:00:00:00:00:01",
+            sourceVersion = "950.7.1",
+            main = AirPlayDisplayConfig(widthPixels = 1920, heightPixels = 968, fps = 60),
+            cluster = AirPlayDisplayConfig(
+                widthPixels = 1920,
+                heightPixels = 720,
+                fps = 30,
+                primaryInputDevice = 0,
+                initialUrl = AirPlayInfoPlist.DEFAULT_CLUSTER_INITIAL_URL,
+            ),
+        )
+        val sentCommands = mutableListOf<Map<String, Any?>>()
+        val session = AirPlayDisplayControlFactory.create(
+            config = cfg,
+            send = { cmd -> sentCommands += cmd; true },
+            log = {},
+        )
+
+        val infoResp = session.info(
+            mapOf("altScreenURLs" to listOf("maps:/car/instrumentcluster", "maps:/car/instrumentcluster/map")),
+        )
+        val displays = infoResp["displays"] as? List<*>
+        assertNotNull(displays)
+        assertEquals(2, displays!!.size)
+        val altDisplay = displays[1] as Map<*, *>
+        assertEquals(111, altDisplay["type"])
+        assertEquals("maps:/car/instrumentcluster/map", altDisplay["initialURL"])
+
+        val accepted = session.negotiate(
+            listOf("viewAreas", "altScreen", "uiContext", "iAPChannel"),
+            eventPortAvailable = true,
+        )
+        assertTrue("altScreen" in accepted && "uiContext" in accepted)
+        session.screenReady(111)
+        session.flush()
+        assertTrue(sentCommands.any { it["type"] == "showUI" })
     }
 
     private fun u16Values(bytes: ByteArray): List<Int> =

@@ -177,6 +177,7 @@ class DvrGlVideoPlayerView(
         private var uDimLoc = -1
         private var uUndistortLoc = -1
         private var uFlipFrontLoc = -1
+        private var uRenderModeLoc = -1
 
         private var decodeTexture: SurfaceTexture? = null
         private var decodeSurface: Surface? = null
@@ -246,6 +247,7 @@ class DvrGlVideoPlayerView(
             uDimLoc = GLES20.glGetUniformLocation(programId, "uDim")
             uUndistortLoc = GLES20.glGetUniformLocation(programId, "uUndistort")
             uFlipFrontLoc = GLES20.glGetUniformLocation(programId, "uFlipFrontQuad")
+            uRenderModeLoc = GLES20.glGetUniformLocation(programId, "uRenderMode")
 
             val tex = IntArray(1)
             GLES20.glGenTextures(1, tex, 0)
@@ -366,6 +368,7 @@ class DvrGlVideoPlayerView(
             // 已录制 MP4 中的左上前视在录制期已完成翻转，此处 uFlipFrontQuad = 0 防二次翻转；仅对四路 DVR 片段应用鱼眼反畸变
             GLES20.glUniform1f(uFlipFrontLoc, 0.0f)
             GLES20.glUniform1f(uUndistortLoc, if (quadClip && fisheyeUndistort) 1.0f else 0.0f)
+            if (uRenderModeLoc >= 0) GLES20.glUniform1f(uRenderModeLoc, 0.0f)
 
             val mode = if (!quadClip) {
                 EvsCameraViewMode.QUAD_ALL
@@ -413,10 +416,10 @@ class DvrGlVideoPlayerView(
                 )
             }
             val uv = when (mode) {
-                EvsCameraViewMode.FRONT -> BdstarEvsSurfaceClient.UvRect(0.0f, 0.5f, 0.5f, 1.0f)
-                EvsCameraViewMode.REAR -> BdstarEvsSurfaceClient.UvRect(0.5f, 0.5f, 1.0f, 1.0f)
-                EvsCameraViewMode.LEFT -> BdstarEvsSurfaceClient.UvRect(0.0f, 0.0f, 0.5f, 0.5f)
-                EvsCameraViewMode.RIGHT -> BdstarEvsSurfaceClient.UvRect(0.5f, 0.0f, 1.0f, 0.5f)
+                EvsCameraViewMode.FRONT, EvsCameraViewMode.BEV_FRONT -> BdstarEvsSurfaceClient.UvRect(0.0f, 0.5f, 0.5f, 1.0f)
+                EvsCameraViewMode.REAR, EvsCameraViewMode.BEV_REAR -> BdstarEvsSurfaceClient.UvRect(0.5f, 0.5f, 1.0f, 1.0f)
+                EvsCameraViewMode.LEFT, EvsCameraViewMode.BEV_LEFT -> BdstarEvsSurfaceClient.UvRect(0.0f, 0.0f, 0.5f, 0.5f)
+                EvsCameraViewMode.RIGHT, EvsCameraViewMode.BEV_RIGHT -> BdstarEvsSurfaceClient.UvRect(0.5f, 0.0f, 1.0f, 0.5f)
                 EvsCameraViewMode.QUAD_ALL -> BdstarEvsSurfaceClient.UvRect(0.0f, 0.0f, 1.0f, 1.0f)
             }
             return listOf(BdstarEvsSurfaceClient.RenderTile(mode, 0f, 0f, 1f, 1f, uv))

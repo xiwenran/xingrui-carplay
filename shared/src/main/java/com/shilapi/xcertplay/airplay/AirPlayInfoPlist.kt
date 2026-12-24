@@ -285,8 +285,9 @@ internal object AirPlayDisplayControlFactory {
 
         @Synchronized fun info(request: Map<String, Any?>): Map<String, Any?> {
             altUrls = strings(request["altScreenURLs"])
-            if ("altScreen" in enabled.orEmpty()) {
-                val url = config.cluster?.initialUrl?.takeIf { it in altUrls } ?: altUrls.firstOrNull()
+            // 兼容 iOS 27 先发 /info 后发 SETUP 的握手顺序：当 enabled 尚未协商 (null) 或已含 altScreen 时即绑定最佳仪表 URL
+            if (config.cluster != null && (enabled == null || "altScreen" in enabled.orEmpty())) {
+                val url = config.cluster.initialUrl?.takeIf { it in altUrls } ?: altUrls.firstOrNull()
                 url?.let { select(AirPlayInfoPlist.ALT_UUID, it) }
             }
             val cluster = config.cluster?.let {

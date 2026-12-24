@@ -69,11 +69,19 @@ object SignalRegistry {
             unit = "°C",
         ),
         SignalSpec(
+            key = "drive_mode_select_e02",
+            label = "驾驶模式官方主控 (IDriveMode.DM_FUNC_DRIVE_MODE_SELECT 20261224实车破案)",
+            channel = Channel.ADAPT_API_FUNCTION,
+            adaptApiId = 570491136,
+            adaptApiAreas = listOf(0, 1),
+            valueRangeHint = "570491137=经济, 570491138=舒适, 570491139=运动, 570491201=智能",
+        ),
+        SignalSpec(
             key = "drive_mode_candidate",
-            label = "驾驶模式候选 (E02 Vendor VHAL)",
+            label = "驾驶模式候选 (E02 Vendor VHAL 只读对账)",
             channel = Channel.VHAL,
             vhalPropertyId = ObfuscatedVault.propDriveModeVendor,
-            valueRangeHint = "INT32 实车待核验档位枚举",
+            valueRangeHint = "INT32 只读对账，禁直写",
         ),
         SignalSpec(
             key = "battery_12v_voltage",

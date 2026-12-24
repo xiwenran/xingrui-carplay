@@ -376,6 +376,10 @@ object XingruiCockpitCoordinator {
     var latestSteeringSignal: SteeringSignal = SteeringSignal(angleDeg = 0f, timestampMs = 0L)
         private set
 
+    /** E02 实车 0x11600209 上报 st=3：一旦捕获到任何 >=0.5° 的真实方向盘转动即解锁 st=3 持续跟踪，静默死桩则保持静态标尺不误导。 */
+    @Volatile
+    private var steeringVendorSt3LiveConfirmed: Boolean = false
+
     private val steeringComposeState = androidx.compose.runtime.mutableStateOf(
         SteeringSignal(angleDeg = 0f, timestampMs = 0L),
     )
@@ -1017,6 +1021,15 @@ object XingruiCockpitCoordinator {
 
     // ==================== 360 零冲突切换与官方安全闸全屏唤起 ====================
 
+    fun closeOemFullscreen360IfOpenedByApp(context: Context): Boolean {
+        val actuator = synchronized(lock) { climateController?.internalActuator }
+        return BdstarAvmBridge.closeOemFullscreen360IfOpenedByApp(
+            context = context,
+            actuator = actuator,
+            urgentReset = true,
+        )
+    }
+
     fun requestOemFullscreen360(context: Context): BdstarAvmBridge.OemFullscreen360Result {
         val (actuator, speedKmh, speedKnown) = synchronized(lock) {
             val known = speedSignalObservedFlag || _uiState.value.isEmulatorDemo
@@ -1480,6 +1493,7 @@ object XingruiCockpitCoordinator {
                                     ADAPT_FUNC_DOOR_STATE,
                                     ADAPT_FUNC_DIPPED_BEAM,
                                     ADAPT_FUNC_FRONT_WIPER,
+                                    XingruiVehicleActuator.ADAPT_DRIVE_MODE_SELECT,
                                     XingruiVehicleActuator.ADAPT_HVAC_POWER,
                                     XingruiVehicleActuator.ADAPT_HVAC_FAN_SPEED,
                                     XingruiVehicleActuator.ADAPT_HVAC_TEMP_SET,
@@ -1694,6 +1708,14 @@ object XingruiCockpitCoordinator {
             ?: readZone(XingruiVehicleActuator.ADAPT_HVAC_AC, 0))?.let {
             handleAdaptFunctionChanged(XingruiVehicleActuator.ADAPT_HVAC_AC, 0, it)
         }
+        (readZone(XingruiVehicleActuator.ADAPT_DRIVE_MODE_SELECT, 0)
+            ?: readZone(XingruiVehicleActuator.ADAPT_DRIVE_MODE_SELECT, 1))?.let {
+            handleAdaptFunctionChanged(XingruiVehicleActuator.ADAPT_DRIVE_MODE_SELECT, 0, it)
+        }
+        (readZone(XingruiVehicleActuator.ADAPT_HVAC_RECIRC, XingruiVehicleActuator.ADAPT_AREA_HVAC_ALL)
+            ?: readZone(XingruiVehicleActuator.ADAPT_HVAC_RECIRC, 0))?.let {
+            handleAdaptFunctionChanged(XingruiVehicleActuator.ADAPT_HVAC_RECIRC, 0, it)
+        }
         readZone(XingruiVehicleActuator.ADAPT_SEAT_VENTILATION, XingruiVehicleActuator.ADAPT_AREA_SEAT_DRIVER)?.let {
             handleAdaptFunctionChanged(XingruiVehicleActuator.ADAPT_SEAT_VENTILATION, XingruiVehicleActuator.ADAPT_AREA_SEAT_DRIVER, it)
         }
@@ -1734,6 +1756,14 @@ object XingruiCockpitCoordinator {
     private fun handleAdaptFunctionChanged(funcId: Int, zone: Int, value: Int) {
         if (value == Int.MIN_VALUE) return
         when (funcId) {
+            XingruiVehicleActuator.ADAPT_DRIVE_MODE_SELECT -> {
+                val calib = climateController?.let {
+                    XingruiVehicleActuator.DriveModeCalibration.VERIFIED_E02_ADAPT
+                } ?: XingruiVehicleActuator.DriveModeCalibration.VERIFIED_E02_ADAPT
+                calib.modeForRawValue(value)?.let { observedMode ->
+                    climateController?.syncObservedDriveMode(observedMode)
+                }
+            }
             XingruiClimateController.ADAPT_SEAT_OCCUPANCY_PASSENGER -> {
                 climateController?.onPassengerOccupancyRawSignal(funcId, value)
             }
@@ -1853,9 +1883,17 @@ object XingruiCockpitCoordinator {
             propId == XingruiVehicleActuator.VHAL_HVAC_AC_ON ||
             propId == XingruiVehicleActuator.VHAL_HVAC_FAN_DIRECTION ||
             propId == XingruiVehicleActuator.VHAL_HVAC_RECIRC
-        // 严格按属性状态白名单放行（允许 0x21408006/0x2140A460..463/0x2140A379/0x2140A609 的吉利 st=3，拦截 0x11600703/0x11600307/0x11600304 假桩）
+        val isSteeringSt3Candidate = propId == VHAL_PERF_STEERING_ANGLE && sample.status == 3 && run {
+            val degVal = (sample.value as? Number)?.toFloat()
+            if (degVal != null && degVal.isFinite() && kotlin.math.abs(degVal) in 0.5f..540f) {
+                steeringVendorSt3LiveConfirmed = true
+            }
+            steeringVendorSt3LiveConfirmed
+        }
+        // 严格按属性状态白名单放行（允许 0x21408006/0x2140A460..463/0x2140A379/0x2140A609 及已确认活跃的 0x11600209 st=3，拦截假桩）
         if (!LiveVehicleSignalsSnapshot.isAcceptedPropertyStatus(propId, sample.status) &&
-            !(isHvacOrTurnCallback && sample.status == 0)
+            !(isHvacOrTurnCallback && sample.status == 0) &&
+            !isSteeringSt3Candidate
         ) {
             return
         }
@@ -2033,6 +2071,10 @@ object XingruiCockpitCoordinator {
                 val decodedRpm = LiveVehicleSignalsSnapshot.decodeEngineRpm(raw)?.roundToInt()
                 if (decodedRpm != null && decodedRpm > 0) {
                     latestEngineRpm = decodedRpm
+                    if (decodedRpm >= 450 && !strSleeping) {
+                        // 发动机已真实着车运转（怠速 >= 450 RPM）：若此前 ACC 通电期因 0 RPM 未恢复默认驾驶模式，此处单次幂等恢复
+                        runCatching { climateController?.onVehicleIgnitionOn() }
+                    }
                     synchronized(lock) { evaluateGuardAndPublishLocked(nowMs) }
                 }
             }

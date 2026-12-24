@@ -8,15 +8,19 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -38,12 +42,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.shilapi.xcertplay.host.R
 import com.shilapi.xcertplay.xingrui.LiquidBentoTile
 import com.shilapi.xcertplay.xingrui.LiquidGlassShell
 import com.shilapi.xcertplay.xingrui.LiquidSlidingSegmentTrack
@@ -58,9 +70,8 @@ import kotlin.math.abs
 
 /**
  * 1) iOS 27 原生规范无顶栏圆角转向盲区画中画（540×340dp）：
- *    - 彻底移除旧版白条顶栏与「右转向实时补盲 ▶ 0 km/h」工程文字；
- *    - 避开左侧 CarPlay Dock 栏安全区，采用无边框大圆角（28dp）GPU 鱼眼拉直画面；
- *    - 左上角仅叠一枚半透明磨砂微胶囊（转向绿标 + `左盲区 / 右盲区`），右上角轻巧展开与收起圆钮，支持左右轻划收起。
+ *    - 避开左侧 CarPlay Dock 栏安全区，采用无边框大圆角（28dp）GPU 侧视马路牙子扶正去铁皮画面；
+ *    - 左上角仅叠一枚半透明磨砂微胶囊（转向绿标 + `左盲区 / 右盲区`），右上角点击一键展开「左鸟瞰+右主视」全景 360。
  */
 @Composable
 fun XingruiBlindSpotPipOverlay(
@@ -75,7 +86,6 @@ fun XingruiBlindSpotPipOverlay(
     ProvideXingruiDensity {
         val isLeft = blindState.activeSide == TurnBlindSpotController.BlindSpotSide.LEFT
         val align = if (isLeft) Alignment.BottomStart else Alignment.BottomEnd
-        // 左侧严格避开 CarPlay 原生 Dock 栏（约 116dp）留出呼吸间距
         val startPad = if (isLeft) 132.dp else 20.dp
         val endPad = if (isLeft) 20.dp else 24.dp
         val labelText = if (isLeft) "◀ 左盲区" else "右盲区 ▶"
@@ -128,7 +138,6 @@ fun XingruiBlindSpotPipOverlay(
                     onRequestOemFullscreen360 = onExpandLive360,
                 )
 
-                // 左上角：极简 iOS 27 烟熏磨砂状态微胶囊
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopStart)
@@ -155,7 +164,6 @@ fun XingruiBlindSpotPipOverlay(
                     )
                 }
 
-                // 右上角：轻巧半透明四路展开与收起圆钮
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
@@ -173,7 +181,7 @@ fun XingruiBlindSpotPipOverlay(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = "四路",
+                            text = "全景 360",
                             color = Color.White,
                             fontSize = 17.sp,
                             fontWeight = FontWeight.Medium,
@@ -203,10 +211,13 @@ fun XingruiBlindSpotPipOverlay(
 }
 
 /**
- * 2) CarPlay 同屏快捷唤出的自研 iOS 27 液态玻璃 360 实时环视浮层：
- *    - 点击快捷车控「360」或盲区画中画即可直接在 CarPlay 同屏弹出，无需跳出 CarPlay；
- *    - 支持秒切 `四路同屏 / 前视 / 后视 / 左盲区 / 右盲区`、`[鱼眼矫正 | 原始广角]` 以及一键 `[原厂 3D]` 零冲突切换；
- *    - 挂 R 档时自动关闭并让路给原厂倒车影像。
+ * 2) CarPlay 同屏「左 36% 2D 全车身俯视鸟瞰拼接 ＋ 右 62.5% 去畸变高清主视角」360 实时环视浮层：
+ *    - 单消费者零拷贝 GPU 直出：左侧实时合成星瑞全车四周 360° 地面鸟瞰，右侧展示当前选中的去畸变平直主画面；
+ *    - 三重便捷切换：
+ *      ① 直接点左侧小车四周（车头 / 车尾 / 左车身 / 右车身）任意位置秒切对应高清视角；
+ *      ② 顶栏 5 档大胶囊轨 `[前视 | 后视 | 左侧 | 右侧 | 四路]` 一键切；
+ *      ③ 在右侧主画面上左右轻划循环切换方位；
+ *    - 点击 `[原厂 3D]` 自动挂载系统级 `◀ 返回 CarPlay 360` 悬浮胶囊，点 1 下即切回对比。
  */
 @Composable
 fun XingruiLiveAvmModal(
@@ -216,38 +227,58 @@ fun XingruiLiveAvmModal(
     isStrSleeping: Boolean,
     oemAvmConflictActive: Boolean,
     mayAttachEvsStream: Boolean,
+    preferredBlindSide: TurnBlindSpotController.BlindSpotSide = TurnBlindSpotController.BlindSpotSide.NONE,
+    steeringSignalProvider: () -> SteeringSignal = { SteeringSignal(0f, 0L) },
     onSwitchToOem360: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     ProvideXingruiDensity {
         val tokens = remember(darkMode) { XingruiDesignTokens.forMode(darkMode) }
-        var selectedMode by remember { mutableStateOf(EvsCameraViewMode.QUAD_ALL) }
+        var selectedMode by remember { mutableStateOf(EvsCameraViewMode.BEV_FRONT) }
         var undistort by remember { mutableStateOf(SharedBdstarEvsPipeline.fisheyeUndistortEnabled) }
         var interactionNonce by remember { mutableLongStateOf(0L) }
 
+        // 每次新打开时，若左/右转向灯激活则自动聚焦对应侧盲区，否则默认全景+前视
+        LaunchedEffect(visible) {
+            if (visible) {
+                selectedMode = when (preferredBlindSide) {
+                    TurnBlindSpotController.BlindSpotSide.LEFT -> EvsCameraViewMode.BEV_LEFT
+                    TurnBlindSpotController.BlindSpotSide.RIGHT -> EvsCameraViewMode.BEV_RIGHT
+                    else -> EvsCameraViewMode.BEV_FRONT
+                }
+            }
+        }
+
         val modes = remember {
             listOf(
-                EvsCameraViewMode.QUAD_ALL to "四路同屏",
-                EvsCameraViewMode.FRONT to "前视",
-                EvsCameraViewMode.REAR to "后视",
-                EvsCameraViewMode.LEFT to "左盲区",
-                EvsCameraViewMode.RIGHT to "右盲区",
+                EvsCameraViewMode.BEV_FRONT to "前视",
+                EvsCameraViewMode.BEV_REAR to "后视",
+                EvsCameraViewMode.BEV_LEFT to "左侧",
+                EvsCameraViewMode.BEV_RIGHT to "右侧",
+                EvsCameraViewMode.QUAD_ALL to "四路",
             )
         }
         val selectedIdx = modes.indexOfFirst { it.first == selectedMode }.coerceAtLeast(0)
 
-        // 挂 R 档或原厂 360 激活时自动让路关闭
+        val cycleOrder = remember {
+            listOf(
+                EvsCameraViewMode.BEV_FRONT,
+                EvsCameraViewMode.BEV_RIGHT,
+                EvsCameraViewMode.BEV_REAR,
+                EvsCameraViewMode.BEV_LEFT,
+            )
+        }
+
         LaunchedEffect(visible, oemAvmConflictActive) {
             if (visible && oemAvmConflictActive) {
                 onDismiss()
             }
         }
 
-        // 无操作 25 秒自动收起防长期遮挡
         LaunchedEffect(visible, interactionNonce) {
             if (visible) {
-                delay(25_000L)
+                delay(30_000L)
                 onDismiss()
             }
         }
@@ -281,8 +312,8 @@ fun XingruiLiveAvmModal(
                     isPopover = true,
                     cornerRadius = 38.dp,
                     modifier = Modifier
-                        .width(1260.dp)
-                        .height(736.dp)
+                        .width(1284.dp)
+                        .height(752.dp)
                         .pointerInput(Unit) {
                             awaitPointerEventScope {
                                 while (true) {
@@ -300,10 +331,10 @@ fun XingruiLiveAvmModal(
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(24.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                            .padding(22.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        // 顶栏：5 视角滑动胶囊轨 + [鱼眼矫正] + [原厂 3D]
+                        // 顶栏：5 档视角胶囊轨 + [畸变矫正] + [原厂 3D] + [✕]
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -316,7 +347,7 @@ fun XingruiLiveAvmModal(
                                 tokens = tokens,
                                 trackHeight = 56.dp,
                                 trackPadding = 5.dp,
-                                modifier = Modifier.width(660.dp),
+                                modifier = Modifier.width(640.dp),
                             ) { idx, isSelected ->
                                 Text(
                                     text = modes[idx].second,
@@ -349,7 +380,7 @@ fun XingruiLiveAvmModal(
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         Text(
-                                            text = if (undistort) "鱼眼矫正" else "原始广角",
+                                            text = if (undistort) "畸变矫正" else "原始广角",
                                             color = fg,
                                             fontSize = 20.sp,
                                             fontWeight = FontWeight.Medium,
@@ -396,23 +427,64 @@ fun XingruiLiveAvmModal(
                             }
                         }
 
-                        // 视频主画面（零拷贝复用单消费者 SharedBdstarEvsPipeline）
-                        BdstarEvsComposeView(
+                        // 主视频舞台（单一 SurfaceView 零拷贝同时绘制左 36% 2D 鸟瞰 + 右 62.5% 高清主视角）
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .weight(1f),
-                            viewMode = selectedMode,
-                            onViewModeChange = { selectedMode = it },
-                            isAvnOffPaused = isAvnOffPaused,
-                            isStrShutdown = isStrSleeping,
-                            isOemAvmActive = oemAvmConflictActive,
-                            mayAttach = mayAttachEvsStream,
-                            showControlsOverlay = false,
-                            onRequestOemFullscreen360 = {
-                                onDismiss()
-                                onSwitchToOem360()
-                            },
-                        )
+                        ) {
+                            BdstarEvsComposeView(
+                                modifier = Modifier.fillMaxSize(),
+                                viewMode = selectedMode,
+                                onViewModeChange = { selectedMode = it },
+                                isAvnOffPaused = isAvnOffPaused,
+                                isStrShutdown = isStrSleeping,
+                                isOemAvmActive = oemAvmConflictActive,
+                                mayAttach = mayAttachEvsStream,
+                                showControlsOverlay = false,
+                                onRequestOemFullscreen360 = {
+                                    onDismiss()
+                                    onSwitchToOem360()
+                                },
+                            )
+
+                            // BEV 双栏交互与俯视星瑞车模层（与 GLSL 分栏 0.36 / 0.375 像素级 1:1 对齐）
+                            if (selectedMode.isBevSplitMode) {
+                                Row(modifier = Modifier.fillMaxSize()) {
+                                    // 左 36%：2D 俯视鸟瞰真车 + 扇形视野高亮 + 前后随动轨迹带 + 点击任意车周方位秒切主视角
+                                    BevTopDownInteractiveOverlay(
+                                        selectedMode = selectedMode,
+                                        steeringSignalProvider = steeringSignalProvider,
+                                        onSelectSector = { target -> selectedMode = target },
+                                        modifier = Modifier
+                                            .fillMaxHeight()
+                                            .weight(0.36f),
+                                    )
+
+                                    // 中间 1.5% 分隔带
+                                    Spacer(
+                                        modifier = Modifier
+                                            .fillMaxHeight()
+                                            .weight(0.015f),
+                                    )
+
+                                    // 右 62.5%：高清主视角 + 前进/倒车引导线与侧向平行贴边线 + 左右滑动顺滑切视角
+                                    BevRightMainInteractiveOverlay(
+                                        selectedMode = selectedMode,
+                                        undistort = undistort,
+                                        steeringSignalProvider = steeringSignalProvider,
+                                        onSwipeStep = { delta ->
+                                            val curIdx = cycleOrder.indexOf(selectedMode).coerceAtLeast(0)
+                                            val nextIdx = (curIdx + delta + cycleOrder.size) % cycleOrder.size
+                                            selectedMode = cycleOrder[nextIdx]
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxHeight()
+                                            .weight(0.625f),
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -421,9 +493,306 @@ fun XingruiLiveAvmModal(
 }
 
 /**
- * 3) 挂 P 档驻车（熄火推门前窗口）5 秒自动消失的「本次行程油耗 ＋ 地库四向留证扫码」轻胶囊提醒：
- *    - 基于实测 0x2140A569 (1% 精确油量) 与 NightOwlTripEngine 单次行驶 >= 2 km 触发；
- *    - 右侧带 `[扫码存车位]` 胶囊，一键打开包含刚抓拍的 P 档四向周边留证照的手机快传二维码。
+ * 左侧 36% 2D 全车身俯视鸟瞰图顶层 25 款吉利星瑞珍珠白真车俯视图、视野光锥与四向快切热区：
+ * - 点击车头、车尾、左车身、右车身任意处即刻切换右侧高清主视角；
+ * - 四周同时配有高对比轻巧方位胶囊按钮（`前 / 后 / 左 / 右`），盲点零思考秒切。
+ */
+@Composable
+private fun BevTopDownInteractiveOverlay(
+    selectedMode: EvsCameraViewMode,
+    steeringSignalProvider: () -> SteeringSignal,
+    onSelectSector: (EvsCameraViewMode) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    val ny = (offset.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    onSelectSector(FisheyeUndistortShader.hitTestBevSector(nx, ny))
+                }
+            },
+    ) {
+        // 1) 当前选中视角的柔和扇形视野高亮光锥
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            val cx = w * 0.5f
+            val cy = h * 0.5f
+            val highlightColor = Color(0xFF30D158)
+            val sweepStart = when (selectedMode) {
+                EvsCameraViewMode.BEV_FRONT -> 225f
+                EvsCameraViewMode.BEV_RIGHT -> 315f
+                EvsCameraViewMode.BEV_REAR -> 45f
+                EvsCameraViewMode.BEV_LEFT -> 135f
+                else -> 225f
+            }
+            val arcRadius = maxOf(w, h) * 0.48f
+            drawArc(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        highlightColor.copy(alpha = 0.25f),
+                        highlightColor.copy(alpha = 0.03f),
+                    ),
+                    center = Offset(cx, cy),
+                    radius = arcRadius,
+                ),
+                startAngle = sweepStart,
+                sweepAngle = 90f,
+                useCenter = true,
+                topLeft = Offset(cx - arcRadius, cy - arcRadius),
+                size = Size(arcRadius * 2f, arcRadius * 2f),
+            )
+        }
+
+        // 1.5) 前视 / 后视模式下在俯视真车车头或车尾同步延伸阿克曼轨迹带
+        if (selectedMode == EvsCameraViewMode.BEV_FRONT || selectedMode == EvsCameraViewMode.BEV_REAR) {
+            BevTopDownTrajectoryGuideOverlay(
+                isForward = selectedMode == EvsCameraViewMode.BEV_FRONT,
+                signalProvider = steeringSignalProvider,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        // 2) 2025 款吉利星瑞珍珠白正射俯视真车图层（静态 GPU 纹理合成，0 视频帧拷贝）
+        Image(
+            painter = painterResource(id = R.drawable.img_xingrui_white_topdown),
+            contentDescription = "25款吉利星瑞白色俯视图",
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .align(Alignment.Center)
+                .fillMaxHeight(0.51f),
+        )
+
+        // 四周快切方位徽标（点徽标或点地面均可立即切换）
+        BevDirectionBadge(
+            label = "前",
+            selected = selectedMode == EvsCameraViewMode.BEV_FRONT,
+            onClick = { onSelectSector(EvsCameraViewMode.BEV_FRONT) },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 12.dp),
+        )
+        BevDirectionBadge(
+            label = "后",
+            selected = selectedMode == EvsCameraViewMode.BEV_REAR,
+            onClick = { onSelectSector(EvsCameraViewMode.BEV_REAR) },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 12.dp),
+        )
+        BevDirectionBadge(
+            label = "左",
+            selected = selectedMode == EvsCameraViewMode.BEV_LEFT,
+            onClick = { onSelectSector(EvsCameraViewMode.BEV_LEFT) },
+            modifier = Modifier
+                .align(Alignment.CenterStart)
+                .padding(start = 10.dp),
+        )
+        BevDirectionBadge(
+            label = "右",
+            selected = selectedMode == EvsCameraViewMode.BEV_RIGHT,
+            onClick = { onSelectSector(EvsCameraViewMode.BEV_RIGHT) },
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .padding(end = 10.dp),
+        )
+    }
+}
+
+@Composable
+private fun BevDirectionBadge(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val bg = if (selected) Color(0xE630D158) else Color(0xA61C1C1E)
+    val borderCol = if (selected) Color(0xCCFFFFFF) else Color(0x40FFFFFF)
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(bg)
+            .border(1.dp, borderCol, RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 15.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = Color.White,
+            fontSize = 17.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun BevRightMainInteractiveOverlay(
+    selectedMode: EvsCameraViewMode,
+    undistort: Boolean,
+    steeringSignalProvider: () -> SteeringSignal,
+    onSwipeStep: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val viewTitle = when (selectedMode) {
+        EvsCameraViewMode.BEV_FRONT -> "正前广角主视"
+        EvsCameraViewMode.BEV_REAR -> "车尾倒车广角"
+        EvsCameraViewMode.BEV_LEFT -> "左侧路沿盲区"
+        EvsCameraViewMode.BEV_RIGHT -> "右侧路沿盲区"
+        else -> selectedMode.label
+    }
+    val isSideMode = selectedMode == EvsCameraViewMode.BEV_LEFT || selectedMode == EvsCameraViewMode.BEV_RIGHT
+    val isFrontOrRearMode = selectedMode == EvsCameraViewMode.BEV_FRONT || selectedMode == EvsCameraViewMode.BEV_REAR
+    val liveSignal = steeringSignalProvider()
+    val hasDynamicSteering = undistort && isFrontOrRearMode &&
+        AckermannTrajectoryCalculator.validateSignal(
+            signal = liveSignal,
+            nowMs = System.currentTimeMillis(),
+            maxSignalAgeMs = AckermannTrajectoryCalculator.LIVE_AVM_SIGNAL_AGE_MS,
+        ) == null
+    val subTag = when {
+        !undistort -> "原始广角"
+        isSideMode -> "车身平行拉直"
+        isFrontOrRearMode && hasDynamicSteering -> {
+            val degInt = kotlin.math.round(abs(liveSignal.angleDeg)).toInt()
+            when {
+                degInt < 2 -> "随动引导 · 直行"
+                liveSignal.angleDeg > 0f -> "随动引导 · 左 ${degInt}°"
+                else -> "随动引导 · 右 ${degInt}°"
+            }
+        }
+        selectedMode == EvsCameraViewMode.BEV_FRONT -> "前进距离引导线"
+        selectedMode == EvsCameraViewMode.BEV_REAR -> "倒车距离引导线"
+        else -> "抑眩去雾增透"
+    }
+    val isSideClearanceView = undistort && isSideMode
+    val showTrajectoryGuide = undistort && isFrontOrRearMode
+
+    Box(
+        modifier = modifier
+            .pointerInput(selectedMode) {
+                var dragSum = 0f
+                detectHorizontalDragGestures(
+                    onDragStart = { dragSum = 0f },
+                    onHorizontalDrag = { change, dragAmount ->
+                        change.consume()
+                        dragSum += dragAmount
+                        if (dragSum <= -78f) {
+                            dragSum = 0f
+                            onSwipeStep(+1)
+                        } else if (dragSum >= 78f) {
+                            dragSum = 0f
+                            onSwipeStep(-1)
+                        }
+                    },
+                )
+            },
+    ) {
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(14.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(Color(0xA61C1C1E))
+                .border(0.8.dp, Color(0x38FFFFFF), RoundedCornerShape(999.dp))
+                .padding(horizontal = 16.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(9.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF30D158)),
+            )
+            Text(
+                text = "$viewTitle · $subTag",
+                color = Color.White,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+        }
+
+        if (showTrajectoryGuide) {
+            AvmMainTrajectoryGuideOverlay(
+                isForward = selectedMode == EvsCameraViewMode.BEV_FRONT,
+                signalProvider = steeringSignalProvider,
+                modifier = Modifier.fillMaxSize(),
+            )
+
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(14.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0x9E14161A))
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("0.5m", color = Color(0xFFFF6961), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text("1.0m", color = Color(0xFFFFB340), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text("2.0m", color = Color(0xFF32D74B), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        if (isSideClearanceView) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val guideY = size.height * 0.785f
+                val padX = 32.dp.toPx()
+                drawLine(
+                    color = Color(0xBE30D158),
+                    start = Offset(padX, guideY),
+                    end = Offset((size.width - padX).coerceAtLeast(padX + 10f), guideY),
+                    strokeWidth = 2.6.dp.toPx(),
+                    cap = StrokeCap.Round,
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(18.dp.toPx(), 13.dp.toPx()), 0f),
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 30.dp, bottom = 140.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xAD14161A))
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = "30cm 平行贴边线",
+                    color = Color(0xF082F5A0),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                )
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(14.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(Color(0x8C1C1C1E))
+                .padding(horizontal = 14.dp, vertical = 6.dp),
+        ) {
+            Text(
+                text = "点左侧车周或左右划切视角",
+                color = Color(0xDDFFFFFF),
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Normal,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+/**
+ * 3) 挂 P 档驻车（熄火推门前窗口）5 秒自动消失的「本次行程油耗 ＋ 地库四向留证扫码」轻胶囊提醒。
  */
 @Composable
 fun XingruiParkSummaryToast(

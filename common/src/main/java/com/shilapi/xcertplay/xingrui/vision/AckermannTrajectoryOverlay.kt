@@ -101,6 +101,8 @@ object AckermannTrajectoryCalculator {
     const val BRAKE_BUFFER_CM = 15
 
     const val MAX_SIGNAL_AGE_MS = 300L
+    /** 360 实时环视浮层保活窗口（高于 VhalDeadbandFilter 1500ms 心跳周期，防止打方向盘停手扶稳时轨迹闪烁）。 */
+    const val LIVE_AVM_SIGNAL_AGE_MS = 2_500L
     const val MAX_FUTURE_DRIFT_MS = 1_000L
     const val MAX_STEERING_ANGLE_DEG = 540f
     const val STRAIGHT_DEADBAND_DEG = 1.0f
@@ -113,7 +115,11 @@ object AckermannTrajectoryCalculator {
     /**
      * 校验转角信号有效性；返回 null 表示有效，非 null 为触发熔断的原因。
      */
-    fun validateSignal(signal: SteeringSignal, nowMs: Long): String? {
+    fun validateSignal(
+        signal: SteeringSignal,
+        nowMs: Long,
+        maxSignalAgeMs: Long = MAX_SIGNAL_AGE_MS,
+    ): String? {
         if (!signal.angleDeg.isFinite()) {
             return "转角信号非有限数值"
         }
@@ -124,8 +130,8 @@ object AckermannTrajectoryCalculator {
             return "转角时间戳缺失"
         }
         val ageMs = nowMs - signal.timestampMs
-        if (ageMs > MAX_SIGNAL_AGE_MS) {
-            return "转角信号超时（${ageMs}ms > ${MAX_SIGNAL_AGE_MS}ms）"
+        if (ageMs > maxSignalAgeMs) {
+            return "转角信号超时（${ageMs}ms > ${maxSignalAgeMs}ms）"
         }
         if (ageMs < -MAX_FUTURE_DRIFT_MS) {
             return "转角时间戳异常超前"
@@ -149,10 +155,11 @@ object AckermannTrajectoryCalculator {
         signal: SteeringSignal,
         nowMs: Long,
         segments: Int = TRACE_SEGMENTS,
+        maxSignalAgeMs: Long = MAX_SIGNAL_AGE_MS,
     ): TrajectoryGeometry {
         val innerHalfM = (BODY_WIDTH_MM / 1000f) * 0.5f
         val outerHalfM = (OUTER_CORRIDOR_WIDTH_MM / 1000f) * 0.5f
-        val failsafeReason = validateSignal(signal, nowMs)
+        val failsafeReason = validateSignal(signal, nowMs, maxSignalAgeMs)
         val clampedSegments = segments.coerceAtLeast(4)
 
         if (failsafeReason != null) {
@@ -296,6 +303,53 @@ object AckermannTrajectoryCalculator {
         val yPx = bottomY - (bottomY - horizonY) * (depthNorm * (1.28f - 0.28f * depthNorm))
         return Offset(xPx, yPx)
     }
+
+    /**
+     * 将地面米制轨迹点透视投影到 360 弹窗右栏高清去畸变前视/后视画布：
+     * - 前视 (`isForward = true`) 与后视镜像 (`isForward = false`) 下屏幕左均为本车左侧 (`xMeters < 0` -> `xPx < center`)；
+     * - 贴合 6.2° Cylindrical-Panini 去畸变后的路面地平线高度，确保 0.5m / 1.0m / 2.0m 严丝合缝铺在真实地面上。
+     */
+    fun projectToLiveAvmPane(
+        point: GroundPoint,
+        paneWidth: Float,
+        paneHeight: Float,
+        isForward: Boolean,
+    ): Offset {
+        val clampedY = point.yMeters.coerceIn(0f, MAX_TRACE_METERS)
+        val depthNorm = clampedY / MAX_TRACE_METERS
+        val perspectiveScale = 1f / (1f + clampedY * (if (isForward) 0.48f else 0.45f))
+        val halfSpanPx = paneWidth * (if (isForward) 0.30f else 0.315f)
+        val xPx = paneWidth * 0.5f + point.xMeters * halfSpanPx * perspectiveScale
+        val bottomY = paneHeight * 0.945f
+        val horizonY = paneHeight * (if (isForward) 0.465f else 0.480f)
+        val yPx = bottomY - (bottomY - horizonY) * (depthNorm * (1.30f - 0.30f * depthNorm))
+        return Offset(xPx, yPx)
+    }
+
+    /**
+     * 将地面米制轨迹点正射投影到 360 弹窗左栏 2D 俯视鸟瞰面板：
+     * - `isForward = true` 时从冰晶白星瑞车头向上延伸；`isForward = false` 时从车尾向下延伸。
+     */
+    fun projectToBevTopDownPane(
+        point: GroundPoint,
+        paneWidth: Float,
+        paneHeight: Float,
+        isForward: Boolean,
+    ): Offset {
+        val cx = paneWidth * 0.5f
+        val cy = paneHeight * 0.5f
+        val bumperOffsetPx = paneHeight * 0.232f
+        val pxPerMeterX = (paneWidth * FisheyeUndistortShader.BEV_CAR_HALF_WIDTH) / ((BODY_WIDTH_MM / 1000f) * 0.5f)
+        val pxPerMeterY = paneHeight * 0.102f
+        val xPx = cx + point.xMeters * pxPerMeterX * 0.92f
+        val clampedY = point.yMeters.coerceIn(0f, 2.35f)
+        val yPx = if (isForward) {
+            (cy - bumperOffsetPx - clampedY * pxPerMeterY).coerceAtLeast(8f)
+        } else {
+            (cy + bumperOffsetPx + clampedY * pxPerMeterY).coerceAtMost(paneHeight - 8f)
+        }
+        return Offset(xPx, yPx)
+    }
 }
 
 private val TrajectoryInnerColor = Color(0xE634C759)
@@ -423,6 +477,211 @@ fun AckermannTrajectoryOverlay(
                             )
                         }
                     }
+                }
+            },
+    )
+}
+
+/**
+ * 360 弹窗右栏高清去畸变「前视前进 / 后视倒车」引导轨迹层：
+ * - 动态态（收到实时方向盘转角信号）：绘制半透明引导光毯 + 红/橙/绿三段式阿克曼随动弯线 + 外扩 15cm 安全包络虚线；
+ * - 静态标尺态（未打方向或转角信号静默）：平滑显示等车宽三段式距离标尺框（0.5m 红 / 1.0m 橙 / 2.0m 绿），绝不绘制假弯线。
+ */
+@Composable
+fun AvmMainTrajectoryGuideOverlay(
+    isForward: Boolean,
+    signalProvider: () -> SteeringSignal,
+    nowMsProvider: () -> Long = { System.currentTimeMillis() },
+    modifier: Modifier = Modifier,
+) {
+    Spacer(
+        modifier = modifier
+            .fillMaxSize()
+            .drawWithCache {
+                val carpetPath = Path()
+                val outerLeftPath = Path()
+                val outerRightPath = Path()
+                val outerStroke = Stroke(
+                    width = 3.2f,
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round,
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(16f, 12f), 0f),
+                )
+
+                onDrawBehind {
+                    val geometry = AckermannTrajectoryCalculator.compute(
+                        signal = signalProvider(),
+                        nowMs = nowMsProvider(),
+                        maxSignalAgeMs = AckermannTrajectoryCalculator.LIVE_AVM_SIGNAL_AGE_MS,
+                    )
+                    val isDynamic = geometry.mode == TrajectoryMode.DYNAMIC_ACKERMANN
+                    val leftPts = geometry.innerLeft
+                    val rightPts = geometry.innerRight
+
+                    if (leftPts.size >= 2 && rightPts.size == leftPts.size) {
+                        // 1) 极淡 7% 半透明路面引导光毯（不遮挡路面井盖与车轮阴影）
+                        carpetPath.reset()
+                        leftPts.forEachIndexed { idx, pt ->
+                            val p = AckermannTrajectoryCalculator.projectToLiveAvmPane(pt, size.width, size.height, isForward)
+                            if (idx == 0) carpetPath.moveTo(p.x, p.y) else carpetPath.lineTo(p.x, p.y)
+                        }
+                        for (idx in rightPts.indices.reversed()) {
+                            val p = AckermannTrajectoryCalculator.projectToLiveAvmPane(rightPts[idx], size.width, size.height, isForward)
+                            carpetPath.lineTo(p.x, p.y)
+                        }
+                        carpetPath.close()
+                        drawPath(
+                            path = carpetPath,
+                            color = if (isForward) Color(0x1430D158) else Color(0x14FF9F0A),
+                        )
+
+                        // 2) 外扩 +15cm 后视镜/翼子板外摆安全虚线（动态转向时高亮提醒外摆余量）
+                        if (isDynamic) {
+                            outerLeftPath.reset()
+                            outerRightPath.reset()
+                            geometry.outerLeft.forEachIndexed { idx, pt ->
+                                val p = AckermannTrajectoryCalculator.projectToLiveAvmPane(pt, size.width, size.height, isForward)
+                                if (idx == 0) outerLeftPath.moveTo(p.x, p.y) else outerLeftPath.lineTo(p.x, p.y)
+                            }
+                            geometry.outerRight.forEachIndexed { idx, pt ->
+                                val p = AckermannTrajectoryCalculator.projectToLiveAvmPane(pt, size.width, size.height, isForward)
+                                if (idx == 0) outerRightPath.moveTo(p.x, p.y) else outerRightPath.lineTo(p.x, p.y)
+                            }
+                            val outerCol = Color(0x88FF9F0A)
+                            drawPath(outerLeftPath, color = outerCol, style = outerStroke)
+                            drawPath(outerRightPath, color = outerCol, style = outerStroke)
+                        }
+
+                        // 3) 分段三色（0..0.65m 红 / 0.65..1.15m 橙 / 1.15..2.6m 绿）精细轨迹轨线
+                        val redLimitM = (AckermannTrajectoryCalculator.NOMINAL_RED_CM + AckermannTrajectoryCalculator.BRAKE_BUFFER_CM) / 100f
+                        val orangeLimitM = (AckermannTrajectoryCalculator.NOMINAL_ORANGE_CM + AckermannTrajectoryCalculator.BRAKE_BUFFER_CM) / 100f
+                        val strokeW = if (isDynamic) 5.2f else 4.2f
+                        for (i in 0 until leftPts.size - 1) {
+                            val midY = (leftPts[i].yMeters + leftPts[i + 1].yMeters) * 0.5f
+                            val segCol = when {
+                                midY <= redLimitM -> BandRedColor
+                                midY <= orangeLimitM -> BandOrangeColor
+                                else -> BandGreenColor
+                            }.let { base -> if (isDynamic) base else base.copy(alpha = 0.78f) }
+
+                            val l0 = AckermannTrajectoryCalculator.projectToLiveAvmPane(leftPts[i], size.width, size.height, isForward)
+                            val l1 = AckermannTrajectoryCalculator.projectToLiveAvmPane(leftPts[i + 1], size.width, size.height, isForward)
+                            val r0 = AckermannTrajectoryCalculator.projectToLiveAvmPane(rightPts[i], size.width, size.height, isForward)
+                            val r1 = AckermannTrajectoryCalculator.projectToLiveAvmPane(rightPts[i + 1], size.width, size.height, isForward)
+                            drawLine(color = segCol, start = l0, end = l1, strokeWidth = strokeW, cap = StrokeCap.Round)
+                            drawLine(color = segCol, start = r0, end = r1, strokeWidth = strokeW, cap = StrokeCap.Round)
+                        }
+
+                        // 4) 0.5m / 1.0m / 2.0m 梯格距离横档刻度线（中间留空通透视野，不糊满整块路面）
+                        geometry.distanceMarkers.forEach { marker ->
+                            val lineColor = when (marker.band) {
+                                DistanceBand.RED_STOP -> BandRedColor
+                                DistanceBand.ORANGE_BRAKE -> BandOrangeColor
+                                DistanceBand.GREEN_SAFE -> BandGreenColor
+                            }.let { base -> if (isDynamic) base else base.copy(alpha = 0.80f) }
+
+                            val yM = marker.band.bufferedCm / 100f
+                            val idxNear = ((yM / AckermannTrajectoryCalculator.MAX_TRACE_METERS) * (leftPts.size - 1))
+                                .toInt()
+                                .coerceIn(0, leftPts.size - 1)
+                            val pL = AckermannTrajectoryCalculator.projectToLiveAvmPane(leftPts[idxNear], size.width, size.height, isForward)
+                            val pR = AckermannTrajectoryCalculator.projectToLiveAvmPane(rightPts[idxNear], size.width, size.height, isForward)
+                            val spanX = pR.x - pL.x
+                            val spanY = pR.y - pL.y
+                            val rungW = if (marker.band == DistanceBand.RED_STOP) 4.8f else 3.8f
+                            if (marker.band == DistanceBand.RED_STOP) {
+                                // 0.5m 红线横贯连接提醒立停边界
+                                drawLine(color = lineColor, start = pL, end = pR, strokeWidth = rungW, cap = StrokeCap.Round)
+                            } else {
+                                // 1.0m / 2.0m 采用原厂精致双侧内折刻度耳（各占 26% 宽度，保持路面中央通透）
+                                drawLine(
+                                    color = lineColor,
+                                    start = pL,
+                                    end = Offset(pL.x + spanX * 0.26f, pL.y + spanY * 0.26f),
+                                    strokeWidth = rungW,
+                                    cap = StrokeCap.Round,
+                                )
+                                drawLine(
+                                    color = lineColor,
+                                    start = Offset(pR.x - spanX * 0.26f, pR.y - spanY * 0.26f),
+                                    end = pR,
+                                    strokeWidth = rungW,
+                                    cap = StrokeCap.Round,
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+    )
+}
+
+/**
+ * 360 弹窗左栏 2D 俯视鸟瞰冰晶白星瑞真车前/后同步延伸轨迹带（与右栏主视角方向盘转角 1:1 实时联动）。
+ */
+@Composable
+fun BevTopDownTrajectoryGuideOverlay(
+    isForward: Boolean,
+    signalProvider: () -> SteeringSignal,
+    nowMsProvider: () -> Long = { System.currentTimeMillis() },
+    modifier: Modifier = Modifier,
+) {
+    Spacer(
+        modifier = modifier
+            .fillMaxSize()
+            .drawWithCache {
+                val ribbonPath = Path()
+                val leftTrackPath = Path()
+                val rightTrackPath = Path()
+                val trackStroke = Stroke(width = 3.4f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                val staticStroke = Stroke(
+                    width = 2.8f,
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round,
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f),
+                )
+
+                onDrawBehind {
+                    val geometry = AckermannTrajectoryCalculator.compute(
+                        signal = signalProvider(),
+                        nowMs = nowMsProvider(),
+                        segments = 16,
+                        maxSignalAgeMs = AckermannTrajectoryCalculator.LIVE_AVM_SIGNAL_AGE_MS,
+                    )
+                    val isDynamic = geometry.mode == TrajectoryMode.DYNAMIC_ACKERMANN
+                    val leftPts = geometry.innerLeft
+                    val rightPts = geometry.innerRight
+                    if (leftPts.size < 2 || rightPts.size != leftPts.size) return@onDrawBehind
+
+                    ribbonPath.reset()
+                    leftTrackPath.reset()
+                    rightTrackPath.reset()
+                    leftPts.forEachIndexed { idx, pt ->
+                        val p = AckermannTrajectoryCalculator.projectToBevTopDownPane(pt, size.width, size.height, isForward)
+                        if (idx == 0) {
+                            ribbonPath.moveTo(p.x, p.y)
+                            leftTrackPath.moveTo(p.x, p.y)
+                        } else {
+                            ribbonPath.lineTo(p.x, p.y)
+                            leftTrackPath.lineTo(p.x, p.y)
+                        }
+                    }
+                    rightPts.forEachIndexed { idx, pt ->
+                        val p = AckermannTrajectoryCalculator.projectToBevTopDownPane(pt, size.width, size.height, isForward)
+                        if (idx == 0) rightTrackPath.moveTo(p.x, p.y) else rightTrackPath.lineTo(p.x, p.y)
+                    }
+                    for (idx in rightPts.indices.reversed()) {
+                        val p = AckermannTrajectoryCalculator.projectToBevTopDownPane(rightPts[idx], size.width, size.height, isForward)
+                        ribbonPath.lineTo(p.x, p.y)
+                    }
+                    ribbonPath.close()
+
+                    val accent = if (isForward) Color(0xFF30D158) else Color(0xFFFF9F0A)
+                    drawPath(ribbonPath, color = accent.copy(alpha = 0.11f))
+                    val st = if (isDynamic) trackStroke else staticStroke
+                    val lineAlpha = if (isDynamic) 0.86f else 0.58f
+                    drawPath(leftTrackPath, color = accent.copy(alpha = lineAlpha), style = st)
+                    drawPath(rightTrackPath, color = accent.copy(alpha = lineAlpha), style = st)
                 }
             },
     )

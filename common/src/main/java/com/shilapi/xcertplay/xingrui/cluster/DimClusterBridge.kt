@@ -335,10 +335,20 @@ class DimClusterBridge(
     class EcarxDimReflectionAdapter(
         private val appContext: Context,
     ) : DimReflectionAdapter {
+        private data class PendingDimSwitch(
+            val appType: Int,
+            val packageName: String,
+            val className: String,
+            val enabled: Boolean,
+        )
+
+        private val adapterLock = Any()
         private val dimInstance: Any?
-        private val naviInteraction: Any?
-        private val mediaInteraction: Any?
-        private val dimMenuInteraction: Any?
+        @Volatile private var cachedNaviInteraction: Any? = null
+        @Volatile private var cachedMediaInteraction: Any? = null
+        @Volatile private var cachedDimMenuInteraction: Any? = null
+        @Volatile private var pendingTbtOnConnect: ClusterTbtState? = null
+        @Volatile private var pendingSwitchOnConnect: PendingDimSwitch? = null
         private var lastPushedTbt: ClusterTbtState? = null
         private var lastSwitchClassName: String = appContext.javaClass.name
 
@@ -350,20 +360,134 @@ class DimClusterBridge(
                 runCatching { Log.i(TAG, "DimInteraction unavailable: ${LogSanitizer.sanitize(err.message)}") }
             }.getOrNull()
             dimInstance = created
-            created?.let { ensureConnected(it) }
-            naviInteraction = created?.let { invokeNoArg(it, listOf("getNaviInteraction", "getINaviInteraction")) }
-            mediaInteraction = created?.let { invokeNoArg(it, listOf("getMediaInteraction", "getIMediaInteraction")) }
-            dimMenuInteraction = created?.let { invokeNoArg(it, listOf("getDimMenuInteraction", "getIDimMenuInteraction")) }
+            if (created != null) {
+                registerConnectWatcherAndConnect(created)
+                refreshInteractionsLocked(created)
+            }
         }
 
+        /**
+         * 只要车机成功加载 DimInteraction.create(Context) 实例即视为具备仪表桥硬件能力：
+         * 解决冷启动第 0ms 底层 Binder 尚未异步连上时 getNaviInteraction() 暂返 null 导致 AirPlay 漏声明 type=111 副屏的顽疾。
+         */
         override val isAvailable: Boolean
-            get() = dimInstance != null && (naviInteraction != null || mediaInteraction != null || dimMenuInteraction != null)
+            get() = dimInstance != null
+
+        private fun resolveNaviInteraction(): Any? {
+            cachedNaviInteraction?.let { return it }
+            val dim = dimInstance ?: return null
+            return synchronized(adapterLock) {
+                cachedNaviInteraction ?: run {
+                    ensureConnected(dim)
+                    refreshInteractionsLocked(dim)
+                    cachedNaviInteraction
+                }
+            }
+        }
+
+        private fun resolveMediaInteraction(): Any? {
+            cachedMediaInteraction?.let { return it }
+            val dim = dimInstance ?: return null
+            return synchronized(adapterLock) {
+                cachedMediaInteraction ?: run {
+                    ensureConnected(dim)
+                    refreshInteractionsLocked(dim)
+                    cachedMediaInteraction
+                }
+            }
+        }
+
+        private fun resolveDimMenuInteraction(): Any? {
+            cachedDimMenuInteraction?.let { return it }
+            val dim = dimInstance ?: return null
+            return synchronized(adapterLock) {
+                cachedDimMenuInteraction ?: run {
+                    ensureConnected(dim)
+                    refreshInteractionsLocked(dim)
+                    cachedDimMenuInteraction
+                }
+            }
+        }
+
+        private fun refreshInteractionsLocked(dim: Any) {
+            if (cachedNaviInteraction == null) {
+                cachedNaviInteraction = invokeNoArg(dim, listOf("getNaviInteraction", "getINaviInteraction"))
+            }
+            if (cachedMediaInteraction == null) {
+                cachedMediaInteraction = invokeNoArg(dim, listOf("getMediaInteraction", "getIMediaInteraction"))
+            }
+            if (cachedDimMenuInteraction == null) {
+                cachedDimMenuInteraction = invokeNoArg(dim, listOf("getDimMenuInteraction", "getIDimMenuInteraction"))
+            }
+        }
+
+        private fun registerConnectWatcherAndConnect(dim: Any) {
+            runCatching {
+                val watcherIface = Class.forName(ObfuscatedVault.ecarxWatcherClass)
+                val proxy = Proxy.newProxyInstance(
+                    watcherIface.classLoader,
+                    arrayOf(watcherIface),
+                ) { inst, method, args ->
+                    when (method.name) {
+                        "equals" -> inst === args?.firstOrNull()
+                        "hashCode" -> System.identityHashCode(inst)
+                        "toString" -> "XingruiDimConnectWatcher"
+                        "onConnected" -> {
+                            synchronized(adapterLock) {
+                                refreshInteractionsLocked(dim)
+                            }
+                            replayPendingAfterConnect()
+                            Unit
+                        }
+                        "onDisConnected", "onDisconnected" -> {
+                            synchronized(adapterLock) {
+                                cachedNaviInteraction = null
+                                cachedMediaInteraction = null
+                                cachedDimMenuInteraction = null
+                            }
+                            Unit
+                        }
+                        else -> Unit
+                    }
+                }
+                val regOnDim = dim.javaClass.methods.firstOrNull {
+                    it.name == "registerConnectWatcher" && it.parameterCount == 1
+                }
+                if (regOnDim != null) {
+                    regOnDim.invoke(dim, proxy)
+                } else {
+                    val vm = findField(dim.javaClass, "mVehicleManager")?.get(dim)
+                    vm?.javaClass?.methods?.firstOrNull {
+                        it.name == "registerConnectWatcher" && it.parameterCount == 1
+                    }?.invoke(vm, proxy)
+                }
+            }
+            ensureConnected(dim)
+        }
+
+        private fun replayPendingAfterConnect() {
+            val tbt = pendingTbtOnConnect
+            if (tbt != null && resolveNaviInteraction() != null) {
+                pendingTbtOnConnect = null
+                pushTbtState(tbt, incrementalAllowed = false)
+            }
+            val sw = pendingSwitchOnConnect
+            if (sw != null) {
+                pendingSwitchOnConnect = null
+                setPresentationToDimSwitch(sw.appType, sw.packageName, sw.className, sw.enabled)
+            }
+        }
 
         override fun pushWaitingNavigationPlaceholder(): Boolean =
             pushTbtState(waitingPlaceholderState(), incrementalAllowed = false)
 
         override fun pushTbtState(state: ClusterTbtState, incrementalAllowed: Boolean): Boolean {
-            val navi = naviInteraction ?: return false
+            val navi = resolveNaviInteraction()
+            if (navi == null) {
+                pendingTbtOnConnect = state
+                return false
+            }
+            pendingTbtOnConnect = null
             return runCatching {
                 val prev = lastPushedTbt
                 if (incrementalAllowed && prev != null && prev.active) {
@@ -426,24 +550,52 @@ class DimClusterBridge(
         ): Boolean {
             val dim = dimInstance ?: return false
             lastSwitchClassName = className
-            return runCatching {
-                val method = dim.javaClass.getMethod(
-                    "setPresentationToDimSwitch",
-                    Int::class.javaPrimitiveType,
-                    String::class.java,
-                    String::class.java,
-                    Boolean::class.javaPrimitiveType,
-                )
-                method.invoke(dim, appType, packageName, className, enabled)
-                if (enabled) {
-                    reassertPowerProjectionSource()
+            ensureConnected(dim)
+            val targets = listOfNotNull(dim, resolveNaviInteraction(), resolveDimMenuInteraction())
+            for (target in targets) {
+                val invoked = runCatching {
+                    val exact = runCatching {
+                        target.javaClass.getMethod(
+                            "setPresentationToDimSwitch",
+                            Int::class.javaPrimitiveType,
+                            String::class.java,
+                            String::class.java,
+                            Boolean::class.javaPrimitiveType,
+                        )
+                    }.getOrNull() ?: target.javaClass.methods.firstOrNull {
+                        it.name == "setPresentationToDimSwitch" && it.parameterCount == 4
+                    }
+                    if (exact != null) {
+                        exact.invoke(target, appType, packageName, className, enabled)
+                        true
+                    } else {
+                        false
+                    }
+                }.getOrDefault(false)
+                if (invoked) {
+                    pendingSwitchOnConnect = if (enabled && resolveNaviInteraction() == null) {
+                        PendingDimSwitch(appType, packageName, className, true)
+                    } else {
+                        null
+                    }
+                    if (enabled) {
+                        reassertPowerProjectionSource()
+                    }
+                    runCatching {
+                        Log.i(TAG, "setPresentationToDimSwitch ok appType=$appType enabled=$enabled")
+                    }
+                    return true
                 }
-                true
-            }.getOrDefault(false)
+            }
+            if (enabled) {
+                pendingSwitchOnConnect = PendingDimSwitch(appType, packageName, className, true)
+            }
+            return false
         }
 
         override fun notifyTurnByTurnStopped(): Boolean {
-            val navi = naviInteraction ?: return false
+            pendingTbtOnConnect = null
+            val navi = resolveNaviInteraction() ?: return false
             lastPushedTbt = null
             return runCatching {
                 val stopped = invokeNoArgBoolean(navi, "notifyTurnByTurnStopped")
@@ -453,7 +605,7 @@ class DimClusterBridge(
         }
 
         override fun pushMediaPlayback(media: ClusterDimMediaInfo): Boolean {
-            val mediaApi = mediaInteraction ?: return false
+            val mediaApi = resolveMediaInteraction() ?: return false
             return runCatching {
                 val playbackIf = Class.forName(MEDIA_PLAYBACK_INFO_INTERFACE)
                 val proxy = buildMediaPlaybackProxy(media, playbackIf)
@@ -490,7 +642,7 @@ class DimClusterBridge(
                 drivingDirection = DIRECTION_NORTH,
             )
             if (pushTbtState(tbtState, incrementalAllowed = true)) return true
-            val navi = naviInteraction ?: return false
+            val navi = resolveNaviInteraction() ?: return false
             return runCatching {
                 val roadUpdated = invokeBestMethod(
                     navi,
@@ -505,7 +657,7 @@ class DimClusterBridge(
             telemetry: ClusterDigitalTelemetry,
             formattedLine: String,
         ): Boolean {
-            val target = dimMenuInteraction ?: naviInteraction ?: return false
+            val target = resolveDimMenuInteraction() ?: resolveNaviInteraction() ?: return false
             return runCatching {
                 invokeBestMethod(
                     target,
@@ -522,7 +674,7 @@ class DimClusterBridge(
                 anyOk = true
             }
             if (clearMediaPlayback()) anyOk = true
-            dimMenuInteraction?.let { menu ->
+            resolveDimMenuInteraction()?.let { menu ->
                 if (invokeBestMethod(menu, listOf("resetDimMenu", "switchNaviMode"), arrayOf(0))) {
                     anyOk = true
                 }
@@ -553,7 +705,7 @@ class DimClusterBridge(
         }
 
         private fun reassertPowerProjectionSource() {
-            val navi = naviInteraction ?: return
+            val navi = resolveNaviInteraction() ?: return
             runCatching {
                 val powerOp = findField(navi.javaClass, "mPowerOperation")?.get(navi) ?: return
                 val method = powerOp.javaClass.getMethod(

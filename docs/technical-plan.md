@@ -3,9 +3,11 @@
 > **硬件与系统基线**：亿咖通 E02 车机芯片 / 设备 `IHU623G` / Flyme Auto / Android 9 (API 28) / AOSP `platform` 系统公签（`android.uid.system`, `uid 1000`）
 > **配套文档**：功能与交互定义见 [`docs/product-plan.md`](product-plan.md)；分期里程碑与待采样清单见 [`docs/roadmap.md`](roadmap.md)；全车 5 套数据库原始 ID 字典见 [`docs/e02-database-catalog.md`](e02-database-catalog.md)。
 
-## `v0.3.1` 实盘落地架构基线（2026-12-23 iOS 27 实车校准与分层重构版）
+## `v0.3.2` 实盘落地架构基线（2026-12-24 实车路测校准版）
 
-> 本节记录经 `17:51` 无截断实车探针校准与方案审查收口后的真实技术架构；下文保留初始设计脉络，凡与实车硬件结论或已裁剪伪需求冲突处（如右侧常驻分屏已移除、四窗/天窗/静音除雾与仪表油水温电压推送暂不实现）一律以本节为准。
+> 本节记录经 `20261224_185158 / 185534` 探针与实车四路录像校准后的真实架构；凡与早期设想或已裁剪伪需求冲突处一律以本节为准。
+
+0. **4 档默认驾驶模式官方枚举解锁、仪表异步重连、单指 `0ms` 跟手与「左 2D 鸟瞰 ＋ 右去畸变」360 合成（`v0.3.2` 新增）**：① 基于实车快照解锁 `IDriveMode.DM_FUNC_DRIVE_MODE_SELECT (570491136)` 四档白名单（经济 `570491137`、舒适 `570491138`、运动 `570491139`、智能 `570491201`，配 `>=1000ms` 防抖与发动机着车 RPM `0x2140A609` 触发点火单次恢复，严禁写 `0x2140A595`）；② `applyVehicleHvacFeedback` 识别原车手动切外循环立即锁定 `userOverrodeRecircInCruise` 防自动抢回内循环；③ `DimClusterBridge` 升级为 `IConnectWatcher` 异步动态解析与连接后自动补推，AirPlay `/info` 先于 `SETUP` 到达时即绑定 `altScreenURLs`；④ `CarPlayTouchStabilizer` 单指改为 `0ms` 零暂扣直通 + `4dp / 70ms` 微颤稳像；⑤ `FisheyeUndistortShader` 单遍 GPU 片元着色器（`<0.4ms` 零拷贝）同时渲染左 `36%` 2D 全车身 IPM 鸟瞰羽化拼接与右 `62.5%` 侧视路沿扶正主视角（支持点击小车四周/顶栏/横划秒切与方向盘 `*` 键唤醒），切原车 360 时挂载 `Oem360ReturnFloatingPill` 一键切回对比。
 
 1. **双屏仪表预声明与 iAP2 路线引导握手（`ClusterMapPresentationController` + `DimClusterBridge` + `Iap2IdentificationClient`）**：实测未点亮投屏前 `DashboardMapDisplay` 尚未挂载，故当 `clusterMapEnabled && (dimBridge.isAvailable || hasDashboardDisplay)` 时在 AirPlay `/info` 固定预声明 `SCREEN_TYPE_ALT=111` (`1920×720@30fps`)；iAP2 `IdentificationInformation` 声明 `RouteGuidanceDisplayComponent`（Group 25）并在 `StartRouteGuidanceUpdates (0x5200)` 中携带组件 ID（若遇 `0x1D03` 拒绝可选组件则自动剥离重试，确保握手零回归）；`onHostTouch` 在送出触控前设三指落屏暂扣微缓冲防误拖地图。
 2. **单消费者 `bdstar.render.engine`、唯一鱼眼反畸变着色器与异步秒切回放（`SharedBdstarEvsPipeline` + `FisheyeUndistortShader` + `DvrClipRepository`）**：在唯一 EGL14 OES 管线内注入 `FisheyeUndistortShader` 径向反畸变片元着色器（`< 0.2ms` 纯 GPU 零拷贝，支持实时切换矫正/原广角，同源复用于 `540×340dp` 无顶栏盲区 PiP、同屏 360 实时环视浮层与录像回放）；挂 `P` 档时在单消费者 GL 线程抽单帧移交后台异步编码 1 张四向留证 `.jpg` 存入 `ParkingSnapshots/`，复用 `DvrLanStreamServer` 纯 `.mp4/.ts/.jpg` 白名单扫码快传；回放列表通过 `DvrClipRepository` 消除进页批量 `MediaMetadataRetriever` 扫盘并在后台线程异步切流。

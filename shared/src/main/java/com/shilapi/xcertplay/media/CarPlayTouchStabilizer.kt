@@ -207,7 +207,11 @@ class CarPlayTouchStabilizer(
         const val ACTION_POINTER_DOWN = 5
         const val ACTION_POINTER_UP = 6
 
-        const val DEFAULT_TAP_SLOP_WINDOW_MS = 120L
-        const val DEFAULT_MULTI_FINGER_HOLD_MS = 65L
+        const val DEFAULT_TAP_SLOP_WINDOW_MS = 70L
+        /**
+         * 单指触控默认 0ms 零暂扣直通（消除 CarPlay App 桌面左右翻页前 65ms/16dp 的起手死区与突发帧跳变）；
+         * 若后续落齐 3 指，process() 会立即补发空触点抬起复位并由宿主接管三指手势。
+         */
+        const val DEFAULT_MULTI_FINGER_HOLD_MS = 0L
     }
 }

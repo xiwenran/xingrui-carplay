@@ -238,6 +238,7 @@ import com.shilapi.xcertplay.xingrui.update.QrCodeMatrix
 import com.shilapi.xcertplay.xingrui.vision.AckermannTrajectoryOverlay
 import com.shilapi.xcertplay.xingrui.vision.BdstarAvmBridge
 import com.shilapi.xcertplay.xingrui.vision.CornerRadarOverlay
+import com.shilapi.xcertplay.xingrui.vision.Oem360ReturnFloatingPill
 import com.shilapi.xcertplay.xingrui.vision.TurnBlindSpotController
 import com.shilapi.xcertplay.xingrui.vision.XingruiBlindSpotPipOverlay
 import com.shilapi.xcertplay.xingrui.vision.XingruiLiveAvmModal
@@ -722,6 +723,12 @@ class CarPlayHostActivity : ComponentActivity() {
     private var xingruiNativePageForcedOverStream by mutableStateOf(false)
     // v0.3.1 统一 100% 满宽全屏 CarPlay + 自适应浮层（彻底废弃右侧常驻分屏）
     private var xingruiSplitCardsVisible by mutableStateOf(false)
+    private var xingruiSteeringStarKey360Enabled by mutableStateOf(true)
+    private var globalThreeFingerTracking = false
+    private var globalThreeFingerTriggered = false
+    private var globalThreeFingerStartX = 0f
+    private var globalThreeFingerStartY = 0f
+    private var lastStarKey360ToggleMs = 0L
     private var xingruiInitialSettingsTab by mutableStateOf(XingruiSettingsTab.CAMERA)
     private var xingruiEmulatorMockStreaming by mutableStateOf(false)
     private var xingruiEmulatorMockFlymeBar by mutableStateOf(false)
@@ -898,6 +905,7 @@ class CarPlayHostActivity : ComponentActivity() {
         XingruiPreset.applyDefaultsIfNeeded(this)
         xingruiAppearanceMode = XingruiPreset.loadAppearanceMode(this)
         xingruiQuickCapsuleEnabled = XingruiPreset.loadQuickCapsuleEnabled(this)
+        xingruiSteeringStarKey360Enabled = XingruiPreset.loadSteeringStarKey360Enabled(this)
         XingruiCockpitCoordinator.ensureInitialized(applicationContext)
         registerEcarxSteeringReceiver()
         CarReturnCoordinator.registerHook("ecarx-steering-receiver", order = 30) {
@@ -1155,6 +1163,93 @@ class CarPlayHostActivity : ComponentActivity() {
         )
     }
 
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        // 全局三指下拉/上推拦截（使设置页 menuOpen、连接首页及快捷车控浮层均支持三指下拉呼出/收起快捷车控卡）
+        val hostOverlayHandling = !menuOpen &&
+            !safeAreaEditorActive &&
+            !xingruiClimateDrawerOpen &&
+            !xingruiLive360ModalOpen &&
+            mainStreamActive &&
+            !xingruiNativePageForcedOverStream
+        if (!hostOverlayHandling && !safeAreaEditorActive) {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    globalThreeFingerTracking = false
+                    globalThreeFingerTriggered = false
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (ev.pointerCount == THREE_FINGER_COUNT && !globalThreeFingerTriggered) {
+                        globalThreeFingerTracking = true
+                        globalThreeFingerStartX = pointerCentroid(ev, horizontal = true)
+                        globalThreeFingerStartY = pointerCentroid(ev, horizontal = false)
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (globalThreeFingerTracking && !globalThreeFingerTriggered && ev.pointerCount == THREE_FINGER_COUNT) {
+                        val dx = pointerCentroid(ev, horizontal = true) - globalThreeFingerStartX
+                        val dy = pointerCentroid(ev, horizontal = false) - globalThreeFingerStartY
+                        val thresholdPx = dp(THREE_FINGER_SWIPE_DISTANCE_DP)
+                        val verticalDominant = Math.abs(dy) >= Math.abs(dx) * THREE_FINGER_SWIPE_DIRECTION_RATIO
+                        if (dy >= thresholdPx && verticalDominant) {
+                            globalThreeFingerTriggered = true
+                            globalThreeFingerTracking = false
+                            cancelUnderlyingChildTouch(ev)
+                            val nextOpen = !xingruiClimateDrawerOpen
+                            if (nextOpen) xingruiLive360ModalOpen = false
+                            xingruiClimateDrawerOpen = nextOpen
+                            return true
+                        } else if (dy <= -thresholdPx && verticalDominant && xingruiClimateDrawerOpen) {
+                            globalThreeFingerTriggered = true
+                            globalThreeFingerTracking = false
+                            cancelUnderlyingChildTouch(ev)
+                            xingruiClimateDrawerOpen = false
+                            return true
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val swallow = globalThreeFingerTriggered
+                    globalThreeFingerTracking = false
+                    globalThreeFingerTriggered = false
+                    if (swallow) return true
+                }
+            }
+            if (globalThreeFingerTriggered) return true
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun cancelUnderlyingChildTouch(source: MotionEvent) {
+        val cancelEvent = MotionEvent.obtain(source).apply {
+            action = MotionEvent.ACTION_CANCEL
+        }
+        try {
+            super.dispatchTouchEvent(cancelEvent)
+        } finally {
+            cancelEvent.recycle()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        Oem360ReturnFloatingPill.dismiss()
+        val reopenLive360 = intent.getBooleanExtra(Oem360ReturnFloatingPill.EXTRA_REOPEN_LIVE_360, false)
+        if (reopenLive360) {
+            intent.removeExtra(Oem360ReturnFloatingPill.EXTRA_REOPEN_LIVE_360)
+            if (menuOpen) cancelSettingsEdits()
+            xingruiClimateDrawerOpen = false
+            xingruiNativePageForcedOverStream = false
+            xingruiLive360ModalOpen = true
+            return
+        }
+        // 从原车桌面或原车 360 点击图标切回本应用时：默认收起残留的设置页直达 CarPlay 主页面
+        if (menuOpen && !safeAreaEditorActive && xingruiPendingLanApk == null && !xingruiBurstRunning) {
+            cancelSettingsEdits()
+        }
+        xingruiNativePageForcedOverStream = false
+    }
+
     @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         KeyEventProbeRecorder.record(event)
@@ -1167,6 +1262,17 @@ class CarPlayHostActivity : ComponentActivity() {
         )
         if (consumedBySteeringLongPress) {
             return true
+        }
+        // 方向盘自定义星号键 (*) 短按抬起：一键唤出/收起自研「左 2D 鸟瞰 + 右去畸变」全景 360 浮层
+        if (xingruiSteeringStarKey360Enabled &&
+            (event.keyCode == KeyEvent.KEYCODE_STAR ||
+                event.keyCode == KeyEvent.KEYCODE_BUTTON_1 ||
+                event.keyCode == KeyEvent.KEYCODE_F12)
+        ) {
+            if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) {
+                toggleLive360FromSteeringKey()
+                return true
+            }
         }
         // 方向盘语音键短按抬起：连接 CarPlay 时一键唤起 Siri 语音点歌/导航
         if (event.keyCode == KeyEvent.KEYCODE_VOICE_ASSIST ||
@@ -1204,6 +1310,7 @@ class CarPlayHostActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        Oem360ReturnFloatingPill.dismiss()
         VehiclePowerManager.onHostVisibilityChanged(visible = true)
         CarPlayBackgroundSession.audioFocus(this).apply {
             retain(this@CarPlayHostActivity)
@@ -1306,6 +1413,7 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     private fun handleHostStrSleepCutoff() {
+        Oem360ReturnFloatingPill.dismiss()
         xingruiClimateDrawerOpen = false
         steeringLongPressDetector.reset()
         stopMicrophoneGainTest()
@@ -1329,8 +1437,15 @@ class CarPlayHostActivity : ComponentActivity() {
 
     private fun handleHostStrWake() {
         sessionLog.append("Power state -> STR_WAKE")
-        if (!menuOpen && !shuttingDown.get()) {
+        if (!shuttingDown.get()) {
+            if (menuOpen && !safeAreaEditorActive) {
+                cancelSettingsEdits()
+            }
+            xingruiNativePageForcedOverStream = false
             setConnectionStage("车机已唤醒，准备重连 iPhone…")
+            if (autoStartOnBoot && !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                Oem360ReturnFloatingPill.bringCarPlayToFront(applicationContext, reopenLive360 = false)
+            }
             if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
                 maybeStartCarPlay()
             }
@@ -1724,6 +1839,7 @@ class CarPlayHostActivity : ComponentActivity() {
         loadPersistedSettings()
         xingruiAppearanceMode = XingruiPreset.loadAppearanceMode(this)
         xingruiQuickCapsuleEnabled = XingruiPreset.loadQuickCapsuleEnabled(this)
+        xingruiSteeringStarKey360Enabled = XingruiPreset.loadSteeringStarKey360Enabled(this)
         resetWebDisplayDrafts()
         updateWebDisplayPreviews()
         baseline.safeAreaSize?.let { size ->
@@ -3455,7 +3571,7 @@ class CarPlayHostActivity : ComponentActivity() {
 
     private fun ensureTouchStabilizer(): CarPlayTouchStabilizer =
         touchStabilizer ?: CarPlayTouchStabilizer(
-            tapSlopPx = dp(8).toFloat().coerceAtLeast(6f),
+            tapSlopPx = dp(4).toFloat().coerceAtLeast(3.5f),
         ).also { touchStabilizer = it }
 
     private fun resetHostTouchPipeline() {
@@ -3642,10 +3758,18 @@ class CarPlayHostActivity : ComponentActivity() {
     private fun onScreenStreamStateChanged(generation: Int, type: Int, active: Boolean) {
         runOnUiThread {
             if (shuttingDown.get() || generation != restartGeneration) return@runOnUiThread
+            val wasMainActive = SCREEN_TYPE_MAIN in activeScreenStreamTypes
             if (active) {
                 activeScreenStreamTypes.add(type)
             } else {
                 activeScreenStreamTypes.remove(type)
+            }
+            // CarPlay 视频流首次就绪上线时：自动收起空闲设置页，默认直接进入 CarPlay 全屏页面
+            if (type == SCREEN_TYPE_MAIN && active && !wasMainActive) {
+                xingruiNativePageForcedOverStream = false
+                if (menuOpen && !safeAreaEditorActive && xingruiPendingLanApk == null && !xingruiBurstRunning) {
+                    cancelSettingsEdits()
+                }
             }
             updateDebugOverlays()
         }
@@ -3884,11 +4008,24 @@ class CarPlayHostActivity : ComponentActivity() {
         if (ecarxSteeringReceiver != null) return
         ecarxSteeringReceiver = KeyEventProbeRecorder.registerEcarxSteeringReceiver(
             context = applicationContext,
-            onBroadcastIntent = { action, _, actionType ->
+            onBroadcastIntent = { action, eventType, actionType ->
                 // 仅在非按键抬起重复帧（或无区分帧）上经 350ms CAS 锁兜底转发亿咖通方控上下曲广播
                 val actStr = actionType?.toString().orEmpty()
                 val isExplicitUp = actStr.equals("1", ignoreCase = true) ||
                     actStr.contains("UP", ignoreCase = true)
+                val evStr = eventType?.toString().orEmpty()
+                // 亿咖通方控自定义星号/微信键广播触发全景 360 唤醒切换
+                if (xingruiSteeringStarKey360Enabled &&
+                    action == KeyEventProbeRecorder.ACTION_STEERING_WHEEL_CONTROLLER_EVENT &&
+                    isExplicitUp &&
+                    (evStr.contains("CUSTOM", ignoreCase = true) ||
+                        evStr.contains("WECHAT", ignoreCase = true) ||
+                        evStr.contains("STAR", ignoreCase = true) ||
+                        evStr == "10" || evStr == "11")
+                ) {
+                    runOnUiThread { toggleLive360FromSteeringKey() }
+                    return@registerEcarxSteeringReceiver
+                }
                 if (!isExplicitUp && activeAirPlaySession != null) {
                     val cmd = when (action) {
                         KeyEventProbeRecorder.ACTION_ECARX_KEY_SEEK_INC -> Iap2MediaRemoteCommand.NEXT
@@ -4091,6 +4228,16 @@ class CarPlayHostActivity : ComponentActivity() {
             mutableStateOf(TurnBlindSpotController.BlindSpotSide.NONE)
         }
         val blindState = cockpitSnap.turnBlindSpotState
+        var observedOemAvmActive by remember { mutableStateOf(false) }
+        LaunchedEffect(blindState.oemAvmConflictActive) {
+            if (blindState.oemAvmConflictActive) {
+                observedOemAvmActive = true
+            } else if (observedOemAvmActive) {
+                observedOemAvmActive = false
+                // 车主在原车 360 内点击退出导致 0x2140A654 归位：自动销毁悬浮胶囊并拉回 CarPlay
+                Oem360ReturnFloatingPill.onOem360ExitedNaturally(this@CarPlayHostActivity)
+            }
+        }
         LaunchedEffect(blindState.visible, blindState.activeSide) {
             if (!blindState.visible || blindState.activeSide == TurnBlindSpotController.BlindSpotSide.NONE) {
                 manualDismissedBlindSpotSide = TurnBlindSpotController.BlindSpotSide.NONE
@@ -4297,8 +4444,8 @@ class CarPlayHostActivity : ComponentActivity() {
                 )
             }
 
-            // 4.8) CarPlay 同屏自研 iOS 27 液态玻璃四路/单路 360 实时环视浮层（挂 R 档自动让路）
-            if (!safeAreaEditorActive && !menuOpen) {
+            // 4.8) CarPlay 同屏自研「左 2D 鸟瞰 + 右去畸变」360 实时环视浮层（即使在设置页由 * 键唤醒也可展示，挂 R 档自动让路）
+            if (!safeAreaEditorActive) {
                 XingruiLiveAvmModal(
                     visible = xingruiLive360ModalOpen,
                     darkMode = effectiveDark,
@@ -4306,7 +4453,9 @@ class CarPlayHostActivity : ComponentActivity() {
                     isStrSleeping = cockpitSnap.isStrSleeping,
                     oemAvmConflictActive = cockpitSnap.isInReverseGear || blindState.oemAvmConflictActive,
                     mayAttachEvsStream = blindState.mayAttachEvsStream,
-                    onSwitchToOem360 = { launchCar360ZeroConflict() },
+                    preferredBlindSide = blindState.activeSide,
+                    steeringSignalProvider = { XingruiCockpitCoordinator.currentSteeringSignal() },
+                    onSwitchToOem360 = { launchCar360ZeroConflict(reopenLive360OnReturn = true) },
                     onDismiss = { xingruiLive360ModalOpen = false },
                 )
             }
@@ -4528,15 +4677,33 @@ class CarPlayHostActivity : ComponentActivity() {
         }
     }
 
-    private fun launchCar360ZeroConflict() {
+    private fun toggleLive360FromSteeringKey() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastStarKey360ToggleMs < 350L) return
+        lastStarKey360ToggleMs = now
+        resetHostTouchPipeline()
+        controller?.sendTouch(emptyList())
+        val nextOpen = !xingruiLive360ModalOpen
+        if (nextOpen) {
+            xingruiClimateDrawerOpen = false
+        }
+        xingruiLive360ModalOpen = nextOpen
+    }
+
+    private fun launchCar360ZeroConflict(reopenLive360OnReturn: Boolean = false) {
         val res = XingruiCockpitCoordinator.requestOemFullscreen360(this)
-        if (res.triggered) return
+        if (res.triggered) {
+            Oem360ReturnFloatingPill.show(this, reopenLive360OnReturn = reopenLive360OnReturn)
+            return
+        }
         if (res.channel == BdstarAvmBridge.Oem360TriggerChannel.BLOCKED) {
             Toast.makeText(this, res.message, Toast.LENGTH_SHORT).show()
             return
         }
         val outcome = XingruiCockpitCoordinator.switchToOriginalCar360(this)
-        if (!outcome.oemLaunched && !CarQuickActions.launchOriginalCar360(this)) {
+        if (outcome.oemLaunched || CarQuickActions.launchOriginalCar360(this)) {
+            Oem360ReturnFloatingPill.show(this, reopenLive360OnReturn = reopenLive360OnReturn)
+        } else {
             Toast.makeText(this, res.message, Toast.LENGTH_SHORT).show()
         }
     }
@@ -4750,6 +4917,7 @@ class CarPlayHostActivity : ComponentActivity() {
             initialTab = xingruiInitialSettingsTab,
             clusterMapEnabled = cockpitSnap.clusterMapEnabled,
             turnBlindSpotEnabled = cockpitSnap.turnBlindSpotEnabled,
+            steeringStarKey360Enabled = xingruiSteeringStarKey360Enabled,
         )
         val actions = XingruiSettingsActions(
             onCloseAndApply = {
@@ -5152,6 +5320,10 @@ class CarPlayHostActivity : ComponentActivity() {
             },
             onTurnBlindSpotChange = { enabled ->
                 XingruiCockpitCoordinator.setTurnBlindSpotEnabled(enabled)
+            },
+            onSteeringStarKey360Change = { enabled ->
+                xingruiSteeringStarKey360Enabled = enabled
+                XingruiPreset.saveSteeringStarKey360Enabled(this@CarPlayHostActivity, enabled)
             },
             onSetBoomBandOffset = { bandIndex, offsetDb ->
                 XingruiCockpitCoordinator.setBoomBandOffset(bandIndex, offsetDb)
@@ -6653,7 +6825,7 @@ class CarPlayHostActivity : ComponentActivity() {
         const val CONTROLLER_CLOSE_TIMEOUT_MILLIS = 4_000L
         const val AUDIO_CAPTURE_DIRECTORY = "audio-captures"
         const val THREE_FINGER_COUNT = 3
-        const val THREE_FINGER_SWIPE_DISTANCE_DP = 72
+        const val THREE_FINGER_SWIPE_DISTANCE_DP = 54
         const val THREE_FINGER_SWIPE_DIRECTION_RATIO = 1.15f
         val TWO_PANE_MIN_WIDTH = 720.dp
         val CATEGORY_PANE_WIDTH = 320.dp

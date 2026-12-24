@@ -222,6 +222,12 @@ class XingruiClimateController(
         }
     }
 
+    fun syncObservedDriveMode(mode: XingruiVehicleActuator.DriveMode) = synchronized(lock) {
+        if (_state.value.driveMode != mode) {
+            updateStateLocked { it.copy(driveMode = mode) }
+        }
+    }
+
     fun setAutoRestoreDriveModeOnIgnition(enabled: Boolean) = synchronized(lock) {
         updatePrefsLocked { it.copy(autoRestoreDriveModeOnIgnition = enabled) }
         updateStateLocked { it.copy(autoRestoreDriveModeOnIgnition = enabled) }
@@ -1094,7 +1100,8 @@ class XingruiClimateController(
             val res = actuator.setRecirculation(mode)
             if (res.isApplied) {
                 markLocalWriteLocked(HvacFeedbackField.RECIRC)
-                userOverrodeRecircInCruise = true
+                // 车主手动切回内循环或自动循环时解除外循环锁定；手动关闭内循环（切外循环）则整趟行程锁定豁免不自动抢回
+            userOverrodeRecircInCruise = (mode == XingruiVehicleActuator.RecirculationMode.OUTER)
                 oxygenRefreshEndsAtMs = null
                 smoothCruiseInnerAccumMs = 0L
                 updateStateLocked {
@@ -1123,14 +1130,14 @@ class XingruiClimateController(
         if (gear == VehicleGear.PARK) {
             smoothCruiseInnerAccumMs = 0L
             oxygenRefreshEndsAtMs = null
-            userOverrodeRecircInCruise = false
-            applyParkRecircPolicyLocked()
+            if (!userOverrodeRecircInCruise || prefs.hometownOdorLockRecircInPark) {
+                applyParkRecircPolicyLocked()
+            }
         } else if (prev == VehicleGear.PARK) {
-            // 离开 P 档重新开始行驶计时
+            // 离开 P 档重新开始行驶计时（保留本行程已触发的人工关闭内循环豁免 userOverrodeRecircInCruise，绝不抢开）
             lastRecircTickAtMs = nowMillis()
             smoothCruiseInnerAccumMs = 0L
             oxygenRefreshEndsAtMs = null
-            userOverrodeRecircInCruise = false
         }
     }
 
@@ -1153,6 +1160,7 @@ class XingruiClimateController(
             ) {
                 val res = actuator.setRecirculation(XingruiVehicleActuator.RecirculationMode.INNER)
                 if (res.isApplied) {
+                    markLocalWriteLocked(HvacFeedbackField.RECIRC)
                     updateStateLocked {
                         it.copy(
                             recirculationMode = XingruiVehicleActuator.RecirculationMode.INNER,
@@ -1178,6 +1186,7 @@ class XingruiClimateController(
         }
         val res = actuator.setRecirculation(target, urgentReset = prefs.hometownOdorLockRecircInPark)
         if (res.isApplied) {
+            markLocalWriteLocked(HvacFeedbackField.RECIRC)
             updateStateLocked {
                 it.copy(
                     recirculationMode = target,
@@ -1390,7 +1399,21 @@ class XingruiClimateController(
             (recircCode == 0 || recircCode == 2 || recircCode == 3) &&
             !isFieldProtectedLocked(HvacFeedbackField.RECIRC, now)
         ) {
-            next = next.copy(recirculationMode = XingruiVehicleActuator.RecirculationMode.fromE02Code(recircCode))
+            val reportedMode = XingruiVehicleActuator.RecirculationMode.fromE02Code(recircCode)
+            if (reportedMode != cur.recirculationMode) {
+                if (reportedMode == XingruiVehicleActuator.RecirculationMode.OUTER) {
+                    // 车主在原车底栏/语音手动关掉了内循环：锁定本行程人工豁免，防止 <20km/h 或换氧结束抢回内循环
+                    userOverrodeRecircInCruise = true
+                    oxygenRefreshEndsAtMs = null
+                    smoothCruiseInnerAccumMs = 0L
+                    next = next.copy(recirculationMode = reportedMode, oxygenRefreshActive = false)
+                } else {
+                    if (reportedMode == XingruiVehicleActuator.RecirculationMode.INNER) {
+                        userOverrodeRecircInCruise = false
+                    }
+                    next = next.copy(recirculationMode = reportedMode)
+                }
+            }
         }
 
         // 4) 主/副驾座椅通风与加热回读同步（保持通风/加热互斥）
@@ -1691,15 +1714,20 @@ class XingruiClimateController(
             if (now >= endAt) {
                 oxygenRefreshEndsAtMs = null
                 smoothCruiseInnerAccumMs = 0L
-                val res = actuator.setRecirculation(XingruiVehicleActuator.RecirculationMode.INNER)
-                if (res.isApplied) {
-                    updateStateLocked {
-                        it.copy(
-                            recirculationMode = XingruiVehicleActuator.RecirculationMode.INNER,
-                            oxygenRefreshActive = false,
-                            lastStatusBanner = "巡航换氧完成，已切回内循环",
-                        )
+                if (!userOverrodeRecircInCruise) {
+                    val res = actuator.setRecirculation(XingruiVehicleActuator.RecirculationMode.INNER)
+                    if (res.isApplied) {
+                        markLocalWriteLocked(HvacFeedbackField.RECIRC)
+                        updateStateLocked {
+                            it.copy(
+                                recirculationMode = XingruiVehicleActuator.RecirculationMode.INNER,
+                                oxygenRefreshActive = false,
+                                lastStatusBanner = "巡航换氧完成，已切回内循环",
+                            )
+                        }
                     }
+                } else {
+                    updateStateLocked { it.copy(oxygenRefreshActive = false) }
                 }
             }
             return
@@ -1720,6 +1748,7 @@ class XingruiClimateController(
                 }
                 val res = actuator.setRecirculation(XingruiVehicleActuator.RecirculationMode.OUTER)
                 if (res.isApplied) {
+                    markLocalWriteLocked(HvacFeedbackField.RECIRC)
                     smoothCruiseInnerAccumMs = 0L
                     oxygenRefreshEndsAtMs = now + durationMs
                     val labelSec = (durationMs / 1_000L).toInt()

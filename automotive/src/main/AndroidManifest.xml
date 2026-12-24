@@ -29,6 +29,7 @@
         android:name="android.car.permission.CAR_VENDOR_EXTENSION"
         tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.REORDER_TASKS" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <queries>
         <package android:name="ecarx.xsf.mediacenter" />

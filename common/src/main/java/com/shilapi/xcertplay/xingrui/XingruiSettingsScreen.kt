@@ -137,6 +137,7 @@ data class XingruiSettingsState(
     val initialTab: XingruiSettingsTab = XingruiSettingsTab.CAMERA,
     val clusterMapEnabled: Boolean = true,
     val turnBlindSpotEnabled: Boolean = true,
+    val steeringStarKey360Enabled: Boolean = true,
 )
 
 data class XingruiSettingsActions(
@@ -209,6 +210,7 @@ data class XingruiSettingsActions(
     val onSelectPairedPhone: (PairedIphoneRegistry.PairedIphoneItem) -> Unit = {},
     val onClusterMapEnabledChange: (Boolean) -> Unit = {},
     val onTurnBlindSpotChange: (Boolean) -> Unit = {},
+    val onSteeringStarKey360Change: (Boolean) -> Unit = {},
     val onSetBoomBandOffset: (bandIndex: Int, offsetDb: Float) -> Unit = { _, _ -> },
     val onResetBoomBandOffsets: () -> Unit = {},
     val onToggleUsbDvrAutoRecord: (Boolean) -> Unit = {},
@@ -979,15 +981,9 @@ private fun SettingsAutomationDualScreenPane(
         SettingsHairline(tokens)
         IosSettingToggleRow(
             title = "启动车辆自动恢复默认模式",
-            tagText = if (cs.autoRestoreDriveModeOnIgnition) "点火单次" else "仅手动",
+            tagText = if (cs.autoRestoreDriveModeOnIgnition) "已解锁 · 点火单次" else "仅手动",
             checked = cs.autoRestoreDriveModeOnIgnition,
             onCheckedChange = actions.onToggleAutoRestoreDriveMode,
-            tokens = tokens,
-        )
-        SettingsHairline(tokens)
-        DriveModeStepCaptureBlock(
-            state = state,
-            actions = actions,
             tokens = tokens,
         )
     }
@@ -1007,6 +1003,14 @@ private fun SettingsAutomationDualScreenPane(
             tagText = "< 35 km/h",
             checked = state.turnBlindSpotEnabled,
             onCheckedChange = actions.onTurnBlindSpotChange,
+            tokens = tokens,
+        )
+        SettingsHairline(tokens)
+        IosSettingToggleRow(
+            title = "方向盘自定义按键（*）一键唤醒全景 360",
+            tagText = if (state.steeringStarKey360Enabled) "短按 * 键" else "已关",
+            checked = state.steeringStarKey360Enabled,
+            onCheckedChange = actions.onSteeringStarKey360Change,
             tokens = tokens,
         )
         SettingsHairline(tokens)

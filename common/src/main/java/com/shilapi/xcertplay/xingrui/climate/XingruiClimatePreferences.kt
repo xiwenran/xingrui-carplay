@@ -35,14 +35,37 @@ class SharedPreferencesClimateStore(context: Context) : ClimatePreferencesStore 
             it.name == preferredModeName
         } ?: XingruiVehicleActuator.DriveMode.COMFORT
 
-        val calib = runCatching {
-            XingruiVehicleActuator.DriveModeCalibration(
-                ecoValue = sharedPrefs.getInt(KEY_CALIB_ECO, XingruiVehicleActuator.DriveModeCalibration.DEFAULT.ecoValue),
-                comfortValue = sharedPrefs.getInt(KEY_CALIB_COMFORT, XingruiVehicleActuator.DriveModeCalibration.DEFAULT.comfortValue),
-                sportValue = sharedPrefs.getInt(KEY_CALIB_SPORT, XingruiVehicleActuator.DriveModeCalibration.DEFAULT.sportValue),
-                smartValue = sharedPrefs.getInt(KEY_CALIB_SMART, XingruiVehicleActuator.DriveModeCalibration.DEFAULT.smartValue),
-            )
-        }.getOrDefault(XingruiVehicleActuator.DriveModeCalibration.DEFAULT)
+        val e02Migrated = sharedPrefs.getBoolean(KEY_CALIB_E02_ADAPT_V032_MIGRATED, false)
+        val calib = if (!e02Migrated) {
+            val verified = XingruiVehicleActuator.DriveModeCalibration.VERIFIED_E02_ADAPT
+            sharedPrefs.edit()
+                .putInt(KEY_CALIB_ECO, verified.ecoValue)
+                .putInt(KEY_CALIB_COMFORT, verified.comfortValue)
+                .putInt(KEY_CALIB_SPORT, verified.sportValue)
+                .putInt(KEY_CALIB_SMART, verified.smartValue)
+                .putBoolean(KEY_CALIB_VERIFIED, true)
+                .putBoolean(KEY_CALIB_USE_ADAPT, true)
+                .putBoolean(KEY_CALIB_E02_ADAPT_V032_MIGRATED, true)
+                .apply()
+            verified
+        } else {
+            runCatching {
+                val eco = sharedPrefs.getInt(KEY_CALIB_ECO, XingruiVehicleActuator.DriveModeCalibration.VERIFIED_E02_ADAPT.ecoValue)
+                val comfort = sharedPrefs.getInt(KEY_CALIB_COMFORT, XingruiVehicleActuator.DriveModeCalibration.VERIFIED_E02_ADAPT.comfortValue)
+                val sport = sharedPrefs.getInt(KEY_CALIB_SPORT, XingruiVehicleActuator.DriveModeCalibration.VERIFIED_E02_ADAPT.sportValue)
+                val smart = sharedPrefs.getInt(KEY_CALIB_SMART, XingruiVehicleActuator.DriveModeCalibration.VERIFIED_E02_ADAPT.smartValue)
+                val isOfficialAdaptSet = setOf(eco, comfort, sport, smart) ==
+                    XingruiVehicleActuator.DriveModeCalibration.VERIFIED_E02_ADAPT.allowedValues
+                XingruiVehicleActuator.DriveModeCalibration(
+                    ecoValue = eco,
+                    comfortValue = comfort,
+                    sportValue = sport,
+                    smartValue = smart,
+                    verifiedOnVehicle = sharedPrefs.getBoolean(KEY_CALIB_VERIFIED, isOfficialAdaptSet),
+                    useAdaptDriveModeSelect = sharedPrefs.getBoolean(KEY_CALIB_USE_ADAPT, isOfficialAdaptSet),
+                )
+            }.getOrDefault(XingruiVehicleActuator.DriveModeCalibration.VERIFIED_E02_ADAPT)
+        }
 
         return ClimatePreferences(
             preferredDriveMode = preferredMode,
@@ -93,6 +116,9 @@ class SharedPreferencesClimateStore(context: Context) : ClimatePreferencesStore 
             .putInt(KEY_CALIB_COMFORT, norm.driveModeCalibration.comfortValue)
             .putInt(KEY_CALIB_SPORT, norm.driveModeCalibration.sportValue)
             .putInt(KEY_CALIB_SMART, norm.driveModeCalibration.smartValue)
+            .putBoolean(KEY_CALIB_VERIFIED, norm.driveModeCalibration.verifiedOnVehicle)
+            .putBoolean(KEY_CALIB_USE_ADAPT, norm.driveModeCalibration.useAdaptDriveModeSelect)
+            .putBoolean(KEY_CALIB_E02_ADAPT_V032_MIGRATED, true)
             .putBoolean(KEY_AUTO_SEAT_COMFORT_START, norm.autoSeatComfortOnStart)
             .putBoolean(KEY_AUTO_PASSENGER_SEAT_EMPTY_OFF, norm.autoPassengerSeatOffWhenEmpty)
             .putBoolean(KEY_AUTO_MIRROR_HEAT_RAIN, norm.autoMirrorHeatOnHeavyRain)
@@ -119,6 +145,9 @@ class SharedPreferencesClimateStore(context: Context) : ClimatePreferencesStore 
         private const val KEY_CALIB_COMFORT = "drive_mode_calib_comfort"
         private const val KEY_CALIB_SPORT = "drive_mode_calib_sport"
         private const val KEY_CALIB_SMART = "drive_mode_calib_smart"
+        private const val KEY_CALIB_VERIFIED = "drive_mode_calib_verified"
+        private const val KEY_CALIB_USE_ADAPT = "drive_mode_calib_use_adapt"
+        private const val KEY_CALIB_E02_ADAPT_V032_MIGRATED = "drive_mode_calib_e02_v032_migrated"
         private const val KEY_AUTO_SEAT_COMFORT_START = "auto_seat_comfort_start"
         private const val KEY_AUTO_PASSENGER_SEAT_EMPTY_OFF = "auto_passenger_seat_empty_off"
         private const val KEY_AUTO_MIRROR_HEAT_RAIN = "auto_mirror_heat_rain"

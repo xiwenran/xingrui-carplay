@@ -312,6 +312,7 @@ object SharedBdstarEvsPipeline {
         private var uDimLoc: Int = -1
         private var uUndistortLoc: Int = -1
         private var uFlipFrontLoc: Int = -1
+        private var uRenderModeLoc: Int = -1
 
         @Volatile private var inputTexture: SurfaceTexture? = null
         @Volatile private var inputSurface: Surface? = null
@@ -487,8 +488,30 @@ object SharedBdstarEvsPipeline {
             GLES20.glUniform1f(uDimLoc, 1.0f)
             if (uUndistortLoc >= 0) GLES20.glUniform1f(uUndistortLoc, if (applyUndistort) 1.0f else 0.0f)
             if (uFlipFrontLoc >= 0) GLES20.glUniform1f(uFlipFrontLoc, 1.0f)
+            if (uRenderModeLoc >= 0) {
+                val renderModeCode = if (mode == EvsCameraViewMode.QUAD_ALL && !applyUndistort) {
+                    0.0f
+                } else {
+                    com.shilapi.xcertplay.xingrui.vision.FisheyeUndistortShader.renderModeUniformFor(mode)
+                }
+                GLES20.glUniform1f(uRenderModeLoc, renderModeCode)
+            }
 
-            val tiles = BdstarEvsSurfaceClient.tilesForMode(mode)
+            val tiles = if (mode == EvsCameraViewMode.LEFT || mode == EvsCameraViewMode.RIGHT) {
+                // 单路左/右盲区深度扶正模式由片元着色器内部按全画布 [0..1]x[0..1] 统一采样与去车门铁皮
+                listOf(
+                    BdstarEvsSurfaceClient.RenderTile(
+                        mode,
+                        0.0f,
+                        0.0f,
+                        1.0f,
+                        1.0f,
+                        BdstarEvsSurfaceClient.UvRect(0.0f, 0.0f, 1.0f, 1.0f),
+                    ),
+                )
+            } else {
+                BdstarEvsSurfaceClient.tilesForMode(mode)
+            }
             for (tile in tiles) {
                 val (verts, uvs) = BdstarEvsSurfaceClient.buildVertexAndUvQuad(tile)
                 vertexBuffer.clear()
@@ -853,6 +876,7 @@ object SharedBdstarEvsPipeline {
             uDimLoc = GLES20.glGetUniformLocation(programId, "uDim")
             uUndistortLoc = GLES20.glGetUniformLocation(programId, "uUndistort")
             uFlipFrontLoc = GLES20.glGetUniformLocation(programId, "uFlipFrontQuad")
+            uRenderModeLoc = GLES20.glGetUniformLocation(programId, "uRenderMode")
 
             val texIds = IntArray(1)
             GLES20.glGenTextures(1, texIds, 0)
