@@ -191,7 +191,9 @@ class CarPlayController(
             "carplay-touch",
         ).apply { isDaemon = true }
     }
-    private val touchQueue = TouchCoalescingQueue()
+    private val touchQueue = TouchCoalescingQueue(
+        maxTrailingMovesBeforeCoalesce = TouchCoalescingQueue.FULL_FIDELITY_PASSTHROUGH_WINDOW,
+    )
     private val tunnelExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val hostId = UUID.randomUUID().toString().uppercase(Locale.US)
@@ -238,6 +240,7 @@ class CarPlayController(
     @Volatile private var latestNowPlaying: Iap2NowPlayingState? = null
     @Volatile var routeGuidanceListener: ((Iap2Frame) -> Unit)? = null
     @Volatile var nowPlayingListener: ((Iap2NowPlayingState?) -> Unit)? = null
+    @Volatile var artworkListener: ((Int, ByteArray) -> Unit)? = null
 
     private var permissionCloseable: Closeable? = null
     private var attachCloseable: Closeable? = null
@@ -436,6 +439,20 @@ class CarPlayController(
 
     fun nowPlayingState(): Iap2NowPlayingState? = latestNowPlaying
 
+    /** 方向盘物理接听/切换通话键（Telephony HID Usage 0x20 Hook Switch -> index 1）。 */
+    fun answerOrToggleCall(): Boolean {
+        if (closed) return false
+        val session = activeSession ?: return false
+        return session.sendTelephony(TELEPHONY_HID_HOOK_SWITCH)
+    }
+
+    /** 方向盘物理挂断/拒接电话键（Telephony HID Usage 0x26 Drop -> index 3）。 */
+    fun hangupOrRejectCall(): Boolean {
+        if (closed) return false
+        val session = activeSession ?: return false
+        return session.sendTelephony(TELEPHONY_HID_DROP)
+    }
+
     fun triggerSiri(): Boolean {
         if (closed) return false
         val session = activeSession ?: return false
@@ -508,6 +525,7 @@ class CarPlayController(
                         artwork.fileTransferId,
                         artwork.bytes,
                     )
+                    runCatching { artworkListener?.invoke(artwork.fileTransferId, artwork.bytes) }
                 },
                 onLog = ::debugLog,
             ).also { fileTransferReceivers[session] = it }
@@ -2208,6 +2226,8 @@ class CarPlayController(
         private const val AIRPLAY_MEDIA_PAUSE = 2
         private const val AIRPLAY_MEDIA_NEXT = 4
         private const val AIRPLAY_MEDIA_PREVIOUS = 5
+        private const val TELEPHONY_HID_HOOK_SWITCH = 1
+        private const val TELEPHONY_HID_DROP = 3
         private const val MEDIA_REMOTE_SEND_TIMEOUT_MILLIS = 2_000L
         private const val HID_REPORT_HOLD_MILLIS = 50L
         private const val IAP2_IPHONE_UUID = "00000000-deca-fade-deca-deafdecacafe"

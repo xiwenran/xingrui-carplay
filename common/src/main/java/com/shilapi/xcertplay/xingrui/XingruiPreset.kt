@@ -31,9 +31,17 @@ object XingruiPreset {
     private const val KEY_QUICK_CAPSULE_ENABLED = "quick_capsule_enabled"
     private const val KEY_STEERING_STAR_KEY_360_ENABLED = "steering_star_key_360_enabled"
     private const val KEY_APPEARANCE_MODE = "appearance_mode"
+    private const val KEY_OEM_ICON_PRESET = "oem_icon_preset"
     private const val MIN_MFI_FILE_BYTES = 64L
 
     const val MODEL_NAME = "25 款星瑞昆仑版"
+
+    /** CarPlay 左侧 Dock 返回车机图标官方风格三选一。 */
+    enum class OemIconPreset(val label: String, val defaultOemLabel: String) {
+        APPLE_OFFICIAL("Apple 原厂车标", "原车座舱"),
+        XINGRUI_SILVER("星瑞极简银盾", "星瑞座舱"),
+        APPLE_EMERALD("CarPlay 翡翠绿", "星瑞座舱"),
+    }
 
     /** 外观模式：跟随车机日夜 / 始终深色 / 始终浅色。 */
     enum class AppearanceMode(val label: String) {
@@ -322,6 +330,18 @@ object XingruiPreset {
     fun saveSteeringStarKey360Enabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_STEERING_STAR_KEY_360_ENABLED, enabled)
+            .apply()
+    }
+
+    fun loadOemIconPreset(context: Context): OemIconPreset {
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_OEM_ICON_PRESET, OemIconPreset.APPLE_OFFICIAL.name)
+        return OemIconPreset.entries.firstOrNull { it.name == raw } ?: OemIconPreset.APPLE_OFFICIAL
+    }
+
+    fun saveOemIconPreset(context: Context, preset: OemIconPreset) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_OEM_ICON_PRESET, preset.name)
             .apply()
     }
 }

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Apple CarPlay 官方风格：纯白圆头 C 型环弧 + 居中圆角右向播放箭头 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M71.5,36.5 A24.8,24.8 0 1,0 71.5,71.5"
+        android:strokeWidth="7.2"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M50.2,43.4 C50.2,41.2 52.6,39.8 54.5,41.0 L71.4,51.6 C73.2,52.7 73.2,55.3 71.4,56.4 L54.5,67.0 C52.6,68.2 50.2,66.8 50.2,64.6 Z" />
+</vector>

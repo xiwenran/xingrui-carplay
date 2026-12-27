@@ -60,6 +60,7 @@ class ClusterMapPresentationController(
         val name: String,
         val widthPx: Int,
         val heightPx: Int,
+        val isPresentationDisplay: Boolean = false,
     )
 
     data class ClusterDisplayMetrics(
@@ -387,6 +388,42 @@ class ClusterMapPresentationController(
         dimBridge.pushMediaPlayback(media)
 
     /**
+     * 当 AirPlay 111 副屏视频流首帧到达（对齐亿咖通 DASHBOARD_FIRST_DRAW）时立即重申仪表切屏指令，
+     * 确保副屏 Surface 已真正出画后再触发仪表中央主区域从车模页切至全屏地图页。
+     */
+    fun onAltScreenStreamReady() {
+        reassertProjectionIfActive()
+    }
+
+    /**
+     * 前台活跃飞屏期轻量保活重申（仅在宿主 RESUMED 前台 4s 节拍调用，后台/熄火 0 运行）：
+     * 对齐 DiPlay-ECARX / coplay-ecarx 实车经验，防止亿咖通仪表服务因瞬态开关超时掉回默认车模视图。
+     */
+    fun reassertProjectionIfActive(): Boolean {
+        val displayId: Int
+        val activeNav: Boolean
+        val hostCls: String
+        synchronized(lock) {
+            if (!projectionRequested) return false
+            displayId = activeMetrics?.displayId ?: 0
+            activeNav = hasRealGuidance
+            hostCls = currentHostClassName.ifBlank { packageName }
+        }
+        if (displayId <= 0) {
+            // 若此前等待副屏挂载，顺手复查一次 DisplayManager
+            tryAttachPendingDisplay()
+        }
+        val appType = if (activeNav) DimClusterBridge.APP_TYPE_AMAP else DimClusterBridge.APP_TYPE_DEFAULT
+        val resolvedDisplayId = synchronized(lock) { activeMetrics?.displayId ?: displayId }
+        return dimBridge.reassertActiveDimPresentation(
+            displayId = resolvedDisplayId,
+            appType = appType,
+            packageName = packageName,
+            className = hostCls,
+        )
+    }
+
+    /**
      * STRMODE 熄火（<=100ms 零耗电红线）或一键退出归还原车仪表：
      * 立即 dismiss() + notifyTurnByTurnStopped() + setPresentationToDimSwitch(..., false) + clearMediaPlayback()，
      * 绝不启动任何后台 12 秒长轮询线程。
@@ -507,11 +544,13 @@ class ClusterMapPresentationController(
 
             return merged.values.map { display ->
                 val size = readRealDisplaySize(display)
+                val isPres = (display.flags and Display.FLAG_PRESENTATION) != 0
                 DisplayCandidate(
                     displayId = display.displayId,
                     name = display.name.orEmpty(),
                     widthPx = size.first,
                     heightPx = size.second,
+                    isPresentationDisplay = isPres,
                 )
             }
         }
@@ -608,7 +647,13 @@ class ClusterMapPresentationController(
             window?.apply {
                 setBackgroundDrawable(ColorDrawable(Color.BLACK))
                 setFormat(PixelFormat.OPAQUE)
-                addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+                // 对齐 coplay-ecarx EcarxClusterPresentation：必须同时声明 FLAG_NOT_FOCUSABLE 与 FLAG_NOT_TOUCHABLE，
+                // 防止仪表 Presentation 抢夺中控主屏输入焦点或干扰系统栏状态
+                addFlags(
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                )
             }
             val root = FrameLayout(context).apply {
                 setBackgroundColor(Color.BLACK)
@@ -668,23 +713,42 @@ class ClusterMapPresentationController(
         const val FALLBACK_CLUSTER_HEIGHT_PX = 720
 
         /**
-         * 纯 JVM 可测真实仪表屏筛选规则：
+         * 纯 JVM 可测真实仪表屏筛选规则（对齐 E02 实车与 DiPlay-ECARX / coplay-ecarx Display 1 HDMI 副屏拓扑）：
          * 1) 显式排除 displayId == 0（中控主屏）；
-         * 2) 显式排除 ActivityViewVirtualDisplay（中控桌面卡片伪屏）；
-         * 3) 优先精确匹配 "DashboardMapDisplay"，次选名称含 dashboard / cluster / instrument 的有效尺寸屏。
+         * 2) 显式排除 ActivityViewVirtualDisplay*（中控桌面内嵌卡片伪屏）与 Overlay 调试伪屏；
+         * 3) 优先精确匹配 "DashboardMapDisplay"；
+         * 4) 次选名称含 dashboard / cluster / instrument / hdmi / dim / 仪表 的副屏；
+         * 5) 再次选携带 FLAG_PRESENTATION 标志或分辨率符合 1920x720 / 1280x480（宽长比 >= 2.2）的真实物理/虚拟仪表副屏（优先 displayId == 1）。
          */
         fun selectDashboardDisplay(candidates: List<DisplayCandidate>): DisplayCandidate? {
             val filtered = candidates.filter { candidate ->
                 candidate.displayId != Display.DEFAULT_DISPLAY &&
                     !candidate.name.startsWith(EXCLUDED_ACTIVITY_VIEW_PREFIX, ignoreCase = true) &&
+                    !candidate.name.startsWith("WifiDisplay", ignoreCase = true) &&
                     candidate.widthPx >= MIN_DIMENSION_PX &&
                     candidate.heightPx >= MIN_DIMENSION_PX
             }
+            if (filtered.isEmpty()) return null
+
             filtered.firstOrNull { it.name.equals(DASHBOARD_DISPLAY_NAME, ignoreCase = true) }?.let { return it }
-            return filtered.firstOrNull { candidate ->
+
+            filtered.firstOrNull { candidate ->
                 val lower = candidate.name.lowercase(Locale.US)
-                lower.contains("dashboard") || lower.contains("cluster") || lower.contains("instrument")
+                lower.contains("dashboard") ||
+                    lower.contains("cluster") ||
+                    lower.contains("instrument") ||
+                    lower.contains("hdmi") ||
+                    lower.contains("dim") ||
+                    candidate.name.contains("仪表")
+            }?.let { return it }
+
+            val presentationOrClusterAspect = filtered.filter { candidate ->
+                val aspect = candidate.widthPx.toFloat() / candidate.heightPx.coerceAtLeast(1).toFloat()
+                candidate.isPresentationDisplay ||
+                    (candidate.widthPx == FALLBACK_CLUSTER_WIDTH_PX && candidate.heightPx == FALLBACK_CLUSTER_HEIGHT_PX) ||
+                    (candidate.widthPx >= 1200 && aspect in 2.15f..3.6f)
             }
+            return presentationOrClusterAspect.minByOrNull { if (it.displayId == 1) 0 else it.displayId }
         }
     }
 }

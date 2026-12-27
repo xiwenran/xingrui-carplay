@@ -226,9 +226,29 @@ class AirPlaySession(
         return sendHidReport(AirPlayHid.MEDIA_HID_UID, AirPlayHid.mediaReport(0))
     }
 
-    fun sendTelephony(index: Int) {
-        sendHidReport(AirPlayHid.TELEPHONY_HID_UID, AirPlayHid.telephonyReport(index))
-        sendHidReport(AirPlayHid.TELEPHONY_HID_UID, AirPlayHid.telephonyReport(0))
+    fun sendTelephony(index: Int): Boolean {
+        if (closed.get()) return false
+        if (isMainThread()) {
+            return try {
+                hidExecutor.execute { sendTelephonyBlocking(index) }
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+        return sendTelephonyBlocking(index)
+    }
+
+    private fun sendTelephonyBlocking(index: Int): Boolean {
+        if (closed.get()) return false
+        val pressed = sendHidReport(AirPlayHid.TELEPHONY_HID_UID, AirPlayHid.telephonyReport(index))
+        if (!pressed) return false
+        try {
+            Thread.sleep(MEDIA_HID_HOLD_MILLIS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        return sendHidReport(AirPlayHid.TELEPHONY_HID_UID, AirPlayHid.telephonyReport(0))
     }
 
     fun invokeSiri(): Boolean {

@@ -9,12 +9,15 @@ import com.shilapi.xcertplay.airplay.AirPlayContact
  *   既彻底杜绝长队列积压延迟，又让 iOS SpringBoard 桌面翻页与高德地图甩动精准算出瞬时脱手速度（消除发粘感）；
  * - drain() 始终在 try/finally 内复位调度标记，并在 session 切换/断连时安全清空，永不死锁。
  */
-internal class TouchCoalescingQueue {
+internal class TouchCoalescingQueue(
+    private val maxTrailingMovesBeforeCoalesce: Int = DEFAULT_TRAILING_MOVE_WINDOW,
+) {
     private data class Entry(
         val isPureMove: Boolean,
         val contacts: List<AirPlayContact>,
     )
 
+    private val keepMoveWindow = maxTrailingMovesBeforeCoalesce.coerceAtLeast(2)
     private val lock = Any()
     private val queue = ArrayDeque<Entry>()
     private var drainScheduled = false
@@ -27,13 +30,10 @@ internal class TouchCoalescingQueue {
         val isPureMove = allDown && lastTouchSignature == sig
         lastTouchSignature = sig
 
-        if (isPureMove && queue.lastOrNull()?.isPureMove == true) {
-            val latestMove = queue.removeLast()
-            if (queue.lastOrNull()?.isPureMove == true) {
-                // 队尾已有连续 2 个 MOVE：淘汰较旧的倒数第 2 个，保留紧邻的连续 2 点以提供精准瞬时速度向量
-                queue.removeLast()
-            }
-            queue.addLast(latestMove)
+        if (isPureMove && countTrailingPureMovesLocked() >= keepMoveWindow) {
+            // 仅当信道拥塞导致连续未发出 MOVE 已超过 keepMoveWindow 时，才淘汰该连续段最老的 1 帧 MOVE，
+            // 信道畅通期 100% 零合批逐帧直发原始采样轨迹，拥塞期保留尾部连续采样保证脱手速度向量不丢失
+            evictOldestInTrailingMoveRunLocked()
             queue.addLast(Entry(isPureMove = true, contacts = contacts))
         } else {
             queue.addLast(Entry(isPureMove = isPureMove, contacts = contacts))
@@ -44,6 +44,25 @@ internal class TouchCoalescingQueue {
         } else {
             drainScheduled = true
             true
+        }
+    }
+
+    private fun countTrailingPureMovesLocked(): Int {
+        var count = 0
+        for (i in queue.size - 1 downTo 0) {
+            if (queue[i].isPureMove) count++ else break
+        }
+        return count
+    }
+
+    private fun evictOldestInTrailingMoveRunLocked() {
+        val temp = ArrayList<Entry>(keepMoveWindow)
+        while (queue.isNotEmpty() && queue.last().isPureMove) {
+            temp.add(queue.removeLast())
+        }
+        // temp.last() 即为当前连续 MOVE 段中最老的一帧，将其丢弃后把剩余较新的帧按原序放回
+        for (i in temp.size - 2 downTo 0) {
+            queue.addLast(temp[i])
         }
     }
 
@@ -93,5 +112,10 @@ internal class TouchCoalescingQueue {
             mask = mask or (1 shl (c.id and 0x17))
         }
         return ((contacts.size and 0x7F) shl 24) or mask or 1
+    }
+
+    companion object {
+        const val DEFAULT_TRAILING_MOVE_WINDOW = 2
+        const val FULL_FIDELITY_PASSTHROUGH_WINDOW = 6
     }
 }

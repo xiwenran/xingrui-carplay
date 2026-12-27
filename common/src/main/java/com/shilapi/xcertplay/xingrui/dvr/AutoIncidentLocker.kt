@@ -42,6 +42,7 @@ class AutoIncidentLocker(
         ABS_ACTIVE("ABS_ACTIVE", "ABS 防抱死介入"),
         TRACTION_CONTROL_ACTIVE("TCS_ACTIVE", "TCS 防滑介入"),
         SHARP_STEER("SHARP_STEER", "急转向闪避"),
+        MANUAL_EMERGENCY("MANUAL_LOCK", "手动紧急锁存"),
     }
 
     data class DrivingDynamicsSample(
@@ -167,6 +168,54 @@ class AutoIncidentLocker(
 
         dispatchReadyPendingIncidents()
         return incident
+    }
+
+    /**
+     * 车主主动点击「紧急锁存」一键锁定四向录像：
+     * - 若当前已有正在持续录制的分段，登记前 30s + 后 15s 锁存窗口，同时若磁盘已有最近一段已封口切片则立即保底拷贝；
+     * - 若当前无新录制分段、仅有已封口分段，则立即将最近一段已封口四路录像零转码锁存至 XingruiLockedEvents/。
+     */
+    fun triggerManualIncident(timestampMs: Long = System.currentTimeMillis()): PendingIncident? {
+        if (closed.get()) return null
+        val immediateTasks = mutableListOf<Pair<PendingIncident, List<SegmentEntry>>>()
+        val queuedOrImmediate: PendingIncident = synchronized(lock) {
+            val id = buildEventId(timestampMs, eventSeq.incrementAndGet())
+            val preStart = (timestampMs - preWindowMs).coerceAtLeast(0L)
+            val sealedRecent = segments.values
+                .filter { it.sealed }
+                .sortedByDescending { it.endEpochMs }
+            val overlappingSealed = sealedRecent
+                .filter { it.endEpochMs >= preStart }
+                .sortedBy { it.startEpochMs }
+            val hasUnsealedActive = segments.values.any { !it.sealed }
+            if (!hasUnsealedActive && (overlappingSealed.isNotEmpty() || sealedRecent.isNotEmpty())) {
+                val targetSegs = overlappingSealed.ifEmpty { listOf(sealedRecent.first()) }
+                val inc = PendingIncident(
+                    eventId = id,
+                    eventEpochMs = timestampMs,
+                    reasons = setOf(TriggerReason.MANUAL_EMERGENCY),
+                    windowStartMs = targetSegs.first().startEpochMs,
+                    windowEndMs = targetSegs.last().endEpochMs,
+                )
+                immediateTasks.add(inc to targetSegs)
+                inc
+            } else {
+                PendingIncident(
+                    eventId = id,
+                    eventEpochMs = timestampMs,
+                    reasons = setOf(TriggerReason.MANUAL_EMERGENCY),
+                    windowStartMs = preStart,
+                    windowEndMs = timestampMs + postWindowMs,
+                ).also { pendingIncidents.add(it) }
+            }
+        }
+        immediateTasks.forEach { (inc, segs) ->
+            ioExecutor.submit<LockedIncidentResult> {
+                copyIncidentSegmentsZeroTranscode(inc, segs)
+            }
+        }
+        dispatchReadyPendingIncidents()
+        return queuedOrImmediate
     }
 
     /** 主动检查并派发所有后 15s 分段已封口的待锁存事件。 */

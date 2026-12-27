@@ -241,6 +241,21 @@ class FlymeMediaCenterBridge(
     }
 
     /**
+     * 连上无线 CarPlay 会话瞬间主动向 Flyme MediaCenter 宣示在线音源焦点：
+     * 自动让原车后台自启的蓝牙音乐/伴听电台静音让位，同时不触碰原车蓝牙电话 HFP 链路。
+     */
+    fun requestPlaybackFocusIfNeeded() {
+        if (!started.get()) return
+        val sched = synchronized(stateLock) { workerScheduler } ?: return
+        sched.post {
+            val (proxy, tok) = synchronized(stateLock) { serviceProxy to clientToken }
+            if (proxy == null || tok == null) return@post
+            runCatching { proxy.updateCurrentSourceType(tok, SOURCE_TYPE_ONLINE) }
+            runCatching { proxy.requestPlay(tok) }
+        }
+    }
+
+    /**
      * 350ms CAS 原子切歌去重锁：
      * 供 IMusicClient、MediaSession 与语义按键广播共享，避免一次方向盘按键触发两次切歌。
      */

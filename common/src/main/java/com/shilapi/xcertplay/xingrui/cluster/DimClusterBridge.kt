@@ -129,6 +129,12 @@ class DimClusterBridge(
             className: String,
             enabled: Boolean,
         ): Boolean = false
+        fun reassertActiveDimPresentation(
+            displayId: Int,
+            appType: Int,
+            packageName: String,
+            className: String,
+        ): Boolean = false
         fun notifyTurnByTurnStopped(): Boolean = false
         fun pushMediaPlayback(media: ClusterDimMediaInfo): Boolean = false
         fun clearMediaPlayback(): Boolean = false
@@ -210,6 +216,22 @@ class DimClusterBridge(
         if (released || !adapter.isAvailable) return false
         runCatching {
             adapter.setPresentationToDimSwitch(appType, packageName, className, enabled)
+        }.getOrDefault(false)
+    }
+
+    /**
+     * 首帧上屏（对齐亿咖通 DASHBOARD_FIRST_DRAW）及前台飞屏活跃期轻量保活重申：
+     * 驱动仪表中央主区域从 ADAS 白色小车视图切入全屏地图投屏视图并保持不被仪表服务超时重置。
+     */
+    fun reassertActiveDimPresentation(
+        displayId: Int,
+        appType: Int,
+        packageName: String,
+        className: String,
+    ): Boolean = synchronized(lock) {
+        if (released || !adapter.isAvailable) return false
+        runCatching {
+            adapter.reassertActiveDimPresentation(displayId, appType, packageName, className)
         }.getOrDefault(false)
     }
 
@@ -552,45 +574,119 @@ class DimClusterBridge(
             lastSwitchClassName = className
             ensureConnected(dim)
             val targets = listOfNotNull(dim, resolveNaviInteraction(), resolveDimMenuInteraction())
+            var anyInvoked = false
             for (target in targets) {
-                val invoked = runCatching {
-                    val exact = runCatching {
-                        target.javaClass.getMethod(
-                            "setPresentationToDimSwitch",
-                            Int::class.javaPrimitiveType,
-                            String::class.java,
-                            String::class.java,
-                            Boolean::class.javaPrimitiveType,
-                        )
-                    }.getOrNull() ?: target.javaClass.methods.firstOrNull {
-                        it.name == "setPresentationToDimSwitch" && it.parameterCount == 4
-                    }
-                    if (exact != null) {
-                        exact.invoke(target, appType, packageName, className, enabled)
-                        true
-                    } else {
-                        false
-                    }
-                }.getOrDefault(false)
+                val invoked = invokeDimSwitchMethod(target, appType, packageName, className, enabled)
                 if (invoked) {
-                    pendingSwitchOnConnect = if (enabled && resolveNaviInteraction() == null) {
-                        PendingDimSwitch(appType, packageName, className, true)
-                    } else {
-                        null
-                    }
-                    if (enabled) {
-                        reassertPowerProjectionSource()
-                    }
-                    runCatching {
-                        Log.i(TAG, "setPresentationToDimSwitch ok appType=$appType enabled=$enabled")
-                    }
-                    return true
+                    anyInvoked = true
+                    break
                 }
+            }
+            // 同步请求 IDimMenuInteraction 将仪表中央主区域从「ADAS 车模视图」切入「全屏导航地图模式」（关闭时切回 0）
+            syncDimMenuFullMapMode(enabled = enabled)
+            if (anyInvoked) {
+                pendingSwitchOnConnect = if (enabled && resolveNaviInteraction() == null) {
+                    PendingDimSwitch(appType, packageName, className, true)
+                } else {
+                    null
+                }
+                if (enabled) {
+                    reassertPowerProjectionSource()
+                }
+                runCatching {
+                    Log.i(TAG, "setPresentationToDimSwitch ok appType=$appType pkg=$packageName enabled=$enabled")
+                }
+                return true
             }
             if (enabled) {
                 pendingSwitchOnConnect = PendingDimSwitch(appType, packageName, className, true)
             }
             return false
+        }
+
+        override fun reassertActiveDimPresentation(
+            displayId: Int,
+            appType: Int,
+            packageName: String,
+            className: String,
+        ): Boolean {
+            val dim = dimInstance ?: return false
+            ensureConnected(dim)
+            val targets = listOfNotNull(dim, resolveNaviInteraction(), resolveDimMenuInteraction())
+            var ok = false
+            // 1) 标准本应用包名 + APP_TYPE_AMAP (1) 优先重申（对齐 DiPlay-ECARX / coplay-ecarx 仪表保活机制）
+            val effectiveAppType = if (appType == APP_TYPE_DEFAULT) APP_TYPE_AMAP else appType
+            for (target in targets) {
+                if (invokeDimSwitchMethod(target, effectiveAppType, packageName, className, true)) {
+                    ok = true
+                    break
+                }
+            }
+            // 1.5) 若固件校验原车高德白名单包名，自动回退高德标识点亮中央主区域投屏开关
+            if (!ok && packageName != OEM_AMAP_PACKAGE) {
+                for (target in targets) {
+                    if (invokeDimSwitchMethod(target, APP_TYPE_AMAP, OEM_AMAP_PACKAGE, OEM_AMAP_MAIN_ACTIVITY, true)) {
+                        ok = true
+                        break
+                    }
+                }
+            }
+            // 2) 兼容部分亿咖通固件首参数传物理副屏 displayId（如 displayId=1）的 NaviDashboardManager 签名
+            if (displayId > 0 && displayId != effectiveAppType) {
+                for (target in targets) {
+                    if (invokeDimSwitchMethod(target, displayId, packageName, className, true)) {
+                        ok = true
+                        break
+                    }
+                }
+            }
+            // 3) 同步重申仪表菜单中央主视图切入全屏地图模式 & 电源投屏放行
+            if (syncDimMenuFullMapMode(enabled = true)) {
+                ok = true
+            }
+            reassertPowerProjectionSource()
+            return ok
+        }
+
+        private fun invokeDimSwitchMethod(
+            target: Any,
+            firstIntArg: Int,
+            packageName: String,
+            className: String,
+            enabled: Boolean,
+        ): Boolean = runCatching {
+            val exact = runCatching {
+                target.javaClass.getMethod(
+                    "setPresentationToDimSwitch",
+                    Int::class.javaPrimitiveType,
+                    String::class.java,
+                    String::class.java,
+                    Boolean::class.javaPrimitiveType,
+                )
+            }.getOrNull() ?: target.javaClass.methods.firstOrNull {
+                it.name == "setPresentationToDimSwitch" && it.parameterCount == 4
+            }
+            if (exact != null) {
+                exact.invoke(target, firstIntArg, packageName, className, enabled)
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+
+        /**
+         * 驱动 IDimMenuInteraction 将星瑞正前方 10.2" 仪表中央主区域（默认白色小车 ADAS 区）切至全屏地图视图：
+         * - 开启投屏时依次尝试 switchNaviMode(DIM_NAVI_MODE_FULL_MAP=2 / 1) 与 requestDimTheme/notifyNaviMode；
+         * - 退出投屏时 switchNaviMode(0) 恢复原车默认 ADAS 车模视图。
+         */
+        private fun syncDimMenuFullMapMode(enabled: Boolean): Boolean {
+            val menu = resolveDimMenuInteraction() ?: return false
+            return if (enabled) {
+                invokeBestMethod(menu, listOf("switchNaviMode", "setNaviMode"), arrayOf(DIM_NAVI_MODE_FULL_MAP)) ||
+                    invokeBestMethod(menu, listOf("switchNaviMode", "setNaviMode"), arrayOf(DIM_NAVI_MODE_MAP_CARD))
+            } else {
+                invokeBestMethod(menu, listOf("resetDimMenu", "switchNaviMode", "setNaviMode"), arrayOf(DIM_NAVI_MODE_DEFAULT))
+            }
         }
 
         override fun notifyTurnByTurnStopped(): Boolean {
@@ -860,6 +956,11 @@ class DimClusterBridge(
         const val DIRECTION_NORTH = 3
         const val APP_TYPE_DEFAULT = 0
         const val APP_TYPE_AMAP = 1
+        const val OEM_AMAP_PACKAGE = "com.autonavi.amapauto"
+        const val OEM_AMAP_MAIN_ACTIVITY = "com.autonavi.auto.remote.fill.UsbFillActivity"
+        const val DIM_NAVI_MODE_DEFAULT = 0
+        const val DIM_NAVI_MODE_MAP_CARD = 1
+        const val DIM_NAVI_MODE_FULL_MAP = 2
         const val DIM_MEDIA_SOURCE_TYPE = 36
         const val POWER_PROJECTION_REASON_NAVI = 2
 

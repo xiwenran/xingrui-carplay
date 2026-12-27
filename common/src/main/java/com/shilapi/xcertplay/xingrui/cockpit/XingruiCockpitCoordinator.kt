@@ -8,11 +8,13 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.media.AudioManager
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
 import android.view.Surface
+import androidx.core.content.FileProvider
 import com.shilapi.xcertplay.airplay.AirPlayDisplayConfig
 import com.shilapi.xcertplay.iap2.message.Iap2MediaRemoteCommand
 import com.shilapi.xcertplay.iap2.message.Iap2NowPlayingState
@@ -186,6 +188,7 @@ data class CockpitUiSnapshot(
     val isParkedSafeForVideo: Boolean = false,
     val usbDvrAutoRecordEnabled: Boolean = true,
     val usbDvrRecordingActive: Boolean = false,
+    val dvrEmergencyFeedback: String? = null,
     val parkSummaryEnabled: Boolean = true,
     val parkSummaryToast: ParkTripSummaryToast? = null,
 )
@@ -418,10 +421,7 @@ object XingruiCockpitCoordinator {
             climateController = climate
             Thread(
                 {
-                    val connected = runCatching { climate.start() }.getOrDefault(false)
-                    if (connected && !strSleeping) {
-                        runCatching { climate.onVehicleIgnitionOn() }
-                    }
+                    runCatching { climate.start() }
                 },
                 "xingrui-climate-connect",
             ).apply {
@@ -440,7 +440,8 @@ object XingruiCockpitCoordinator {
             }
             val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             clusterMapPrefEnabled = prefs.getBoolean(KEY_CLUSTER_MAP_ENABLED, true)
-            turnBlindSpotPrefEnabled = prefs.getBoolean(KEY_TURN_BLIND_SPOT_ENABLED, true)
+            // 自研转向盲区小窗默认关闭，转向补盲与 360 统一交给原车零冲突处理，后台仅保留四路 U 盘静默记录与避让状态机
+            turnBlindSpotPrefEnabled = false
             usbDvrAutoRecordPref = prefs.getBoolean(KEY_USB_DVR_AUTO_RECORD, true)
             parkSummaryPrefEnabled = prefs.getBoolean(KEY_PARK_SUMMARY_ENABLED, true)
             avnOffPaused = false
@@ -591,10 +592,7 @@ object XingruiCockpitCoordinator {
                 startLightSensorListenerLocked(ctx)
                 Thread(
                     {
-                        val ok = runCatching { climateController?.start() == true }.getOrDefault(false)
-                        if (ok && !strSleeping) {
-                            runCatching { climateController?.onVehicleIgnitionOn() }
-                        }
+                        runCatching { climateController?.start() }
                     },
                     "xingrui-climate-reconnect",
                 ).apply {
@@ -609,10 +607,12 @@ object XingruiCockpitCoordinator {
 
     /** 前台轻量步进（仅在 Activity RESUMED 期调用，退后台/熄火 0 唤醒）。 */
     fun tickForeground() {
-        val (climate, blindSpot) = synchronized(lock) {
-            if (strSleeping) null to null else climateController to turnBlindSpotController
+        val (climate, blindSpot, clusterCtrl) = synchronized(lock) {
+            if (strSleeping) Triple(null, null, null)
+            else Triple(climateController, turnBlindSpotController, clusterMapController)
         }
         runCatching { climate?.tick() }
+        runCatching { clusterCtrl?.reassertProjectionIfActive() }
         val st = runCatching { blindSpot?.tick() }.getOrNull()
         if (st != null) {
             SharedBdstarEvsPipeline.updateAttachPolicy(
@@ -641,6 +641,11 @@ object XingruiCockpitCoordinator {
             mainHandler.removeCallbacks(endMediaAudioRunnable)
             mainHandler.removeCallbacks(publishMediaPlayingRunnable)
             mainHandler.removeCallbacks(blindSpotHoldTickRunnable)
+            mainHandler.removeCallbacks(clearDvrEmergencyFeedbackRunnable)
+            dvrEmergencyFeedbackBanner = null
+            latestNowPlayingSnapshot = null
+            latestClusterArtworkTransferId = -1
+            latestClusterArtworkUri = null
             telephonyStreamActive = false
             mediaAudioActive = false
             if (_uiState.value.isMediaAudioPlaying) {
@@ -873,38 +878,122 @@ object XingruiCockpitCoordinator {
         return dispatchRemoteMediaCommand(command)
     }
 
+    @Volatile private var latestNowPlayingSnapshot: Iap2NowPlayingState? = null
+    @Volatile private var latestClusterArtworkTransferId: Int = -1
+    @Volatile private var latestClusterArtworkUri: Uri? = null
+
+    private val DIM_ARTWORK_CONSUMER_PACKAGES = listOf(
+        "se.cevt.dimsupportservice",
+        "ecarx.xsf.mediacenter",
+        "com.ecarx.systemui",
+        "com.android.systemui",
+    )
+
+    /** 连上无线 CarPlay 会话时主动宣告媒体中心在线音源焦点，自动压停原车后台乱播的蓝牙音乐/伴听（保留蓝牙电话 HFP）。 */
+    fun onCarPlayWirelessSessionActive() {
+        val bridge = synchronized(lock) { if (strSleeping) null else flymeMediaBridge }
+        runCatching { bridge?.requestPlaybackFocusIfNeeded() }
+    }
+
     fun onCarPlayNowPlayingUpdated(state: Iap2NowPlayingState?) {
+        latestNowPlayingSnapshot = state
         val (mediaBridge, clusterCtrl) = synchronized(lock) {
             if (strSleeping) null to null else flymeMediaBridge to clusterMapController
         }
-        runCatching { mediaBridge?.updateNowPlaying(state) }
+        val matchedArt = latestClusterArtworkUri?.takeIf {
+            state != null && (state.artworkFileTransferId == null || state.artworkFileTransferId == latestClusterArtworkTransferId)
+        }
+        runCatching { mediaBridge?.updateNowPlaying(state = state, artworkUri = matchedArt) }
         if (clusterCtrl != null) {
             if (state == null) {
                 runCatching { synchronized(lock) { clusterBridge }?.clearMediaPlayback() }
             } else {
-                val title = state.title?.takeIf { it.isNotBlank() }
-                    ?: state.appName?.takeIf { it.isNotBlank() }
-                    ?: ""
-                if (title.isNotEmpty() || !state.artist.isNullOrBlank()) {
-                    val playing = state.status == Iap2PlaybackStatus.PLAYING ||
-                        state.status == Iap2PlaybackStatus.SEEKING_FORWARD ||
-                        state.status == Iap2PlaybackStatus.SEEKING_BACKWARD
-                    runCatching {
-                        clusterCtrl.publishMediaMetadata(
-                            DimClusterBridge.ClusterDimMediaInfo(
-                                title = title,
-                                artist = state.artist.orEmpty(),
-                                album = state.album.orEmpty(),
-                                durationMs = (state.durationMillis ?: 0L).coerceAtLeast(0L),
-                                isPlaying = playing,
-                                queueIndex = (state.queueIndex ?: -1L).toInt(),
-                            ),
-                        )
-                    }
-                }
+                publishClusterMediaWithCurrentArtwork(clusterCtrl, state)
             }
         }
     }
+
+    /**
+     * 对标 DiPlay-ECARX 专辑封面投仪表：接收 iAP2 Session-12 专辑封面字节，
+     * 原子写入应用 cacheDir 单文件缓存并通过 FileProvider 授权给亿咖通仪表服务，令 10.2" 仪表音乐卡同步展示高清封面。
+     */
+    fun onCarPlayArtworkUpdated(fileTransferId: Int, imageBytes: ByteArray) {
+        if (strSleeping || imageBytes.isEmpty() || imageBytes.size > MAX_CLUSTER_ARTWORK_BYTES) return
+        val ctx = appContext ?: return
+        Thread(
+            {
+                if (strSleeping) return@Thread
+                val uri = runCatching {
+                    val dir = File(ctx.cacheDir, "cluster_artwork").apply { mkdirs() }
+                    dir.listFiles()?.forEach { old ->
+                        if (old.name != "cover_$fileTransferId.jpg") runCatching { old.delete() }
+                    }
+                    val target = File(dir, "cover_$fileTransferId.jpg")
+                    val tmp = File(dir, "cover_$fileTransferId.tmp")
+                    tmp.writeBytes(imageBytes)
+                    if (target.exists()) target.delete()
+                    check(tmp.renameTo(target))
+                    val contentUri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", target)
+                    for (pkg in DIM_ARTWORK_CONSUMER_PACKAGES) {
+                        runCatching {
+                            ctx.grantUriPermission(pkg, contentUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                    }
+                    contentUri
+                }.getOrNull() ?: return@Thread
+
+                latestClusterArtworkTransferId = fileTransferId
+                latestClusterArtworkUri = uri
+                val state = latestNowPlayingSnapshot
+                val (mediaBridge, clusterCtrl) = synchronized(lock) {
+                    if (strSleeping) null to null else flymeMediaBridge to clusterMapController
+                }
+                if (state != null &&
+                    (state.artworkFileTransferId == null || state.artworkFileTransferId == fileTransferId)
+                ) {
+                    runCatching { mediaBridge?.updateNowPlaying(state = state, artworkUri = uri) }
+                    if (clusterCtrl != null) {
+                        publishClusterMediaWithCurrentArtwork(clusterCtrl, state)
+                    }
+                }
+            },
+            "xingrui-cluster-artwork",
+        ).apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun publishClusterMediaWithCurrentArtwork(
+        clusterCtrl: ClusterMapPresentationController,
+        state: Iap2NowPlayingState,
+    ) {
+        val title = state.title?.takeIf { it.isNotBlank() }
+            ?: state.appName?.takeIf { it.isNotBlank() }
+            ?: ""
+        if (title.isEmpty() && state.artist.isNullOrBlank()) return
+        val playing = state.status == Iap2PlaybackStatus.PLAYING ||
+            state.status == Iap2PlaybackStatus.SEEKING_FORWARD ||
+            state.status == Iap2PlaybackStatus.SEEKING_BACKWARD
+        val matchedArtwork = latestClusterArtworkUri?.takeIf {
+            state.artworkFileTransferId == null || state.artworkFileTransferId == latestClusterArtworkTransferId
+        }
+        runCatching {
+            clusterCtrl.publishMediaMetadata(
+                DimClusterBridge.ClusterDimMediaInfo(
+                    title = title,
+                    artist = state.artist.orEmpty(),
+                    album = state.album.orEmpty(),
+                    durationMs = (state.durationMillis ?: 0L).coerceAtLeast(0L),
+                    isPlaying = playing,
+                    queueIndex = (state.queueIndex ?: -1L).toInt(),
+                    artworkUri = matchedArtwork,
+                ),
+            )
+        }
+    }
+
+    private const val MAX_CLUSTER_ARTWORK_BYTES = 1_536 * 1024
 
     fun resolveClusterAirPlayDisplayConfig(): AirPlayDisplayConfig? {
         val (enabled, ctrl, bridge) = synchronized(lock) {
@@ -1035,18 +1124,11 @@ object XingruiCockpitCoordinator {
             val known = speedSignalObservedFlag || _uiState.value.isEmulatorDemo
             Triple(climateController?.internalActuator, latestSpeedKmh, known)
         }
-        if (!speedKnown) {
-            return BdstarAvmBridge.OemFullscreen360Result(
-                triggered = false,
-                channel = BdstarAvmBridge.Oem360TriggerChannel.BLOCKED,
-                blockedReason = "speed_signal_unverified",
-                message = "尚未收到实时车速信号，请使用车上实体 360 按键开启",
-            )
-        }
+        // 车速尚未确认时严禁传入 actuator 写 VHAL 0x2140A654，但允许零总线写风险的 EAS AvmAPI / 原厂 Activity 通道照常唤起
         return BdstarAvmBridge.requestOemFullscreen360(
             context = context,
-            actuator = actuator,
-            currentSpeedKmh = speedKmh,
+            actuator = if (speedKnown) actuator else null,
+            currentSpeedKmh = if (speedKnown) speedKmh else 0f,
             sessionCoordinator = avmSessionController,
         )
     }
@@ -1284,9 +1366,11 @@ object XingruiCockpitCoordinator {
                         }
                     }
                 }
-                // 主动首读核心车况初值（严禁把仅回调属性 0x2140A668 放入 initialKeys 静态直读！）
+                // 主动首读核心车况初值（含驻车 0 km/h 初值；严禁把仅回调属性 0x2140A668 放入 initialKeys 静态直读！）
                 if (backend.isConnected && !strSleeping) {
                     val initialKeys = listOf(
+                        PropertyKey(VHAL_VEHICLE_SPEED, 0),
+                        PropertyKey(VHAL_VEHICLE_SPEED_VENDOR, 0),
                         PropertyKey(LiveVehicleSignalsSnapshot.PROP_FUEL_PERCENT_VENDOR, 0),
                         PropertyKey(LiveVehicleSignalsSnapshot.PROP_COOLANT_OIL_TEMP_VENDOR, 0),
                         PropertyKey(LiveVehicleSignalsSnapshot.PROP_BATTERY_12V_RAW, 0),
@@ -1941,7 +2025,9 @@ object XingruiCockpitCoordinator {
             LiveVehicleSignalsSnapshot.PROP_DRIVE_MODE_CANDIDATE -> {
                 val rawMode = (raw as? Number)?.toInt() ?: return
                 val mapped = XingruiVehicleActuator.DriveModeCalibration.DEFAULT.modeForRawValue(rawMode)
-                climateController?.onVehicleIgnitionOn(mapped)
+                if (mapped != null) {
+                    climateController?.syncObservedDriveMode(mapped)
+                }
             }
             VHAL_VEHICLE_SPEED -> {
                 val rawFloat = (raw as? Number)?.toFloat() ?: return
@@ -2071,10 +2157,6 @@ object XingruiCockpitCoordinator {
                 val decodedRpm = LiveVehicleSignalsSnapshot.decodeEngineRpm(raw)?.roundToInt()
                 if (decodedRpm != null && decodedRpm > 0) {
                     latestEngineRpm = decodedRpm
-                    if (decodedRpm >= 450 && !strSleeping) {
-                        // 发动机已真实着车运转（怠速 >= 450 RPM）：若此前 ACC 通电期因 0 RPM 未恢复默认驾驶模式，此处单次幂等恢复
-                        runCatching { climateController?.onVehicleIgnitionOn() }
-                    }
                     synchronized(lock) { evaluateGuardAndPublishLocked(nowMs) }
                 }
             }
@@ -2281,7 +2363,11 @@ object XingruiCockpitCoordinator {
                         cachedLockedIncidentCount = it.lockedIncidentCount
                     }.preferredRoot
                     indexRecentDvrSegmentsQuietly(root, locker)
-                    locker.onDynamicsSample(sample)
+                    val pending = locker.onDynamicsSample(sample)
+                    if (pending != null) {
+                        val reasonLabel = pending.reasons.firstOrNull()?.label ?: "紧急事件"
+                        publishDvrEmergencyFeedback("检测到$reasonLabel · 正在锁定前后四向录像至 U 盘防覆盖区")
+                    }
                 },
                 "xingrui-dvr-incident-check",
             ).apply {
@@ -2289,8 +2375,81 @@ object XingruiCockpitCoordinator {
                 start()
             }
         } else {
-            locker.onDynamicsSample(sample)
+            val pending = locker.onDynamicsSample(sample)
+            if (pending != null) {
+                val reasonLabel = pending.reasons.firstOrNull()?.label ?: "紧急事件"
+                publishDvrEmergencyFeedback("检测到$reasonLabel · 正在锁定前后四向录像")
+            }
         }
+    }
+
+    @Volatile private var dvrEmergencyFeedbackBanner: String? = null
+    private val clearDvrEmergencyFeedbackRunnable = Runnable {
+        synchronized(lock) {
+            dvrEmergencyFeedbackBanner = null
+            refreshUiSnapshotLocked()
+        }
+    }
+
+    private fun publishDvrEmergencyFeedback(message: String, durationMs: Long = 4_800L) {
+        if (strSleeping) return
+        synchronized(lock) {
+            dvrEmergencyFeedbackBanner = message
+            refreshUiSnapshotLocked()
+        }
+        mainHandler.removeCallbacks(clearDvrEmergencyFeedbackRunnable)
+        mainHandler.postDelayed(clearDvrEmergencyFeedbackRunnable, durationMs)
+    }
+
+    /** 一键手动紧急锁存当前四向 U 盘录像分段（快捷车控与设置页通用，立即反馈并落盘至 XingruiLockedEvents/）。 */
+    fun triggerManualEmergencyDvrLock(): String {
+        if (strSleeping) return "车机休眠中"
+        val ctx = appContext
+        val extDir = SharedBdstarEvsPipeline.currentExternalDvrDir
+            ?: ctx?.let { runCatching { SharedBdstarEvsPipeline.resolveWritableExternalUsbDvrDir(it) }.getOrNull() }
+        if (extDir == null || !extDir.exists()) {
+            val msg = "未检测到车载 U 盘，插入 U 盘后自动录制并支持一键紧急锁存"
+            publishDvrEmergencyFeedback(msg)
+            return msg
+        }
+        synchronized(lock) {
+            ensureIncidentLockerForRootLocked(extDir)
+        }
+        val locker = synchronized(lock) { incidentLocker }
+        if (locker == null) {
+            val msg = "记录仪锁存器初始化中，请稍候重试"
+            publishDvrEmergencyFeedback(msg)
+            return msg
+        }
+        Thread(
+            {
+                indexRecentDvrSegmentsQuietly(extDir, locker)
+                val pending = locker.triggerManualIncident(System.currentTimeMillis())
+                val msg = if (pending != null) {
+                    if (SharedBdstarEvsPipeline.isRecordingActive) {
+                        "已登记紧急锁存（含前30秒+后15秒四路画面），当前分段封口后自动存入防覆盖区"
+                    } else {
+                        "正在将最近四路录像片段锁定至 U 盘「紧急锁定」防覆盖区…"
+                    }
+                } else {
+                    "当前暂无可锁存录像分段，正在后台持续录制四路画面"
+                }
+                publishDvrEmergencyFeedback(msg)
+            },
+            "xingrui-dvr-manual-lock",
+        ).apply {
+            isDaemon = true
+            start()
+        }
+        return "已触发四路录像紧急锁存"
+    }
+
+    /** 当 AirPlay 111 仪表副屏视频流首帧就绪时通知仪表桥重申投屏状态（对齐亿咖通 DASHBOARD_FIRST_DRAW）。 */
+    fun onClusterStreamFirstFrameReady() {
+        val ctrl = synchronized(lock) {
+            if (strSleeping) null else clusterMapController
+        }
+        runCatching { ctrl?.onAltScreenStreamReady() }
     }
 
     private fun indexRecentDvrSegmentsQuietly(dvrRoot: File, locker: AutoIncidentLocker) {
@@ -2542,6 +2701,7 @@ object XingruiCockpitCoordinator {
             },
             usbDvrAutoRecordEnabled = usbDvrAutoRecordPref,
             usbDvrRecordingActive = SharedBdstarEvsPipeline.isRecordingActive,
+            dvrEmergencyFeedback = dvrEmergencyFeedbackBanner,
             parkSummaryEnabled = parkSummaryPrefEnabled,
         )
     }
@@ -2552,12 +2712,18 @@ object XingruiCockpitCoordinator {
         runCatching { current?.close() }
         incidentLocker = AutoIncidentLocker(
             sourceDir = dvrRoot,
-            onEventLocked = {
+            onEventLocked = { result ->
                 val count = runCatching {
                     File(dvrRoot, AutoIncidentLocker.LOCKED_DIR_NAME)
                         .listFiles()?.count { !it.name.startsWith(".") && (it.isFile || it.isDirectory) } ?: 0
                 }.getOrDefault(cachedLockedIncidentCount + 1)
                 cachedLockedIncidentCount = count
+                if (result.errorMessage == null && result.copiedFiles.isNotEmpty()) {
+                    val reasonLabel = result.reasons.firstOrNull()?.label ?: "紧急事件"
+                    publishDvrEmergencyFeedback(
+                        "已锁存四路录像（$reasonLabel · ${result.copiedFiles.size}段）→ 设置「记录仪与视频 → 紧急锁定」可回放",
+                    )
+                }
                 synchronized(lock) { refreshUiSnapshotLocked() }
             },
         )
@@ -2571,10 +2737,19 @@ object XingruiCockpitCoordinator {
                 val extUsbDvrDir = runCatching {
                     SharedBdstarEvsPipeline.resolveWritableExternalUsbDvrDir(appCtx)
                 }.getOrNull()
+                if (extUsbDvrDir != null) {
+                    synchronized(lock) {
+                        if (!strSleeping) ensureIncidentLockerForRootLocked(extUsbDvrDir)
+                    }
+                }
                 SharedBdstarEvsPipeline.configureUsbAutoRecording(
                     externalDvrDir = extUsbDvrDir,
                     enabled = usbDvrAutoRecordPref,
-                    onSegmentFinalized = { refreshDvrStorageAsync(appCtx) },
+                    onSegmentFinalized = { sealedFile ->
+                        val activeLocker = synchronized(lock) { incidentLocker }
+                        runCatching { activeLocker?.onSegmentSealed(sealedFile, System.currentTimeMillis()) }
+                        refreshDvrStorageAsync(appCtx)
+                    },
                 )
                 val resolved = runCatching { DvrStorageResolver.resolveAsyncSafe(appCtx) }.getOrNull() ?: return@Thread
                 cachedDvrResolution = resolved

@@ -6,6 +6,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,7 +20,9 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -30,7 +33,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
@@ -73,6 +82,7 @@ fun XingruiClimateDrawerSheet(
     clusterFlyActive: Boolean = false,
     onToggleClusterFly: () -> Unit = {},
     onOpenLive360Modal: (() -> Unit)? = null,
+    onEmergencyLockDvr: (() -> Unit)? = null,
     onOpenSettings: () -> Unit = onDismiss,
     onOpenDvrQr: (() -> Unit)? = null,
     autoDismissDelayMs: Long = AUTO_DISMISS_IDLE_MS,
@@ -121,7 +131,8 @@ fun XingruiClimateDrawerSheet(
                     cornerRadius = 44.dp,
                     modifier = Modifier
                         .width(1240.dp)
-                        .height(584.dp)
+                        .heightIn(max = 584.dp)
+                        .fillMaxHeight(0.86f)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
@@ -213,7 +224,7 @@ fun XingruiClimateDrawerSheet(
                                 .fillMaxHeight(),
                             verticalArrangement = Arrangement.spacedBy(24.dp),
                         ) {
-                            // 第 1 层：左半宽屏幕亮度滑条 + 右半并排 [飞屏] 与 [360] 快捷大胶囊（零顶栏切换！）
+                            // 第 1 层：左半宽屏幕亮度滑条 + 右半并排 [飞屏] 与 [360] 大胶囊（移除鸡肋手动锁存键）
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -247,11 +258,7 @@ fun XingruiClimateDrawerSheet(
                                     tokens = tokens,
                                     onClick = {
                                         onDismiss()
-                                        if (onOpenLive360Modal != null) {
-                                            onOpenLive360Modal()
-                                        } else {
-                                            onLaunchCar360()
-                                        }
+                                        onLaunchCar360()
                                     },
                                     modifier = Modifier
                                         .weight(0.56f)

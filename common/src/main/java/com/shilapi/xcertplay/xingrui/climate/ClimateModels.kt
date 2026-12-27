@@ -44,7 +44,7 @@ enum class ClimateDrawerTab(val title: String) {
 /** 持久化舒适车控用户偏好（可在设置或抽屉内即时调整）。 */
 data class ClimatePreferences(
     val preferredDriveMode: XingruiVehicleActuator.DriveMode = XingruiVehicleActuator.DriveMode.COMFORT,
-    val autoRestoreDriveModeOnIgnition: Boolean = true,
+    val autoRestoreDriveModeOnIgnition: Boolean = false,
     val driveModeCalibration: XingruiVehicleActuator.DriveModeCalibration =
         XingruiVehicleActuator.DriveModeCalibration.DEFAULT,
     val autoSeatComfortOnStart: Boolean = true,
@@ -97,7 +97,7 @@ data class ClimateCockpitState(
     // 驾驶模式
     val driveMode: XingruiVehicleActuator.DriveMode = XingruiVehicleActuator.DriveMode.COMFORT,
     val preferredDriveMode: XingruiVehicleActuator.DriveMode = XingruiVehicleActuator.DriveMode.COMFORT,
-    val autoRestoreDriveModeOnIgnition: Boolean = true,
+    val autoRestoreDriveModeOnIgnition: Boolean = false,
     // 双区空调
     val hvacPowerOn: Boolean = true,
     val acEnabled: Boolean = false,

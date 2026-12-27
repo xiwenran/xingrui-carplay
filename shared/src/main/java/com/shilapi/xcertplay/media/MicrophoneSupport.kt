@@ -5,6 +5,9 @@ import android.media.AudioFormat as AndroidAudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
+import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.util.concurrent.atomic.AtomicBoolean
@@ -13,30 +16,87 @@ import kotlin.math.pow
 
 internal const val MICROPHONE_CAPTURE_RATE_HZ = 16_000
 
-internal fun openMicrophoneRecorder(sampleRate: Int, requestedBufferBytes: Int): AudioRecord {
+internal data class OpenedMicrophoneSession(
+    val recorder: AudioRecord,
+    val audioSource: Int,
+    val effectsHandle: Closeable,
+)
+
+/**
+ * 车机通话与 Siri 录音硬件级回声消除打开链路：
+ * 1) 优先请求 VOICE_COMMUNICATION 以激活车机音频 DSP 硬件回声消除（彻底消除车内喇叭外放灌入顶棚麦造成的通话回音），
+ *    若固件不支持该 source 则依次回退 VOICE_RECOGNITION -> MIC；
+ * 2) 自动在 audioSessionId 上挂载系统硬件 AcousticEchoCanceler 与 NoiseSuppressor，关闭时成对 release。
+ */
+internal fun openMicrophoneSessionWithAec(
+    sampleRate: Int,
+    requestedBufferBytes: Int,
+): OpenedMicrophoneSession {
     val minBuffer = AudioRecord.getMinBufferSize(
         sampleRate,
         AndroidAudioFormat.CHANNEL_IN_MONO,
         AndroidAudioFormat.ENCODING_PCM_16BIT,
     )
     check(minBuffer > 0) { "microphone unavailable at $sampleRate Hz" }
-    val recorder = AudioRecord.Builder()
-        .setAudioSource(MediaRecorder.AudioSource.MIC)
-        .setAudioFormat(
-            AndroidAudioFormat.Builder()
-                .setEncoding(AndroidAudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(sampleRate)
-                .setChannelMask(AndroidAudioFormat.CHANNEL_IN_MONO)
-                .build(),
-        )
-        .setBufferSizeInBytes(maxOf(minBuffer * 2, requestedBufferBytes))
-        .build()
-    if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-        recorder.release()
-        error("microphone recorder failed to initialize")
+    val bufferBytes = maxOf(minBuffer * 2, requestedBufferBytes)
+    val sources = intArrayOf(
+        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+        MediaRecorder.AudioSource.VOICE_RECOGNITION,
+        MediaRecorder.AudioSource.MIC,
+    )
+    var chosenRecorder: AudioRecord? = null
+    var chosenSource = MediaRecorder.AudioSource.MIC
+    for (src in sources) {
+        val candidate = runCatching {
+            AudioRecord.Builder()
+                .setAudioSource(src)
+                .setAudioFormat(
+                    AndroidAudioFormat.Builder()
+                        .setEncoding(AndroidAudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AndroidAudioFormat.CHANNEL_IN_MONO)
+                        .build(),
+                )
+                .setBufferSizeInBytes(bufferBytes)
+                .build()
+        }.getOrNull() ?: continue
+        if (candidate.state == AudioRecord.STATE_INITIALIZED) {
+            chosenRecorder = candidate
+            chosenSource = src
+            break
+        } else {
+            runCatching { candidate.release() }
+        }
     }
-    return recorder
+    val recorder = chosenRecorder ?: error("microphone recorder failed to initialize")
+    val sessionId = recorder.audioSessionId
+    val aec = runCatching {
+        if (AcousticEchoCanceler.isAvailable()) {
+            AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
+        } else {
+            null
+        }
+    }.getOrNull()
+    val ns = runCatching {
+        if (NoiseSuppressor.isAvailable()) {
+            NoiseSuppressor.create(sessionId)?.apply { enabled = true }
+        } else {
+            null
+        }
+    }.getOrNull()
+    Log.i(
+        "xcertplay-mic",
+        "opened microphone source=$chosenSource rate=${sampleRate}Hz aec=${aec?.enabled == true} ns=${ns?.enabled == true}",
+    )
+    val effects = Closeable {
+        runCatching { aec?.release() }
+        runCatching { ns?.release() }
+    }
+    return OpenedMicrophoneSession(recorder = recorder, audioSource = chosenSource, effectsHandle = effects)
 }
+
+internal fun openMicrophoneRecorder(sampleRate: Int, requestedBufferBytes: Int): AudioRecord =
+    openMicrophoneSessionWithAec(sampleRate, requestedBufferBytes).recorder
 
 object MicrophoneGain {
     const val MIN_PERCENT = 50

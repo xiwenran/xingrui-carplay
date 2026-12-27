@@ -125,4 +125,29 @@ class TouchCoalescingQueueTest {
         assertTrue(reusedFast === reuse)
         assertArrayEquals(expectedSecond, reusedFast)
     }
+
+    @Test
+    fun fullFidelityPassthroughWindowEmitsEverySampleWhenUncongestedAndEvictsOldestWhenBacklogged() {
+        val q = TouchCoalescingQueue(maxTrailingMovesBeforeCoalesce = 6)
+        assertTrue(q.enqueue(down(0.10)))
+        for (i in 1..6) {
+            assertFalse(q.enqueue(down(0.10 + i * 0.05)))
+        }
+        assertFalse(q.enqueue(up(0.40)))
+        val firstDrain = mutableListOf<List<AirPlayContact>>()
+        q.drain(canContinue = { true }, send = { firstDrain.add(it) })
+        assertEquals(8, firstDrain.size)
+
+        assertTrue(q.enqueue(down(0.05)))
+        for (i in 1..8) {
+            assertFalse(q.enqueue(down(0.10 * i)))
+        }
+        assertFalse(q.enqueue(up(0.80)))
+        val secondDrain = mutableListOf<List<AirPlayContact>>()
+        q.drain(canContinue = { true }, send = { secondDrain.add(it) })
+        assertEquals(1 + 6 + 1, secondDrain.size)
+        assertEquals(0.30, secondDrain[1][0].x, 1e-6)
+        assertEquals(0.80, secondDrain[6][0].x, 1e-6)
+        assertFalse(secondDrain[7][0].down)
+    }
 }

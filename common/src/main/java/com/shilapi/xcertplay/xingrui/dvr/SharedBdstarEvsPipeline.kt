@@ -50,7 +50,10 @@ object SharedBdstarEvsPipeline {
     const val USB_DVR_DIR_NAME = "XingruiDVR"
     private const val PART_SUFFIX = ".part"
     private const val SEGMENT_DURATION_MS = 60_000L
-    private const val RECORD_FRAME_INTERVAL_MS = 66L // ~15fps
+    private const val MAX_DEFERRED_SEGMENT_DURATION_MS = 64_000L
+    private const val RECORD_FRAME_INTERVAL_MS = 66L // ~15fps 常规巡航
+    private const val TOUCH_YIELD_RECORD_FRAME_INTERVAL_MS = 140L // ~7fps 主屏触控翻页优先让路期
+    private const val TOUCH_PRIORITY_YIELD_WINDOW_MS = 750L
     private const val RECORD_BITRATE_BPS = 4_000_000
     private const val RECORD_FPS = 15
     private const val MIN_FREE_USB_BYTES = 1_536L * 1024L * 1024L // 1.5 GB
@@ -58,6 +61,7 @@ object SharedBdstarEvsPipeline {
 
     private val lock = Any()
     private val strSleeping = AtomicBoolean(false)
+    @Volatile private var mainScreenYieldUntilElapsedMs: Long = 0L
 
     @Volatile private var mayAttachToBdstar: Boolean = true
     @Volatile private var avnOffPaused: Boolean = false
@@ -135,6 +139,34 @@ object SharedBdstarEvsPipeline {
 
     fun setFisheyeUndistort(enabled: Boolean) {
         fisheyeUndistortEnabled = enabled
+    }
+
+    /**
+     * 主屏 60fps 帧率绝对优先调度入口（无锁 0 开销）：
+     * 当车主手指在 CarPlay 桌面滑动或处于脱手惯性滚动期（750ms 窗口）时，
+     * 后台 U 盘录像编码器自动降帧让出 E02 硬件编解码器与内存带宽，并顺延 MediaMuxer 分段封尾刷盘，消除桌面翻页微掉帧。
+     */
+    fun notifyMainScreenInteractiveTouch(nowElapsedMs: Long = SystemClock.elapsedRealtime()) {
+        val targetDeadline = nowElapsedMs + TOUCH_PRIORITY_YIELD_WINDOW_MS
+        if (targetDeadline > mainScreenYieldUntilElapsedMs) {
+            mainScreenYieldUntilElapsedMs = targetDeadline
+        }
+    }
+
+    internal fun resolveEffectiveRecordIntervalMs(nowElapsedMs: Long, yieldUntilElapsedMs: Long): Long =
+        if (nowElapsedMs < yieldUntilElapsedMs) TOUCH_YIELD_RECORD_FRAME_INTERVAL_MS else RECORD_FRAME_INTERVAL_MS
+
+    internal fun shouldFinalizeSegmentNow(
+        segmentElapsedMs: Long,
+        nowElapsedMs: Long,
+        yieldUntilElapsedMs: Long,
+    ): Boolean {
+        if (segmentElapsedMs < SEGMENT_DURATION_MS) return false
+        // 滑动动画期内最多顺延 4s 封尾，避免慢速 U 盘 fsync 在手指划屏瞬间抢占 IO 总线
+        if (nowElapsedMs < yieldUntilElapsedMs && segmentElapsedMs < MAX_DEFERRED_SEGMENT_DURATION_MS) {
+            return false
+        }
+        return true
     }
 
     /**
@@ -349,6 +381,10 @@ object SharedBdstarEvsPipeline {
 
         fun startOnGlThread() {
             if (closed || strSleeping.get()) return
+            // 降为后台线程优先级，确保绝不抢占主屏 60fps CarPlay 视频硬解与触控 URGENT_DISPLAY 核心
+            runCatching {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+            }
             if (!initEglAndShaders()) {
                 publishStreamState(EvsStreamUiState.SERVICE_OFFLINE)
                 return
@@ -433,16 +469,18 @@ object SharedBdstarEvsPipeline {
                 }
             }
 
-            // 2) 零拷贝绘制到外置 U 盘硬件 H.264 编码器（~15fps，每 60s 原子封尾切片）
+            // 2) 零拷贝绘制到外置 U 盘硬件 H.264 编码器（常态 ~15fps，主屏滑动期自动退让至 ~7fps 并延后封尾 IO）
             val dir = externalWritableDvrDir
             if (recordingPreferenceEnabled && !strSleeping.get() && dir != null && dir.canWrite()) {
                 if (!isEncoderRunning) {
                     startNewEncoderSegment(dir)
                 }
+                val yieldDeadline = mainScreenYieldUntilElapsedMs
+                val effectiveInterval = resolveEffectiveRecordIntervalMs(now, yieldDeadline)
                 if (isEncoderRunning && encoderEglSurface != EGL14.EGL_NO_SURFACE &&
-                    now - lastRecordFrameMs >= RECORD_FRAME_INTERVAL_MS
+                    now - lastRecordFrameMs >= effectiveInterval
                 ) {
-                    if (now - segmentStartElapsedMs >= SEGMENT_DURATION_MS) {
+                    if (shouldFinalizeSegmentNow(now - segmentStartElapsedMs, now, yieldDeadline)) {
                         stopAndFinalizeCurrentSegment(abortFast = false)
                         startNewEncoderSegment(dir)
                     }

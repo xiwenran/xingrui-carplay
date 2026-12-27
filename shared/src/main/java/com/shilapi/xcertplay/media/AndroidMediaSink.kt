@@ -869,6 +869,9 @@ private class AudioRenderer(
     private var prebufferBytes = 0
     private var startThresholdBytes = 0
     private var fadeApplied = false
+    private var fadeTotalFrames = 0
+    private var fadeCompletedFrames = 0
+    private var lastPcmWriteAtNs = 0L
     private var droppedPacketsLogged = false
     private var firstAacPayloadLogged = false
     private var firstOpusShortPacketLogged = false
@@ -1183,9 +1186,23 @@ private class AudioRenderer(
                     "head=${data.copyOfRange(offset, end).toHexString()}",
             )
         }
-        if (!fadeApplied) {
-            applyFadeIn(data, offset, length)
+        val nowWriteNs = System.nanoTime()
+        val gapExceeded = lastPcmWriteAtNs != 0L && (nowWriteNs - lastPcmWriteAtNs) >= AUDIO_GAP_REFADE_THRESHOLD_NS
+        lastPcmWriteAtNs = nowWriteNs
+        if (!fadeApplied || gapExceeded) {
+            fadeTotalFrames = maxOf(1, format.sampleRate * MICRO_FADE_DURATION_MS / 1000)
+            fadeCompletedFrames = 0
             fadeApplied = true
+        }
+        if (fadeCompletedFrames < fadeTotalFrames) {
+            fadeCompletedFrames = applyStereoAlignedFadeIn(
+                data = data,
+                offset = offset,
+                length = length,
+                channels = if (format.channels >= 2) 2 else 1,
+                startFrame = fadeCompletedFrames,
+                totalFadeFrames = fadeTotalFrames,
+            )
         }
         AudioDspHook.processInPlace(data, offset, length, format.sampleRate, if (format.channels >= 2) 2 else 1, format.audioType)
         var written = 0
@@ -1236,6 +1253,8 @@ private class AudioRenderer(
             playbackStarted = false
             prebufferBytes = 0
             fadeApplied = false
+            fadeCompletedFrames = 0
+            lastPcmWriteAtNs = 0L
             Log.i(TAG, "audio forwarded remotely type=${format.payloadType}")
         }
         tap.onAudioPcm(stream, format.sampleRate, if (format.channels >= 2) 2 else 1, data, offset, length)
@@ -1284,15 +1303,15 @@ private class AudioRenderer(
     }
 
     private fun applyFadeIn(data: ByteArray, offset: Int, length: Int) {
-        val samples = (length - length % 2) / 2
-        val fadeSamples = minOf(samples, maxOf(1, format.sampleRate / 100))
-        for (index in 0 until fadeSamples) {
-            val position = offset + index * 2
-            val sample = (data[position].toInt() and 0xff) or (data[position + 1].toInt() shl 8)
-            val scaled = (sample.toLong() * (index + 1) / fadeSamples).toInt()
-            data[position] = scaled.toByte()
-            data[position + 1] = (scaled shr 8).toByte()
-        }
+        val total = maxOf(1, format.sampleRate * MICRO_FADE_DURATION_MS / 1000)
+        applyStereoAlignedFadeIn(
+            data = data,
+            offset = offset,
+            length = length,
+            channels = if (format.channels >= 2) 2 else 1,
+            startFrame = 0,
+            totalFadeFrames = total,
+        )
     }
 
     private fun byteSwapS16(source: ByteArray): ByteArray {
@@ -1350,10 +1369,47 @@ private class AudioRenderer(
         const val MIN_START_BUFFER_BYTES = 4 * 1024
         const val PREBUFFER_WRITE_CHUNK_BYTES = 2 * 1024
         const val AUDIO_TIMESTAMP_INTERVAL_NS = 200_000_000L
+        const val AUDIO_GAP_REFADE_THRESHOLD_NS = 180_000_000L
+        const val MICRO_FADE_DURATION_MS = 22
         const val NANOS_PER_SECOND = 1_000_000_000L
         const val BYTES_PER_PCM_16_SAMPLE = 2
         const val UINT32_MASK = 0xffff_ffffL
         const val UINT32_HALF_RANGE = 0x8000_0000L
         const val UINT32_MODULUS = 0x1_0000_0000L
     }
+}
+
+/**
+ * 立体声/单声道帧对齐跨包平滑线性淡入（纯 JVM 可单测）：
+ * 消除首次起播及无线弱信号 RTP 丢包断流 (>180ms underrun) 重同步瞬间的「啪」脉冲爆音。
+ */
+fun applyStereoAlignedFadeIn(
+    data: ByteArray,
+    offset: Int,
+    length: Int,
+    channels: Int,
+    startFrame: Int,
+    totalFadeFrames: Int,
+): Int {
+    if (totalFadeFrames <= 0 || startFrame >= totalFadeFrames || length < 2) return totalFadeFrames
+    val ch = channels.coerceIn(1, 2)
+    val bytesPerFrame = ch * 2
+    val availableFrames = (length - offset.coerceAtLeast(0).let { 0 }) / bytesPerFrame
+    val framesToProcess = minOf(availableFrames, totalFadeFrames - startFrame)
+    var frameIdx = 0
+    while (frameIdx < framesToProcess) {
+        val currentStep = startFrame + frameIdx + 1
+        val frameBase = offset + frameIdx * bytesPerFrame
+        for (c in 0 until ch) {
+            val pos = frameBase + c * 2
+            if (pos + 1 >= offset + length || pos + 1 >= data.size) break
+            val sample = ((data[pos].toInt() and 0xff) or (data[pos + 1].toInt() shl 8)).toShort().toInt()
+            val scaled = (sample * currentStep / totalFadeFrames)
+                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            data[pos] = scaled.toByte()
+            data[pos + 1] = (scaled ushr 8).toByte()
+        }
+        frameIdx++
+    }
+    return startFrame + frameIdx
 }

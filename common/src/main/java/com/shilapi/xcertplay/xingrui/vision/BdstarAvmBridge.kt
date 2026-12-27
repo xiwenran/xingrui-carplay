@@ -75,6 +75,26 @@ object BdstarAvmBridge {
     val isOem360OpenedByApp: Boolean
         get() = avmOpenedByAppFlag.get()
 
+    /**
+     * 判断 `requestOemFullscreen360` 返回值是否属于 500ms 连点防抖冷却期：
+     * 冷却期内静默吞掉重复按键，不重复拉起 Activity 也不弹报错 Toast。
+     */
+    fun isOem360CooldownThrottled(result: OemFullscreen360Result): Boolean {
+        if (result.triggered) return false
+        val reason = result.blockedReason.orEmpty()
+        return reason.startsWith("cooldown_") || reason.startsWith("actuator_throttled_")
+    }
+
+    /**
+     * 判断 `requestOemFullscreen360` 未触发时是否继续回退拉起原车 360 Activity（`OneOSAvmApp / cn.carlinx.avm`）：
+     * `BLOCKED` 限速/未知车速闸门仅用于拦截底层 CAN/VHAL `0x2140A654` 寄存器盲写；
+     * 标准 Android Intent 拉起原车 360 应用不写任何总线信号且由原厂应用自身管控车速门禁，除已触发与防抖冷却外一律放行。
+     */
+    fun shouldFallbackToOem360Activity(result: OemFullscreen360Result): Boolean {
+        if (result.triggered) return false
+        return !isOem360CooldownThrottled(result)
+    }
+
     /** 仅用于测试重置防抖与开闭跟踪状态。 */
     internal fun resetOem360TriggerStateForTest() {
         synchronized(oemAvmLock) {

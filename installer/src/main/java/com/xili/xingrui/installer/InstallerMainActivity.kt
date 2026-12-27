@@ -604,8 +604,15 @@ class InstallerMainActivity : Activity() {
     private fun launchInstalledCarPlay() {
         val launchIntent = packageManager.getLaunchIntentForPackage(InstallerPolicy.TARGET_CARPLAY_PACKAGE)
         if (launchIntent != null) {
-            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            runCatching { startActivity(launchIntent) }
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            val launched = runCatching {
+                startActivity(launchIntent)
+                true
+            }.getOrDefault(false)
+            if (launched) {
+                // 启动主程序后立即移除安装助手自身任务栈，彻底消除 Flyme Auto 底栏「回到星瑞安装助手」返回胶囊
+                runCatching { finishAndRemoveTask() }.onFailure { finish() }
+            }
         } else {
             showFeedback("尚未检测到已安装的星瑞 CarPlay，请先点击一键安装", isError = true)
         }

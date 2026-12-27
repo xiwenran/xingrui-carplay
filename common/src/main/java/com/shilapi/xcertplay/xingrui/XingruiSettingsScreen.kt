@@ -42,6 +42,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -84,11 +87,11 @@ enum class XingruiSettingsTab(
     val badgeTopColor: Color,
     val badgeBottomColor: Color,
 ) {
-    CAMERA("记录仪与视频", R.drawable.ic_ms_play_circle, Color(0xFF5E7BFF), Color(0xFF3652F5)),
-    AUTOMATION("智能与双屏", R.drawable.ic_ms_cast, Color(0xFF44DB69), Color(0xFF24B44B)),
-    DISPLAY("显示与亮度", R.drawable.ic_xr_sun, Color(0xFF45BEFF), Color(0xFF0A84FF)),
-    AUDIO("音效设置", R.drawable.ic_ms_graphic_eq, Color(0xFFFF5A7F), Color(0xFFFA2350)),
-    WIRELESS("连接与更新", R.drawable.ic_ms_wifi, Color(0xFF58B8DB), Color(0xFF3E7B9E)),
+    CAMERA("记录仪与视频", R.drawable.ic_ms_play_circle, Color(0xFF5E5CE6), Color(0xFF4845D2)),
+    AUTOMATION("智能与双屏", R.drawable.ic_ms_cast, Color(0xFF34C759), Color(0xFF248A3D)),
+    DISPLAY("显示与亮度", R.drawable.ic_xr_sun, Color(0xFF32ADE6), Color(0xFF007AFF)),
+    AUDIO("音效设置", R.drawable.ic_ms_graphic_eq, Color(0xFFFF375F), Color(0xFFD70035)),
+    WIRELESS("连接与更新", R.drawable.ic_ms_wifi, Color(0xFF0A84FF), Color(0xFF0060DF)),
 }
 
 data class XingruiSettingsState(
@@ -100,6 +103,7 @@ data class XingruiSettingsState(
     val quickCapsuleEnabled: Boolean,
     val highRefreshRate: Boolean,
     val appearanceMode: XingruiPreset.AppearanceMode,
+    val oemIconPreset: XingruiPreset.OemIconPreset = XingruiPreset.OemIconPreset.APPLE_OFFICIAL,
     val safeAreaConfigured: Boolean,
     val wirelessEnabled: Boolean,
     val hotspotMode: WirelessHotspotMode,
@@ -153,6 +157,7 @@ data class XingruiSettingsActions(
     val onQuickCapsuleChange: (Boolean) -> Unit,
     val onHighRefreshChange: (Boolean) -> Unit,
     val onAppearanceChange: (XingruiPreset.AppearanceMode) -> Unit,
+    val onOemIconPresetChange: (XingruiPreset.OemIconPreset) -> Unit = {},
     val onOpenSafeAreaEditor: () -> Unit,
     val onWirelessChange: (Boolean) -> Unit,
     val onHotspotModeChange: (WirelessHotspotMode) -> Unit,
@@ -214,6 +219,7 @@ data class XingruiSettingsActions(
     val onSetBoomBandOffset: (bandIndex: Int, offsetDb: Float) -> Unit = { _, _ -> },
     val onResetBoomBandOffsets: () -> Unit = {},
     val onToggleUsbDvrAutoRecord: (Boolean) -> Unit = {},
+    val onTriggerEmergencyDvrLock: () -> Unit = {},
     val onToggleParkSummaryEnabled: (Boolean) -> Unit = {},
     val onSetSeatPresetLinkTempEnabled: (Boolean) -> Unit = {},
     val onStepDefaultSeatVentLevel: (Int) -> Unit = {},
@@ -325,7 +331,7 @@ fun XingruiSettingsScreen(
                                             horizontalArrangement = Arrangement.spacedBy(18.dp),
                                         ) {
                                             CarPlayGradientBadge(
-                                                iconRes = tab.iconRes,
+                                                tab = tab,
                                                 topColor = tab.badgeTopColor,
                                                 bottomColor = tab.badgeBottomColor,
                                             )
@@ -938,56 +944,6 @@ private fun SettingsAutomationDualScreenPane(
     val cs = state.climateState
     PanePageTitle("智能与双屏", tokens)
 
-    PaneSectionTitle("启动默认驾驶模式", tokens)
-    SettingsGroupCard(tokens = tokens) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            val driveModes = XingruiVehicleActuator.DriveMode.entries
-            val curModeIdx = driveModes.indexOf(cs.preferredDriveMode).coerceAtLeast(0)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "车辆启动偏爱模式",
-                    color = tokens.inkPrimary,
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-                Text(
-                    text = cs.lastStatusBanner ?: "默认「${cs.preferredDriveMode.label}」",
-                    color = tokens.inkSecondary,
-                    fontSize = 18.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            XingruiSegmentedBar(
-                options = driveModes.map { it.label },
-                selectedIndex = curModeIdx,
-                onSelected = { idx ->
-                    val target = driveModes[idx]
-                    actions.onSelectPreferredDriveMode(target)
-                },
-                tokens = tokens,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-        SettingsHairline(tokens)
-        IosSettingToggleRow(
-            title = "启动车辆自动恢复默认模式",
-            tagText = if (cs.autoRestoreDriveModeOnIgnition) "已解锁 · 点火单次" else "仅手动",
-            checked = cs.autoRestoreDriveModeOnIgnition,
-            onCheckedChange = actions.onToggleAutoRestoreDriveMode,
-            tokens = tokens,
-        )
-    }
-
     PaneSectionTitle("双屏飞屏与行车辅助", tokens)
     SettingsGroupCard(tokens = tokens) {
         IosSettingToggleRow(
@@ -999,24 +955,16 @@ private fun SettingsAutomationDualScreenPane(
         )
         SettingsHairline(tokens)
         IosSettingToggleRow(
-            title = "低速打转向灯自动弹 360 盲区画面",
-            tagText = "< 35 km/h",
-            checked = state.turnBlindSpotEnabled,
-            onCheckedChange = actions.onTurnBlindSpotChange,
-            tokens = tokens,
-        )
-        SettingsHairline(tokens)
-        IosSettingToggleRow(
-            title = "方向盘自定义按键（*）一键唤醒全景 360",
-            tagText = if (state.steeringStarKey360Enabled) "短按 * 键" else "已关",
+            title = "方向盘自定义按键（*）一键唤起原车 360 环视",
+            tagText = if (state.steeringStarKey360Enabled) "短按 * 键 · 零冲突" else "已关",
             checked = state.steeringStarKey360Enabled,
             onCheckedChange = actions.onSteeringStarKey360Change,
             tokens = tokens,
         )
         SettingsHairline(tokens)
         IosSettingToggleRow(
-            title = "U 盘接入时自动循环录制四路 360 行车记录",
-            tagText = if (state.cockpit.usbDvrRecordingActive) "录制中" else "自动就绪",
+            title = "U 盘接入时后台静默录制四向 360 行车记录（急刹/ABS 自动防覆盖锁存）",
+            tagText = if (state.cockpit.usbDvrRecordingActive) "四向录制中" else "插 U 盘即录",
             checked = state.cockpit.usbDvrAutoRecordEnabled,
             onCheckedChange = actions.onToggleUsbDvrAutoRecord,
             tokens = tokens,
@@ -1102,146 +1050,6 @@ private fun SettingsAutomationDualScreenPane(
     }
 }
 
-@Composable
-private fun DriveModeStepCaptureBlock(
-    state: XingruiSettingsState,
-    actions: XingruiSettingsActions,
-    tokens: XingruiTokens,
-) {
-    val recorded = state.capturedDriveModeLabels
-    val count = recorded.size
-    val allFourDone = count >= 4
-    val defaultHint = "先点车子当前所在档位作 ① 号基准，再去原车每切一档点对应按钮（顺序不限）"
-    val subtitle = state.driveModeCaptureStatus.ifBlank { defaultHint }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 24.dp, vertical = 18.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(end = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(
-                    text = "4 档驾驶模式按键记录（已录 ${count.coerceAtMost(4)} / 4 档）",
-                    color = tokens.inkPrimary,
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = subtitle,
-                    color = if (allFourDone) tokens.brandGreenText else tokens.inkSecondary,
-                    fontSize = 18.sp,
-                    fontWeight = if (allFourDone) FontWeight.Medium else FontWeight.Normal,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                if (count > 0) {
-                    LiquidBentoTile(
-                        active = false,
-                        onClick = actions.onClearDriveModeCapture,
-                        tokens = tokens,
-                        cornerRadius = 23.dp,
-                        modifier = Modifier.height(46.dp),
-                    ) { fg, _ ->
-                        Box(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .padding(horizontal = 18.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text("重录", color = fg, fontSize = 19.sp, fontWeight = FontWeight.Medium)
-                        }
-                    }
-                }
-                if (allFourDone) {
-                    SmallPillButton(
-                        label = "导出 U 盘",
-                        onClick = actions.onExportProbe,
-                        tokens = tokens,
-                    )
-                }
-            }
-        }
-
-        val orderBadges = listOf("①", "②", "③", "④")
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            XingruiVehicleActuator.DriveMode.entries.forEach { mode ->
-                val label = mode.label
-                val orderIdx = recorded.indexOf(label)
-                val isRecorded = orderIdx >= 0
-                val isBusy = state.capturingDriveModeLabel == label
-
-                LiquidBentoTile(
-                    active = isRecorded,
-                    onClick = {
-                        if (state.capturingDriveModeLabel == null) {
-                            actions.onCaptureDriveModeStep(label)
-                        }
-                    },
-                    tokens = tokens,
-                    cornerRadius = 27.dp,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(56.dp),
-                ) { fg, _ ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
-                    ) {
-                        if (isRecorded) {
-                            Box(
-                                modifier = Modifier
-                                    .size(9.dp)
-                                    .clip(CircleShape)
-                                    .background(tokens.iosSwitchGreen),
-                            )
-                        }
-                        val display = when {
-                            isBusy -> "记录中…"
-                            orderIdx == 0 -> "${orderBadges[0]} $label · 基准"
-                            orderIdx in 1..3 -> "${orderBadges[orderIdx]} $label ✓"
-                            isRecorded -> "$label ✓"
-                            else -> "记录 · $label"
-                        }
-                        Text(
-                            text = display,
-                            color = fg,
-                            fontSize = 20.sp,
-                            fontWeight = if (isRecorded) FontWeight.SemiBold else FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
 // =========================================================================================
 // 显示与亮度页
 // =========================================================================================
@@ -1320,6 +1128,26 @@ private fun SettingsDisplayPane(
                 options = clarities.map { it.label },
                 selectedIndex = cIdx,
                 onSelected = { idx -> actions.onClarityChange(clarities[idx]) },
+                tokens = tokens,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        SettingsHairline(tokens)
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp, vertical = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Text("CarPlay 左侧车标样式", color = tokens.inkPrimary, fontSize = 24.sp, fontWeight = FontWeight.Medium)
+            val iconPresets = XingruiPreset.OemIconPreset.entries
+            val iconIdx = iconPresets.indexOf(state.oemIconPreset).coerceAtLeast(0)
+            XingruiSegmentedBar(
+                options = iconPresets.map { it.label },
+                selectedIndex = iconIdx,
+                onSelected = { idx -> actions.onOemIconPresetChange(iconPresets[idx]) },
                 tokens = tokens,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -1593,7 +1421,7 @@ private fun SettingsWirelessAndUpdatePane(
 
 @Composable
 private fun CarPlayGradientBadge(
-    @DrawableRes iconRes: Int,
+    tab: XingruiSettingsTab,
     topColor: Color,
     bottomColor: Color,
     modifier: Modifier = Modifier,
@@ -1607,7 +1435,145 @@ private fun CarPlayGradientBadge(
             .background(Brush.verticalGradient(listOf(topColor, bottomColor))),
         contentAlignment = Alignment.Center,
     ) {
-        LvIcon(icon = iconRes, tint = Color.White, size = 28.dp)
+        AppleSfSettingsTabGlyph(tab = tab, tint = Color.White, modifier = Modifier.size(27.dp))
+    }
+}
+
+/**
+ * 纯正 Apple iOS / SF Symbols 官方风格设置一级菜单矢量图标（取代原安卓 Material 图标）：
+ * - CAMERA: SF Symbol `video.fill`（圆角摄影机身 + 右侧梯形取景锥）
+ * - AUTOMATION: SF Symbol `car.fill`（苹果原生座舱圆润正视轿车 + 双圆灯）
+ * - DISPLAY: SF Symbol `sun.max.fill`（中心圆阳 + 8 道圆头光芒）
+ * - AUDIO: SF Symbol `waveform`（Apple Music 标志性 5 柱对称圆头声波）
+ * - WIRELESS: SF Symbol `wifi`（iOS 标准三层同心圆头扇弧 + 底圆点）
+ */
+@Composable
+private fun AppleSfSettingsTabGlyph(
+    tab: XingruiSettingsTab,
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        when (tab) {
+            XingruiSettingsTab.CAMERA -> {
+                drawRoundRect(
+                    color = tint,
+                    topLeft = Offset(w * 0.10f, h * 0.25f),
+                    size = Size(w * 0.54f, h * 0.50f),
+                    cornerRadius = CornerRadius(w * 0.13f, w * 0.13f),
+                )
+                val cone = Path().apply {
+                    moveTo(w * 0.67f, h * 0.41f)
+                    lineTo(w * 0.90f, h * 0.28f)
+                    lineTo(w * 0.90f, h * 0.72f)
+                    lineTo(w * 0.67f, h * 0.59f)
+                    close()
+                }
+                drawPath(cone, color = tint)
+            }
+            XingruiSettingsTab.AUTOMATION -> {
+                val car = Path().apply {
+                    moveTo(w * 0.19f, h * 0.46f)
+                    lineTo(w * 0.27f, h * 0.26f)
+                    cubicTo(w * 0.29f, h * 0.22f, w * 0.33f, h * 0.20f, w * 0.38f, h * 0.20f)
+                    lineTo(w * 0.62f, h * 0.20f)
+                    cubicTo(w * 0.67f, h * 0.20f, w * 0.71f, h * 0.22f, w * 0.73f, h * 0.26f)
+                    lineTo(w * 0.81f, h * 0.46f)
+                    cubicTo(w * 0.87f, h * 0.48f, w * 0.90f, h * 0.53f, w * 0.90f, h * 0.60f)
+                    lineTo(w * 0.90f, h * 0.72f)
+                    lineTo(w * 0.10f, h * 0.72f)
+                    lineTo(w * 0.10f, h * 0.60f)
+                    cubicTo(w * 0.10f, h * 0.53f, w * 0.13f, h * 0.48f, w * 0.19f, h * 0.46f)
+                    close()
+                }
+                drawPath(car, color = tint)
+                drawRoundRect(
+                    color = tint,
+                    topLeft = Offset(w * 0.15f, h * 0.69f),
+                    size = Size(w * 0.15f, h * 0.14f),
+                    cornerRadius = CornerRadius(w * 0.04f, w * 0.04f),
+                )
+                drawRoundRect(
+                    color = tint,
+                    topLeft = Offset(w * 0.70f, h * 0.69f),
+                    size = Size(w * 0.15f, h * 0.14f),
+                    cornerRadius = CornerRadius(w * 0.04f, w * 0.04f),
+                )
+                val cutout = Color(0xFF289D43)
+                val glass = Path().apply {
+                    moveTo(w * 0.27f, h * 0.44f)
+                    lineTo(w * 0.33f, h * 0.29f)
+                    lineTo(w * 0.67f, h * 0.29f)
+                    lineTo(w * 0.73f, h * 0.44f)
+                    close()
+                }
+                drawPath(glass, color = cutout)
+                drawCircle(color = cutout, radius = w * 0.062f, center = Offset(w * 0.24f, h * 0.59f))
+                drawCircle(color = cutout, radius = w * 0.062f, center = Offset(w * 0.76f, h * 0.59f))
+            }
+            XingruiSettingsTab.DISPLAY -> {
+                drawCircle(color = tint, radius = w * 0.21f, center = Offset(w * 0.50f, h * 0.50f))
+                val rayStroke = w * 0.085f
+                val r1 = w * 0.31f
+                val r2 = w * 0.44f
+                for (i in 0 until 8) {
+                    val rad = Math.toRadians((i * 45.0))
+                    val c = kotlin.math.cos(rad).toFloat()
+                    val s = kotlin.math.sin(rad).toFloat()
+                    drawLine(
+                        color = tint,
+                        start = Offset(w * 0.50f + c * r1, h * 0.50f + s * r1),
+                        end = Offset(w * 0.50f + c * r2, h * 0.50f + s * r2),
+                        strokeWidth = rayStroke,
+                        cap = StrokeCap.Round,
+                    )
+                }
+            }
+            XingruiSettingsTab.AUDIO -> {
+                val barStroke = w * 0.105f
+                val xs = floatArrayOf(0.16f, 0.33f, 0.50f, 0.67f, 0.84f)
+                val halfHeights = floatArrayOf(0.13f, 0.27f, 0.38f, 0.24f, 0.15f)
+                for (i in xs.indices) {
+                    val x = w * xs[i]
+                    val hh = h * halfHeights[i]
+                    drawLine(
+                        color = tint,
+                        start = Offset(x, h * 0.50f - hh),
+                        end = Offset(x, h * 0.50f + hh),
+                        strokeWidth = barStroke,
+                        cap = StrokeCap.Round,
+                    )
+                }
+            }
+            XingruiSettingsTab.WIRELESS -> {
+                val arcStroke = w * 0.095f
+                drawArc(
+                    color = tint,
+                    startAngle = 225f,
+                    sweepAngle = 90f,
+                    useCenter = false,
+                    topLeft = Offset(w * 0.06f, h * 0.18f),
+                    size = Size(w * 0.88f, h * 0.88f),
+                    style = Stroke(width = arcStroke, cap = StrokeCap.Round),
+                )
+                drawArc(
+                    color = tint,
+                    startAngle = 225f,
+                    sweepAngle = 90f,
+                    useCenter = false,
+                    topLeft = Offset(w * 0.21f, h * 0.35f),
+                    size = Size(w * 0.58f, h * 0.58f),
+                    style = Stroke(width = arcStroke, cap = StrokeCap.Round),
+                )
+                drawCircle(
+                    color = tint,
+                    radius = w * 0.075f,
+                    center = Offset(w * 0.50f, h * 0.76f),
+                )
+            }
+        }
     }
 }
 
