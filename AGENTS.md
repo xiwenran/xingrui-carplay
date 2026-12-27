@@ -1,11 +1,11 @@
 # 星瑞 CarPlay（xingrui-carplay）项目规范
 
-2025 款吉利星瑞东方曜 1.5TD 昆仑版（亿咖通 E02 芯片 / `IHU623G` / Flyme Auto / Android 9 API 28）独立维护的全栈无线 CarPlay 与原生座舱融合系统（包名 `com.xili.xingrui.carplay`）。本项目起源于 `shilapi/xcertplay`，现已完全解绑上游演进，可直接深度定制包括 `shared/` 音视频协议核在内的全部模块。
+2025 款吉利星瑞东方曜 1.5TD 昆仑版（亿咖通 E02 芯片 / `IHU623G` / Flyme Auto / Android 9 API 28）独立维护的全栈无线 CarPlay 与原生座舱融合系统（包名 `com.xili.xingrui.carplay`），可直接深度定制包括 `shared/` 音视频协议核在内的全部模块。
 
 ## 项目坐标
 
-- **定位与仓库映射**：`~/xingrui-carplay/` ↔ GitHub `xiwenran/xingrui-carplay`（完全独立维护，不再迁就上游目录约束）
-- **唯一进度真源与双篇核心方案**：`docs/roadmap.md`（进度与里程碑）、`docs/product-plan.md`（完整产品方案）、`docs/technical-plan.md`（完整技术架构与 E02 性能优化方案）、`docs/e02-database-catalog.md`（全车 5 套数据库零遗漏字典）、`docs/probes/ihu623g_v010_probe.txt`（实车 VHAL 与硬件探测基线）
+- **定位与仓库映射**：`~/xingrui-carplay/` ↔ GitHub `xiwenran/xingrui-carplay`（独立维护全栈无线 CarPlay 与原生座舱融合系统）
+- **唯一进度真源与本地硬件字典**：`docs/roadmap.md`（进度与里程碑）、`docs/e02-database-catalog.md`（全车 5 套数据库零遗漏字典）、`docs/probes/ihu623g_v010_probe.txt`（实车 VHAL 与硬件探测基线）
 - **Obsidian 常青指南与唯一方案**：`~/Obsidian/PersonalWiki/方案/工程项目/星瑞CarPlay-产品与技术方案.md`、`~/Obsidian/PersonalWiki/操作/25款吉利星瑞昆仑版无盒子CarPlay安装与工具指南.md`
 - **本机配套制盘工具箱**：`~/乱七八糟/xingrui-carplay-tool/`
 - **项目使用说明**：`README_XINGRUI.md`
