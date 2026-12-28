@@ -34,6 +34,38 @@ object LanApkInstaller {
         data class Failed(val message: String) : InstallOutcome()
     }
 
+    fun hasPrivilegedInstallGrant(context: Context): Boolean {
+        val appContext = context.applicationContext ?: context
+        return android.os.Process.myUid() == android.os.Process.SYSTEM_UID ||
+            ContextCompat.checkSelfPermission(
+                appContext,
+                "android.permission.INSTALL_PACKAGES",
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+
+    internal fun needsUnknownSourcesPermission(
+        sdkInt: Int,
+        hasPrivilegedGrant: Boolean,
+        canRequestPackageInstalls: Boolean,
+    ): Boolean = !hasPrivilegedGrant &&
+        sdkInt >= Build.VERSION_CODES.O &&
+        !canRequestPackageInstalls
+
+    fun needsUnknownSourcesPermission(context: Context): Boolean {
+        val appContext = context.applicationContext ?: context
+        if (hasPrivilegedInstallGrant(appContext)) return false
+        val canInstall = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            appContext.packageManager.canRequestPackageInstalls()
+        } else {
+            true
+        }
+        return needsUnknownSourcesPermission(
+            sdkInt = Build.VERSION.SDK_INT,
+            hasPrivilegedGrant = false,
+            canRequestPackageInstalls = canInstall,
+        )
+    }
+
     fun installConfirmedApk(
         context: Context,
         apkFile: File,
@@ -43,16 +75,7 @@ object LanApkInstaller {
             return InstallOutcome.Failed("待安装 APK 文件不存在或不可读")
         }
         val appContext = context.applicationContext
-        val hasPrivilegedInstallGrant = android.os.Process.myUid() == android.os.Process.SYSTEM_UID ||
-            ContextCompat.checkSelfPermission(
-                appContext,
-                "android.permission.INSTALL_PACKAGES",
-            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-
-        if (!hasPrivilegedInstallGrant &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            !appContext.packageManager.canRequestPackageInstalls()
-        ) {
+        if (needsUnknownSourcesPermission(appContext)) {
             val permIntent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:${appContext.packageName}"),

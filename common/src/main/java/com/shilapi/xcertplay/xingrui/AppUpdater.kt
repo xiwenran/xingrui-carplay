@@ -3,7 +3,6 @@ package com.shilapi.xcertplay.xingrui
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.provider.Settings
 import com.shilapi.xcertplay.xingrui.core.LogSanitizer
 import com.shilapi.xcertplay.xingrui.update.LanApkInstaller
@@ -170,9 +169,7 @@ object AppUpdater {
             val expectedHex = normalizeSha256(release.expectedSha256)
                 ?: throw IllegalStateException("缺少合法的 64 位 SHA-256 校验摘要")
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                !context.packageManager.canRequestPackageInstalls()
-            ) {
+            if (LanApkInstaller.needsUnknownSourcesPermission(context)) {
                 withContext(Dispatchers.Main) {
                     openUnknownSourcesSettings(context)
                 }

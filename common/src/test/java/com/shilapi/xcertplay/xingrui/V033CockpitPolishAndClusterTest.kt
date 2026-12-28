@@ -11,6 +11,7 @@ import com.shilapi.xcertplay.xingrui.cluster.DimClusterBridge
 import com.shilapi.xcertplay.xingrui.core.FlymeSystemBarController
 import com.shilapi.xcertplay.xingrui.dvr.AutoIncidentLocker
 import com.shilapi.xcertplay.xingrui.dvr.SharedBdstarEvsPipeline
+import com.shilapi.xcertplay.xingrui.update.LanApkInstaller
 import com.shilapi.xcertplay.xingrui.vision.BdstarAvmBridge
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -358,5 +359,43 @@ class V033CockpitPolishAndClusterTest {
         )
         assertEquals(BdstarAvmBridge.Oem360TriggerChannel.BLOCKED, highSpeedRes.channel)
         assertTrue(BdstarAvmBridge.shouldFallbackToOem360Activity(highSpeedRes))
+    }
+
+    @Test
+    fun privilegedSystemInstallBypassesUnknownSourcesGateOnFlymeAuto() {
+        // 1) Flyme Auto Android 9 (API 28) uid 1000 / INSTALL_PACKAGES 系统共签应用：
+        //    即便 canRequestPackageInstalls 返回 false，也必须放行在线更新与扫码升级，不触发隐藏的系统未知来源开关页
+        assertFalse(
+            LanApkInstaller.needsUnknownSourcesPermission(
+                sdkInt = 28,
+                hasPrivilegedGrant = true,
+                canRequestPackageInstalls = false,
+            ),
+        )
+
+        // 2) 非系统特权普通手机包在 Android 8+ 未授未知来源权限时，仍需提示去开启开关
+        assertTrue(
+            LanApkInstaller.needsUnknownSourcesPermission(
+                sdkInt = 28,
+                hasPrivilegedGrant = false,
+                canRequestPackageInstalls = false,
+            ),
+        )
+
+        // 3) 非特权但已授权，或低于 Android 8 (API 25)：均无需拦截
+        assertFalse(
+            LanApkInstaller.needsUnknownSourcesPermission(
+                sdkInt = 28,
+                hasPrivilegedGrant = false,
+                canRequestPackageInstalls = true,
+            ),
+        )
+        assertFalse(
+            LanApkInstaller.needsUnknownSourcesPermission(
+                sdkInt = 25,
+                hasPrivilegedGrant = false,
+                canRequestPackageInstalls = false,
+            ),
+        )
     }
 }
