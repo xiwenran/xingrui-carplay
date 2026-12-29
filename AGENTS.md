@@ -6,6 +6,7 @@
 
 - **定位与仓库映射**：`~/xingrui-carplay/` ↔ GitHub `xiwenran/xingrui-carplay`（独立维护全栈无线 CarPlay 与原生座舱融合系统）
 - **唯一进度真源与本地硬件字典**：`docs/roadmap.md`（进度与里程碑）、`docs/e02-database-catalog.md`（全车 5 套数据库零遗漏字典）、`docs/probes/ihu623g_v010_probe.txt`（实车 VHAL 与硬件探测基线）
+- **功能与模拟自验地图**：`docs/feature-map.md`（核心场景、车机信号、无行号类锚点与本机/ADB 自验命令速查）
 - **Obsidian 常青指南与唯一方案**：`~/Obsidian/PersonalWiki/方案/工程项目/星瑞CarPlay-产品与技术方案.md`、`~/Obsidian/PersonalWiki/操作/25款吉利星瑞昆仑版无盒子CarPlay安装与工具指南.md`
 - **本机配套制盘工具箱**：`~/乱七八糟/xingrui-carplay-tool/`
 - **项目使用说明**：`README_XINGRUI.md`
