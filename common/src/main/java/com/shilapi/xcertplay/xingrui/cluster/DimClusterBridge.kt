@@ -12,6 +12,10 @@ import java.io.Closeable
 import java.lang.reflect.Array as ReflectArray
 import java.lang.reflect.Proxy
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /**
  * 25 款吉利星瑞 10.2" 液晶仪表亿咖通 DimInteraction 反射推送状态桥（零侵入、零 Pine Hook）：
@@ -82,7 +86,14 @@ class DimClusterBridge(
         val queueIndex: Int = -1,
         val lyricSentence: String = "",
         val artworkUri: Uri? = null,
-        val uuid: String = "carplay:${title.hashCode()}:${artist.hashCode()}:${album.hashCode()}:$durationMs",
+        val uuid: String = buildMediaUuid(
+            title = title,
+            artist = artist,
+            album = album,
+            durationMs = durationMs,
+            queueIndex = queueIndex,
+            artworkUriString = artworkUri?.toString(),
+        ),
     )
 
     data class ClusterDigitalTelemetry(
@@ -138,6 +149,7 @@ class DimClusterBridge(
         fun notifyTurnByTurnStopped(): Boolean = false
         fun pushMediaPlayback(media: ClusterDimMediaInfo): Boolean = false
         fun clearMediaPlayback(): Boolean = false
+        fun isProjectionConfirmedBySystem(): Boolean = false
     }
 
     private val lock = Any()
@@ -151,6 +163,10 @@ class DimClusterBridge(
     @Volatile private var released = false
 
     val isAvailable: Boolean get() = !released && adapter.isAvailable
+
+    /** 读取车机底层 `navi.isScreenProjection` 或 `sys.ecarx.navsyncscreen.status == "1"` 真实投屏激活位。 */
+    fun isProjectionConfirmedBySystem(): Boolean =
+        !released && runCatching { adapter.isProjectionConfirmedBySystem() }.getOrDefault(false)
 
     /** 注册到「一键彻底退出归还原车」协调器，保证 <=100ms 内归还原车仪表。 */
     fun bindReturnHook(hookId: String = "dim-cluster-bridge", order: Int = 20) {
@@ -354,9 +370,17 @@ class DimClusterBridge(
      * - 通过标准动态代理实现 INavigationInfo / ILaneInfo / IPlaybackInfo；
      * - 通过 setPresentationToDimSwitch 与 mPowerOperation.disableScreenProjection(false, 2) 零破坏点亮与归还。
      */
-    class EcarxDimReflectionAdapter(
-        private val appContext: Context,
+    class EcarxDimReflectionAdapter internal constructor(
+        private val appContext: Context?,
+        injectedDimInstance: Any? = null,
+        useSystemDimFactory: Boolean = true,
     ) : DimReflectionAdapter {
+        constructor(appContext: Context) : this(
+            appContext = appContext,
+            injectedDimInstance = null,
+            useSystemDimFactory = true,
+        )
+
         private data class PendingDimSwitch(
             val appType: Int,
             val packageName: String,
@@ -370,17 +394,31 @@ class DimClusterBridge(
         @Volatile private var cachedMediaInteraction: Any? = null
         @Volatile private var cachedDimMenuInteraction: Any? = null
         @Volatile private var pendingTbtOnConnect: ClusterTbtState? = null
+        @Volatile private var pendingMediaOnConnect: ClusterDimMediaInfo? = null
         @Volatile private var pendingSwitchOnConnect: PendingDimSwitch? = null
+        @Volatile private var adapterClosed: Boolean = false
+        private var registeredNaviInstance: Any? = null
+        private var registeredNaviCallbackProxy: Any? = null
+        private var powerRetryExecutor: ScheduledExecutorService? = null
+        private var pendingPowerRetryFuture: ScheduledFuture<*>? = null
+        private var powerRetryGeneration: Long = 0L
         private var lastPushedTbt: ClusterTbtState? = null
-        private var lastSwitchClassName: String = appContext.javaClass.name
+        private var lastSwitchPackageName: String = appContext?.packageName.orEmpty()
+        private var lastSwitchClassName: String =
+            appContext?.javaClass?.name ?: "com.shilapi.xcertplay.CarPlayHostActivity"
 
         init {
-            val created = runCatching {
-                val cls = Class.forName(DIM_INTERACTION_CLASS)
-                cls.getMethod("create", Context::class.java).invoke(null, appContext)
-            }.onFailure { err ->
-                runCatching { Log.i(TAG, "DimInteraction unavailable: ${LogSanitizer.sanitize(err.message)}") }
-            }.getOrNull()
+            val created = if (!useSystemDimFactory) {
+                injectedDimInstance
+            } else {
+                injectedDimInstance ?: runCatching {
+                    val ctx = appContext ?: return@runCatching null
+                    val cls = Class.forName(DIM_INTERACTION_CLASS)
+                    cls.getMethod("create", Context::class.java).invoke(null, ctx)
+                }.onFailure { err ->
+                    runCatching { Log.i(TAG, "DimInteraction unavailable: ${LogSanitizer.sanitize(err.message)}") }
+                }.getOrNull()
+            }
             dimInstance = created
             if (created != null) {
                 registerConnectWatcherAndConnect(created)
@@ -435,6 +473,7 @@ class DimClusterBridge(
             if (cachedNaviInteraction == null) {
                 cachedNaviInteraction = invokeNoArg(dim, listOf("getNaviInteraction", "getINaviInteraction"))
             }
+            cachedNaviInteraction?.let { registerNavigationInteractionCallbackIfNeeded(it) }
             if (cachedMediaInteraction == null) {
                 cachedMediaInteraction = invokeNoArg(dim, listOf("getMediaInteraction", "getIMediaInteraction"))
             }
@@ -466,6 +505,8 @@ class DimClusterBridge(
                                 cachedNaviInteraction = null
                                 cachedMediaInteraction = null
                                 cachedDimMenuInteraction = null
+                                registeredNaviInstance = null
+                                registeredNaviCallbackProxy = null
                             }
                             Unit
                         }
@@ -487,11 +528,84 @@ class DimClusterBridge(
             ensureConnected(dim)
         }
 
+        private fun registerNavigationInteractionCallbackIfNeeded(navi: Any) {
+            if (adapterClosed) return
+            val existing = synchronized(adapterLock) {
+                if (adapterClosed) return
+                if (registeredNaviInstance === navi && registeredNaviCallbackProxy != null) {
+                    return
+                }
+                registeredNaviInstance to registeredNaviCallbackProxy
+            }
+            if (existing.first != null && existing.second != null && existing.first !== navi) {
+                unregisterNavigationInteractionCallback(existing.first!!, existing.second!!)
+            }
+            val proxy = runCatching {
+                val cbIf = Class.forName(NAVI_INTERACTION_CALLBACK_INTERFACE)
+                val p = Proxy.newProxyInstance(cbIf.classLoader, arrayOf(cbIf)) { inst, method, args ->
+                    when (method.name) {
+                        "equals" -> inst === args?.firstOrNull()
+                        "hashCode" -> System.identityHashCode(inst)
+                        "toString" -> "XingruiNavigationInteractionCallback"
+                        else -> defaultReturnValue(method.returnType)
+                    }
+                }
+                val regMethod = runCatching {
+                    navi.javaClass.getMethod("registerNavigationInteractionCallback", cbIf)
+                }.getOrNull() ?: navi.javaClass.methods.firstOrNull {
+                    it.name == "registerNavigationInteractionCallback" && it.parameterCount == 1
+                }
+                if (regMethod != null) {
+                    regMethod.invoke(navi, p)
+                    p
+                } else {
+                    null
+                }
+            }.getOrNull() ?: return
+
+            synchronized(adapterLock) {
+                if (adapterClosed) {
+                    unregisterNavigationInteractionCallback(navi, proxy)
+                    return
+                }
+                registeredNaviInstance = navi
+                registeredNaviCallbackProxy = proxy
+            }
+        }
+
+        private fun unregisterNavigationInteractionCallbackIfNeeded() {
+            val pair = synchronized(adapterLock) {
+                val navi = registeredNaviInstance
+                val proxy = registeredNaviCallbackProxy
+                registeredNaviInstance = null
+                registeredNaviCallbackProxy = null
+                if (navi != null && proxy != null) navi to proxy else null
+            } ?: return
+            unregisterNavigationInteractionCallback(pair.first, pair.second)
+        }
+
+        private fun unregisterNavigationInteractionCallback(navi: Any, proxy: Any) {
+            runCatching {
+                val cbIf = runCatching { Class.forName(NAVI_INTERACTION_CALLBACK_INTERFACE) }.getOrNull()
+                val unregMethod = cbIf?.let {
+                    runCatching { navi.javaClass.getMethod("unregisterNavigationInteractionCallback", it) }.getOrNull()
+                } ?: navi.javaClass.methods.firstOrNull {
+                    it.name == "unregisterNavigationInteractionCallback" && it.parameterCount == 1
+                }
+                unregMethod?.invoke(navi, proxy)
+            }
+        }
+
         private fun replayPendingAfterConnect() {
             val tbt = pendingTbtOnConnect
             if (tbt != null && resolveNaviInteraction() != null) {
                 pendingTbtOnConnect = null
                 pushTbtState(tbt, incrementalAllowed = false)
+            }
+            val media = pendingMediaOnConnect
+            if (media != null && resolveMediaInteraction() != null) {
+                pendingMediaOnConnect = null
+                pushMediaPlayback(media)
             }
             val sw = pendingSwitchOnConnect
             if (sw != null) {
@@ -571,35 +685,62 @@ class DimClusterBridge(
             enabled: Boolean,
         ): Boolean {
             val dim = dimInstance ?: return false
+            lastSwitchPackageName = packageName
             lastSwitchClassName = className
-            ensureConnected(dim)
-            val targets = listOfNotNull(dim, resolveNaviInteraction(), resolveDimMenuInteraction())
-            var anyInvoked = false
-            for (target in targets) {
-                val invoked = invokeDimSwitchMethod(target, appType, packageName, className, enabled)
-                if (invoked) {
-                    anyInvoked = true
-                    break
-                }
+            if (!enabled) {
+                pendingSwitchOnConnect = null
+                cancelPowerHandleRetry()
             }
-            // 同步请求 IDimMenuInteraction 将仪表中央主区域从「ADAS 车模视图」切入「全屏导航地图模式」（关闭时切回 0）
-            syncDimMenuFullMapMode(enabled = enabled)
-            if (anyInvoked) {
-                pendingSwitchOnConnect = if (enabled && resolveNaviInteraction() == null) {
-                    PendingDimSwitch(appType, packageName, className, true)
-                } else {
-                    null
+            ensureConnected(dim)
+            val navi = resolveNaviInteraction()
+            val targets = listOfNotNull(dim, navi)
+            // 对齐 cp10-oem 实车验证时序：非原车高德包名必须先尝试 APP_TYPE_DEFAULT (0) 通过包名一致性校验，
+            // 若导航态未立即置位 isScreenProjection 再尝试 APP_TYPE_AMAP (1)；关闭时成对复位 0 与 1。
+            val candidateTypes = if (enabled) {
+                if (appType == APP_TYPE_AMAP) intArrayOf(APP_TYPE_DEFAULT, APP_TYPE_AMAP)
+                else intArrayOf(appType, APP_TYPE_AMAP)
+            } else {
+                intArrayOf(APP_TYPE_DEFAULT, APP_TYPE_AMAP)
+            }
+            var anyInvoked = false
+            for (candidateAppType in candidateTypes.distinct()) {
+                for (target in targets) {
+                    if (invokeDimSwitchMethod(target, candidateAppType, packageName, className, enabled)) {
+                        anyInvoked = true
+                        break
+                    }
                 }
                 if (enabled) {
                     reassertPowerProjectionSource()
+                    if (isProjectionConfirmedBySystem()) break
+                }
+            }
+            if (anyInvoked) {
+                val powerMissing = enabled && (navi == null || !hasPowerOperationHandle(navi))
+                if (powerMissing) {
+                    pendingSwitchOnConnect = PendingDimSwitch(appType, packageName, className, true)
+                    schedulePowerHandleRetry(appType, packageName, className)
+                } else {
+                    pendingSwitchOnConnect = null
+                    if (enabled) {
+                        cancelPowerHandleRetry()
+                        reassertPowerProjectionSource()
+                    }
                 }
                 runCatching {
-                    Log.i(TAG, "setPresentationToDimSwitch ok appType=$appType pkg=$packageName enabled=$enabled")
+                    Log.i(
+                        TAG,
+                        "setPresentationToDimSwitch ok appType=$appType pkg=$packageName " +
+                            "enabled=$enabled confirmed=${isProjectionConfirmedBySystem()}",
+                    )
                 }
                 return true
             }
             if (enabled) {
                 pendingSwitchOnConnect = PendingDimSwitch(appType, packageName, className, true)
+                if (navi == null || !hasPowerOperationHandle(navi)) {
+                    schedulePowerHandleRetry(appType, packageName, className)
+                }
             }
             return false
         }
@@ -611,41 +752,68 @@ class DimClusterBridge(
             className: String,
         ): Boolean {
             val dim = dimInstance ?: return false
+            lastSwitchPackageName = packageName
+            lastSwitchClassName = className
             ensureConnected(dim)
-            val targets = listOfNotNull(dim, resolveNaviInteraction(), resolveDimMenuInteraction())
-            var ok = false
-            // 1) 标准本应用包名 + APP_TYPE_AMAP (1) 优先重申（对齐 DiPlay-ECARX / coplay-ecarx 仪表保活机制）
-            val effectiveAppType = if (appType == APP_TYPE_DEFAULT) APP_TYPE_AMAP else appType
-            for (target in targets) {
-                if (invokeDimSwitchMethod(target, effectiveAppType, packageName, className, true)) {
-                    ok = true
-                    break
+            val initialNavi = resolveNaviInteraction()
+            if (isProjectionConfirmedBySystem()) {
+                if (initialNavi == null || !hasPowerOperationHandle(initialNavi)) {
+                    pendingSwitchOnConnect = PendingDimSwitch(appType, packageName, className, true)
+                    schedulePowerHandleRetry(appType, packageName, className)
+                } else {
+                    reassertPowerProjectionSource()
                 }
+                return true
             }
-            // 1.5) 若固件校验原车高德白名单包名，自动回退高德标识点亮中央主区域投屏开关
-            if (!ok && packageName != OEM_AMAP_PACKAGE) {
+            val targets = listOfNotNull(dim, initialNavi)
+            val candidateTypes = if (appType == APP_TYPE_AMAP) {
+                intArrayOf(APP_TYPE_DEFAULT, APP_TYPE_AMAP)
+            } else {
+                intArrayOf(appType, APP_TYPE_AMAP)
+            }
+            var ok = false
+            // 1) 严格仅以本应用自身 packageName 重申 APP_TYPE_DEFAULT (0) 与 APP_TYPE_AMAP (1) 投屏源（一旦确认激活即停）
+            for (candidateType in candidateTypes.distinct()) {
                 for (target in targets) {
-                    if (invokeDimSwitchMethod(target, APP_TYPE_AMAP, OEM_AMAP_PACKAGE, OEM_AMAP_MAIN_ACTIVITY, true)) {
+                    if (invokeDimSwitchMethod(target, candidateType, packageName, className, true)) {
                         ok = true
                         break
                     }
                 }
+                reassertPowerProjectionSource()
+                if (isProjectionConfirmedBySystem()) break
             }
-            // 2) 兼容部分亿咖通固件首参数传物理副屏 displayId（如 displayId=1）的 NaviDashboardManager 签名
-            if (displayId > 0 && displayId != effectiveAppType) {
+            // 1.5) 若仍未确认激活且存在物理副屏 displayId > 1，仅以本应用自身包名兼容按 displayId 重载的固件签名
+            if (!isProjectionConfirmedBySystem() && displayId > 1) {
                 for (target in targets) {
                     if (invokeDimSwitchMethod(target, displayId, packageName, className, true)) {
                         ok = true
                         break
                     }
                 }
+                reassertPowerProjectionSource()
             }
-            // 3) 同步重申仪表菜单中央主视图切入全屏地图模式 & 电源投屏放行
-            if (syncDimMenuFullMapMode(enabled = true)) {
-                ok = true
+            // 2) 电源句柄尚未就绪时启动轻量可取消异步重试，否则直接维持电源投屏放行位
+            val latestNavi = resolveNaviInteraction()
+            if (latestNavi == null || !hasPowerOperationHandle(latestNavi)) {
+                pendingSwitchOnConnect = PendingDimSwitch(appType, packageName, className, true)
+                schedulePowerHandleRetry(appType, packageName, className)
+            } else {
+                reassertPowerProjectionSource()
             }
-            reassertPowerProjectionSource()
             return ok
+        }
+
+        override fun isProjectionConfirmedBySystem(): Boolean {
+            val navi = cachedNaviInteraction
+            if (navi != null) {
+                val projected = runCatching {
+                    findField(navi.javaClass, "isScreenProjection")?.get(navi) as? Boolean
+                }.getOrNull()
+                if (projected == true) return true
+            }
+            val sysProp = readSystemProperty(SYS_PROP_NAV_SYNC_SCREEN, "-1")
+            return sysProp == "1"
         }
 
         private fun invokeDimSwitchMethod(
@@ -674,18 +842,107 @@ class DimClusterBridge(
             }
         }.getOrDefault(false)
 
-        /**
-         * 驱动 IDimMenuInteraction 将星瑞正前方 10.2" 仪表中央主区域（默认白色小车 ADAS 区）切至全屏地图视图：
-         * - 开启投屏时依次尝试 switchNaviMode(DIM_NAVI_MODE_FULL_MAP=2 / 1) 与 requestDimTheme/notifyNaviMode；
-         * - 退出投屏时 switchNaviMode(0) 恢复原车默认 ADAS 车模视图。
-         */
-        private fun syncDimMenuFullMapMode(enabled: Boolean): Boolean {
-            val menu = resolveDimMenuInteraction() ?: return false
-            return if (enabled) {
-                invokeBestMethod(menu, listOf("switchNaviMode", "setNaviMode"), arrayOf(DIM_NAVI_MODE_FULL_MAP)) ||
-                    invokeBestMethod(menu, listOf("switchNaviMode", "setNaviMode"), arrayOf(DIM_NAVI_MODE_MAP_CARD))
-            } else {
-                invokeBestMethod(menu, listOf("resetDimMenu", "switchNaviMode", "setNaviMode"), arrayOf(DIM_NAVI_MODE_DEFAULT))
+        private fun cancelPowerHandleRetry() {
+            synchronized(adapterLock) {
+                powerRetryGeneration++
+                pendingPowerRetryFuture?.cancel(false)
+                pendingPowerRetryFuture = null
+            }
+        }
+
+        private fun schedulePowerHandleRetry(appType: Int, packageName: String, className: String) {
+            if (adapterClosed) return
+            synchronized(adapterLock) {
+                if (adapterClosed) return
+                powerRetryGeneration++
+                val gen = powerRetryGeneration
+                pendingPowerRetryFuture?.cancel(false)
+                val exec = powerRetryExecutor ?: Executors.newSingleThreadScheduledExecutor { r ->
+                    Thread(r, "xingrui-dim-power-retry").apply { isDaemon = true }
+                }.also { powerRetryExecutor = it }
+                scheduleNextPowerHandleAttemptLocked(
+                    executor = exec,
+                    generation = gen,
+                    attempt = 1,
+                    appType = appType,
+                    packageName = packageName,
+                    className = className,
+                )
+            }
+        }
+
+        private fun scheduleNextPowerHandleAttemptLocked(
+            executor: ScheduledExecutorService,
+            generation: Long,
+            attempt: Int,
+            appType: Int,
+            packageName: String,
+            className: String,
+        ) {
+            if (adapterClosed || attempt > POWER_HANDLE_RETRY_MAX_ATTEMPTS) return
+            pendingPowerRetryFuture = runCatching {
+                executor.schedule(
+                    {
+                        runPowerHandleRetryAttempt(
+                            executor = executor,
+                            generation = generation,
+                            attempt = attempt,
+                            appType = appType,
+                            packageName = packageName,
+                            className = className,
+                        )
+                    },
+                    POWER_HANDLE_RETRY_INTERVAL_MS,
+                    TimeUnit.MILLISECONDS,
+                )
+            }.getOrNull()
+        }
+
+        private fun runPowerHandleRetryAttempt(
+            executor: ScheduledExecutorService,
+            generation: Long,
+            attempt: Int,
+            appType: Int,
+            packageName: String,
+            className: String,
+        ) {
+            val sw = synchronized(adapterLock) {
+                if (adapterClosed || generation != powerRetryGeneration) return
+                val pending = pendingSwitchOnConnect
+                if (pending == null || !pending.enabled) return
+                pending
+            }
+            val dim = dimInstance ?: return
+            val navi = resolveNaviInteraction()
+            if (navi != null && hasPowerOperationHandle(navi)) {
+                synchronized(adapterLock) {
+                    if (adapterClosed || generation != powerRetryGeneration) return
+                    pendingSwitchOnConnect = null
+                    pendingPowerRetryFuture = null
+                }
+                reassertPowerProjectionSource()
+                for (target in listOfNotNull(dim, navi)) {
+                    if (invokeDimSwitchMethod(target, APP_TYPE_AMAP, sw.packageName, sw.className, true)) {
+                        break
+                    }
+                }
+                reassertPowerProjectionSource()
+                return
+            }
+            synchronized(adapterLock) {
+                if (adapterClosed || generation != powerRetryGeneration) return
+                if (attempt >= POWER_HANDLE_RETRY_MAX_ATTEMPTS) {
+                    pendingPowerRetryFuture = null
+                    return
+                }
+                scheduleNextPowerHandleAttemptLocked(
+                    executor = executor,
+                    generation = generation,
+                    attempt = attempt + 1,
+                    appType = appType,
+                    packageName = packageName,
+                    className = className,
+                )
             }
         }
 
@@ -701,7 +958,12 @@ class DimClusterBridge(
         }
 
         override fun pushMediaPlayback(media: ClusterDimMediaInfo): Boolean {
-            val mediaApi = resolveMediaInteraction() ?: return false
+            val mediaApi = resolveMediaInteraction()
+            if (mediaApi == null) {
+                pendingMediaOnConnect = media
+                return false
+            }
+            pendingMediaOnConnect = null
             return runCatching {
                 val playbackIf = Class.forName(MEDIA_PLAYBACK_INFO_INTERFACE)
                 val proxy = buildMediaPlaybackProxy(media, playbackIf)
@@ -764,21 +1026,37 @@ class DimClusterBridge(
         }
 
         override fun restoreOriginalCluster(): Boolean {
+            pendingSwitchOnConnect = null
+            pendingMediaOnConnect = null
+            cancelPowerHandleRetry()
             var anyOk = false
             if (notifyTurnByTurnStopped()) anyOk = true
-            if (setPresentationToDimSwitch(APP_TYPE_DEFAULT, appContext.packageName, lastSwitchClassName, false)) {
+            val pkg = appContext?.packageName?.takeIf { it.isNotBlank() } ?: lastSwitchPackageName
+            if (pkg.isNotBlank() && setPresentationToDimSwitch(APP_TYPE_DEFAULT, pkg, lastSwitchClassName, false)) {
                 anyOk = true
             }
             if (clearMediaPlayback()) anyOk = true
+            pendingMediaOnConnect = null
             resolveDimMenuInteraction()?.let { menu ->
                 if (invokeBestMethod(menu, listOf("resetDimMenu", "switchNaviMode"), arrayOf(0))) {
                     anyOk = true
                 }
             }
+            unregisterNavigationInteractionCallbackIfNeeded()
             return anyOk
         }
 
         override fun close() {
+            adapterClosed = true
+            pendingSwitchOnConnect = null
+            pendingMediaOnConnect = null
+            pendingTbtOnConnect = null
+            cancelPowerHandleRetry()
+            synchronized(adapterLock) {
+                powerRetryExecutor?.shutdownNow()
+                powerRetryExecutor = null
+            }
+            unregisterNavigationInteractionCallbackIfNeeded()
             val dim = dimInstance ?: return
             runCatching {
                 dim.javaClass.methods.firstOrNull { it.name == "disconnect" && it.parameterCount == 0 }?.invoke(dim)
@@ -799,6 +1077,14 @@ class DimClusterBridge(
                 }
             }
         }
+
+        private fun hasPowerOperationHandle(navi: Any): Boolean =
+            runCatching { findField(navi.javaClass, "mPowerOperation")?.get(navi) != null }.getOrDefault(false)
+
+        private fun readSystemProperty(key: String, defaultValue: String): String = runCatching {
+            val sp = Class.forName("android.os.SystemProperties")
+            sp.getMethod("get", String::class.java, String::class.java).invoke(null, key, defaultValue) as? String
+        }.getOrNull() ?: defaultValue
 
         private fun reassertPowerProjectionSource() {
             val navi = resolveNaviInteraction() ?: return
@@ -943,10 +1229,14 @@ class DimClusterBridge(
         val DIM_INTERACTION_CLASS: String get() = ObfuscatedVault.ecarxDimInteractionClass
         private const val NAVI_INFO_INTERFACE =
             "com.ecarx.xui.adaptapi.diminteraction.INaviInteraction\$INavigationInfo"
+        private const val NAVI_INTERACTION_CALLBACK_INTERFACE =
+            "com.ecarx.xui.adaptapi.diminteraction.INaviInteraction\$INavigationInteractionCallback"
         private const val LANE_INFO_INTERFACE =
             "com.ecarx.xui.adaptapi.diminteraction.INaviInteraction\$ILaneInfo"
         private const val MEDIA_PLAYBACK_INFO_INTERFACE =
             "com.ecarx.xui.adaptapi.diminteraction.IMediaInteraction\$IPlaybackInfo"
+        private const val POWER_HANDLE_RETRY_INTERVAL_MS = 250L
+        private const val POWER_HANDLE_RETRY_MAX_ATTEMPTS = 10
 
         const val DEFAULT_MIN_PUSH_INTERVAL_MS = 500L
         const val STATUS_UNNAVI = 0
@@ -956,13 +1246,12 @@ class DimClusterBridge(
         const val DIRECTION_NORTH = 3
         const val APP_TYPE_DEFAULT = 0
         const val APP_TYPE_AMAP = 1
-        const val OEM_AMAP_PACKAGE = "com.autonavi.amapauto"
-        const val OEM_AMAP_MAIN_ACTIVITY = "com.autonavi.auto.remote.fill.UsbFillActivity"
         const val DIM_NAVI_MODE_DEFAULT = 0
         const val DIM_NAVI_MODE_MAP_CARD = 1
         const val DIM_NAVI_MODE_FULL_MAP = 2
         const val DIM_MEDIA_SOURCE_TYPE = 36
         const val POWER_PROJECTION_REASON_NAVI = 2
+        const val SYS_PROP_NAV_SYNC_SCREEN = "sys.ecarx.navsyncscreen.status"
 
         fun waitingPlaceholderState(): ClusterTbtState = ClusterTbtState(
             active = true,
@@ -974,6 +1263,16 @@ class DimClusterBridge(
             etaSeconds = 0L,
             drivingDirection = 0,
         )
+
+        internal fun buildMediaUuid(
+            title: String,
+            artist: String = "",
+            album: String = "",
+            durationMs: Long = 0L,
+            queueIndex: Int = -1,
+            artworkUriString: String? = null,
+        ): String =
+            "carplay:${title.hashCode()}:${artist.hashCode()}:${album.hashCode()}:$durationMs:$queueIndex:${artworkUriString?.hashCode() ?: 0}"
     }
 }
 

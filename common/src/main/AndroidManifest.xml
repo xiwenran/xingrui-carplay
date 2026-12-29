@@ -75,6 +75,12 @@
                 android:resource="@xml/xingrui_file_paths" />
         </provider>
 
+        <provider
+            android:name="com.shilapi.xcertplay.xingrui.cluster.ClusterArtworkProvider"
+            android:authorities="${applicationId}.clusterartwork"
+            android:exported="true"
+            android:grantUriPermissions="true" />
+
         <receiver
             android:name="com.shilapi.xcertplay.BootReceiver"
             android:enabled="true"

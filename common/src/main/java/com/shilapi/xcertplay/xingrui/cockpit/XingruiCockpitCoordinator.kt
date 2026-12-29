@@ -1,8 +1,10 @@
 package com.shilapi.xcertplay.xingrui.cockpit
 
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -12,8 +14,10 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.Surface
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.shilapi.xcertplay.airplay.AirPlayDisplayConfig
 import com.shilapi.xcertplay.iap2.message.Iap2MediaRemoteCommand
@@ -35,6 +39,7 @@ import com.shilapi.xcertplay.xingrui.climate.ClimateCockpitState
 import com.shilapi.xcertplay.xingrui.climate.ClimateDrawerActions
 import com.shilapi.xcertplay.xingrui.climate.VehicleGear
 import com.shilapi.xcertplay.xingrui.climate.XingruiClimateController
+import com.shilapi.xcertplay.xingrui.cluster.ClusterArtworkProvider
 import com.shilapi.xcertplay.xingrui.cluster.ClusterMapPresentationController
 import com.shilapi.xcertplay.xingrui.cluster.DimClusterBridge
 import com.shilapi.xcertplay.xingrui.cluster.ParkingGuideExporter
@@ -67,6 +72,10 @@ import java.lang.reflect.Proxy
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 /**
@@ -263,6 +272,28 @@ object XingruiCockpitCoordinator {
     private val mainHandler: Handler by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         Handler(Looper.getMainLooper())
     }
+    private val bgWorkerQueue = LinkedBlockingQueue<Runnable>()
+    private val bgWorkerExecutor = ThreadPoolExecutor(
+        1,
+        1,
+        30L,
+        TimeUnit.SECONDS,
+        bgWorkerQueue,
+    ) { runnable ->
+        Thread(runnable, "xingrui-cockpit-bg-worker").apply {
+            priority = Thread.MIN_PRIORITY + 1
+            isDaemon = true
+        }
+    }.apply {
+        allowCoreThreadTimeOut(true)
+    }
+    private val clusterKeepAliveQueued = AtomicBoolean(false)
+    private val dvrRefreshQueued = AtomicBoolean(false)
+
+    private fun submitCockpitBgTask(task: Runnable) {
+        if (strSleeping) return
+        runCatching { bgWorkerExecutor.execute(task) }
+    }
 
     private var appContext: Context? = null
     private var initialized = false
@@ -321,6 +352,8 @@ object XingruiCockpitCoordinator {
     @Volatile private var latestSettledTripAvgL100: Float? = null
     @Volatile private var cachedDvrResolution: DvrStorageResolver.Resolution? = null
     @Volatile private var cachedLockedIncidentCount: Int = 0
+    @Volatile private var lastUsbAutoProbeElapsedMs: Long = 0L
+    private var usbStorageMountReceiver: BroadcastReceiver? = null
 
     // 通话流无轮询自动超时检测（收到 CarPlay telephony 帧时激活，停止 2.5s 自动恢复空调原风量）
     @Volatile private var telephonyStreamActive = false
@@ -487,6 +520,7 @@ object XingruiCockpitCoordinator {
             vehicleGuard = guard
 
             // 异步探测记录仪全卷目录并初始化自动锁存（彻底移出主线程同步锁，避免冷启动卡 FAT32 U 盘 I/O）
+            registerUsbStorageMountReceiverLocked(ctx)
             refreshDvrStorageAsync(ctx)
 
             val dim = DimClusterBridge(ctx).also { it.bindReturnHook() }
@@ -577,16 +611,21 @@ object XingruiCockpitCoordinator {
             performStrSleepShutdown()
         }
 
-            override fun onExitStrWake(reason: String) {
+        override fun onExitStrWake(reason: String) {
             val ctx = appContext ?: return
-            SharedBdstarEvsPipeline.onExitStrWake()
+            val wokenBlindSpot: TurnBlindSpotController.TurnBlindSpotState?
             synchronized(lock) {
                 strSleeping = false
                 avnOffPaused = false
                 _uiState.value = _uiState.value.copy(parkSummaryToast = null)
+                wokenBlindSpot = turnBlindSpotController?.let { ctrl ->
+                    ctrl.onExitStrWake()
+                    ctrl.setEnabled(turnBlindSpotPrefEnabled)
+                }
+                val mayAttach = wokenBlindSpot?.mayAttachEvsStream ?: true
+                SharedBdstarEvsPipeline.updateAttachPolicy(mayAttach = mayAttach, isAvnOff = false)
                 val settled = runCatching { tripEngine?.onPowerOn(System.currentTimeMillis())?.settledDailyReport }.getOrNull()
                 runCatching { flymeMediaBridge?.start() }
-                turnBlindSpotController?.setEnabled(turnBlindSpotPrefEnabled)
                 startVhalTelemetrySubscriptionsAsync(ctx)
                 startAdaptTelemetryListenersAsync(ctx)
                 startLightSensorListenerLocked(ctx)
@@ -602,6 +641,16 @@ object XingruiCockpitCoordinator {
                 refreshTripAndMaintenanceSummariesLocked(settledOnBoot = settled)
                 refreshUiSnapshotLocked()
             }
+            submitCockpitBgTask {
+                if (strSleeping) return@submitCockpitBgTask
+                refreshDvrStorageSync(ctx)
+                if (!strSleeping) {
+                    SharedBdstarEvsPipeline.onExitStrWake()
+                    synchronized(lock) {
+                        if (!strSleeping) refreshUiSnapshotLocked()
+                    }
+                }
+            }
         }
     }
 
@@ -612,7 +661,14 @@ object XingruiCockpitCoordinator {
             else Triple(climateController, turnBlindSpotController, clusterMapController)
         }
         runCatching { climate?.tick() }
-        runCatching { clusterCtrl?.reassertProjectionIfActive() }
+        if (!strSleeping && clusterCtrl != null && clusterKeepAliveQueued.compareAndSet(false, true)) {
+            submitCockpitBgTask {
+                clusterKeepAliveQueued.set(false)
+                if (!strSleeping) {
+                    runCatching { clusterCtrl.reassertProjectionIfActive() }
+                }
+            }
+        }
         val st = runCatching { blindSpot?.tick() }.getOrNull()
         if (st != null) {
             SharedBdstarEvsPipeline.updateAttachPolicy(
@@ -624,6 +680,18 @@ object XingruiCockpitCoordinator {
                     _uiState.value = _uiState.value.copy(turnBlindSpotState = st)
                 }
             }
+        }
+        // 冷启动慢速 FAT32 U 盘延迟挂载双保险：若自动录像开启但尚未挂载到 U 盘，每 12s 前台低频异步补探一次
+        val ctx = appContext
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (!strSleeping &&
+            ctx != null &&
+            usbDvrAutoRecordPref &&
+            !SharedBdstarEvsPipeline.isRecordingActive &&
+            nowElapsed - lastUsbAutoProbeElapsedMs >= USB_LATE_MOUNT_PROBE_INTERVAL_MS
+        ) {
+            lastUsbAutoProbeElapsedMs = nowElapsed
+            refreshDvrStorageAsync(ctx)
         }
     }
 
@@ -637,6 +705,9 @@ object XingruiCockpitCoordinator {
             if (strSleeping) return
             strSleeping = true
             avnOffPaused = true
+            bgWorkerQueue.clear()
+            clusterKeepAliveQueued.set(false)
+            dvrRefreshQueued.set(false)
             mainHandler.removeCallbacks(endTelephonyCallRunnable)
             mainHandler.removeCallbacks(endMediaAudioRunnable)
             mainHandler.removeCallbacks(publishMediaPlayingRunnable)
@@ -646,6 +717,7 @@ object XingruiCockpitCoordinator {
             latestNowPlayingSnapshot = null
             latestClusterArtworkTransferId = -1
             latestClusterArtworkUri = null
+            ClusterArtworkProvider.clearActiveState()
             telephonyStreamActive = false
             mediaAudioActive = false
             if (_uiState.value.isMediaAudioPlaying) {
@@ -680,6 +752,7 @@ object XingruiCockpitCoordinator {
     private fun releaseAllForRestoreExit() {
         synchronized(lock) {
             performStrSleepShutdown()
+            unregisterUsbStorageMountReceiverLocked()
             AudioDspHook.register(null)
             activeMediaCommandSink = null
             runCatching { flymeMediaBridge?.close() }
@@ -924,22 +997,14 @@ object XingruiCockpitCoordinator {
             {
                 if (strSleeping) return@Thread
                 val uri = runCatching {
-                    val dir = File(ctx.cacheDir, "cluster_artwork").apply { mkdirs() }
-                    dir.listFiles()?.forEach { old ->
-                        if (old.name != "cover_$fileTransferId.jpg") runCatching { old.delete() }
-                    }
-                    val target = File(dir, "cover_$fileTransferId.jpg")
-                    val tmp = File(dir, "cover_$fileTransferId.tmp")
-                    tmp.writeBytes(imageBytes)
-                    if (target.exists()) target.delete()
-                    check(tmp.renameTo(target))
-                    val contentUri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", target)
+                    val published = ClusterArtworkProvider.publishArtwork(ctx, fileTransferId, imageBytes)
+                        ?: return@runCatching null
                     for (pkg in DIM_ARTWORK_CONSUMER_PACKAGES) {
                         runCatching {
-                            ctx.grantUriPermission(pkg, contentUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            ctx.grantUriPermission(pkg, published, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }
                     }
-                    contentUri
+                    published
                 }.getOrNull() ?: return@Thread
 
                 latestClusterArtworkTransferId = fileTransferId
@@ -978,22 +1043,70 @@ object XingruiCockpitCoordinator {
         val matchedArtwork = latestClusterArtworkUri?.takeIf {
             state.artworkFileTransferId == null || state.artworkFileTransferId == latestClusterArtworkTransferId
         }
+        val queueIndex = (state.queueIndex ?: -1L).toInt()
+        val durationMs = (state.durationMillis ?: 0L).coerceAtLeast(0L)
+        val artworkTransferId = state.artworkFileTransferId ?: -1
+        val artworkHash = matchedArtwork?.toString()?.hashCode() ?: 0
+        val artist = state.artist.orEmpty()
+        val album = state.album.orEmpty()
+        val mediaUuid = "carplay:${title.hashCode()}:${artist.hashCode()}:${album.hashCode()}:" +
+            "$durationMs:$queueIndex:$artworkTransferId:$artworkHash"
         runCatching {
             clusterCtrl.publishMediaMetadata(
                 DimClusterBridge.ClusterDimMediaInfo(
                     title = title,
-                    artist = state.artist.orEmpty(),
-                    album = state.album.orEmpty(),
-                    durationMs = (state.durationMillis ?: 0L).coerceAtLeast(0L),
+                    artist = artist,
+                    album = album,
+                    durationMs = durationMs,
                     isPlaying = playing,
-                    queueIndex = (state.queueIndex ?: -1L).toInt(),
+                    queueIndex = queueIndex,
                     artworkUri = matchedArtwork,
+                    uuid = mediaUuid,
                 ),
             )
         }
     }
 
-    private const val MAX_CLUSTER_ARTWORK_BYTES = 1_536 * 1024
+    private const val MAX_CLUSTER_ARTWORK_BYTES = 4 * 1024 * 1024
+    private const val USB_LATE_MOUNT_PROBE_INTERVAL_MS = 12_000L
+
+    private fun registerUsbStorageMountReceiverLocked(context: Context) {
+        if (usbStorageMountReceiver != null) return
+        val appCtx = context.applicationContext
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_MEDIA_MOUNTED)
+            addAction(Intent.ACTION_MEDIA_UNMOUNTED)
+            addAction(Intent.ACTION_MEDIA_EJECT)
+            addAction(Intent.ACTION_MEDIA_BAD_REMOVAL)
+            addDataScheme("file")
+        }
+        val br = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (strSleeping) return
+                when (intent?.action) {
+                    Intent.ACTION_MEDIA_MOUNTED,
+                    Intent.ACTION_MEDIA_UNMOUNTED,
+                    Intent.ACTION_MEDIA_EJECT,
+                    Intent.ACTION_MEDIA_BAD_REMOVAL,
+                    -> {
+                        lastUsbAutoProbeElapsedMs = SystemClock.elapsedRealtime()
+                        refreshDvrStorageAsync(appCtx)
+                    }
+                }
+            }
+        }
+        runCatching {
+            ContextCompat.registerReceiver(appCtx, br, filter, ContextCompat.RECEIVER_EXPORTED)
+            usbStorageMountReceiver = br
+        }
+    }
+
+    private fun unregisterUsbStorageMountReceiverLocked() {
+        val br = usbStorageMountReceiver ?: return
+        usbStorageMountReceiver = null
+        val ctx = appContext ?: return
+        runCatching { ctx.unregisterReceiver(br) }
+    }
 
     fun resolveClusterAirPlayDisplayConfig(): AirPlayDisplayConfig? {
         val (enabled, ctrl, bridge) = synchronized(lock) {
@@ -1019,6 +1132,7 @@ object XingruiCockpitCoordinator {
      */
     fun bindClusterSessionForAutoNavigation(
         hostClassName: String,
+        hostUiContext: Context? = null,
         onSurfaceChanged: (Surface?, Int, Int) -> Unit,
     ) {
         val (ctrl, enabled) = synchronized(lock) {
@@ -1026,6 +1140,9 @@ object XingruiCockpitCoordinator {
         }
         if (ctrl == null) return
         runCatching {
+            if (hostUiContext != null) {
+                ctrl.updateHostUiContext(hostUiContext)
+            }
             ctrl.bindHostSessionForAutoNavigation(
                 hostClassName = hostClassName,
                 autoFlyEnabled = enabled,
@@ -1033,6 +1150,11 @@ object XingruiCockpitCoordinator {
             )
         }
         synchronized(lock) { refreshUiSnapshotLocked() }
+    }
+
+    fun updateClusterHostUiContext(hostUiContext: Context?) {
+        val ctrl = synchronized(lock) { clusterMapController } ?: return
+        runCatching { ctrl.updateHostUiContext(hostUiContext) }
     }
 
     fun closeClusterProjection() {
@@ -2040,16 +2162,22 @@ object XingruiCockpitCoordinator {
                 } else {
                     0f
                 }
+                val wasObserved = speedSignalObservedFlag
+                val wasParkedThreshold = latestSpeedKmh <= 0.5f
                 prevSpeedMpsForDecel = speedMps
                 prevSpeedSampleMs = nowMs
                 latestSpeedKmh = speedKmh
                 speedSignalObservedFlag = true
+                val nowParkedThreshold = speedKmh <= 0.5f
 
                 climateController?.onVehicleSpeedChanged(speedKmh)
                 audioCoordinator?.onVehicleStateChanged(gear = latestGearCode, speedMps = speedMps)
                 publishTurnBlindSpotState(turnBlindSpotController?.onStandardSpeedKmh(speedKmh))
                 updateRadarDistances(latestRadarSnapshot.copy(speedKmh = speedKmh))
-                synchronized(lock) { refreshUiSnapshotLocked() }
+                // 仅在首次观测到车速或跨越 0.5 km/h 驻车视频安全阈值时刷新 Compose UI，杜绝 CAN 高频帧冲刷主线程
+                if (!wasObserved || wasParkedThreshold != nowParkedThreshold) {
+                    synchronized(lock) { refreshUiSnapshotLocked() }
+                }
 
                 if (latestGearCode != VehicleGear.PARK.rawCode) {
                     parkingRecorder.recordSample(
@@ -2157,17 +2285,29 @@ object XingruiCockpitCoordinator {
                 val decodedRpm = LiveVehicleSignalsSnapshot.decodeEngineRpm(raw)?.roundToInt()
                 if (decodedRpm != null && decodedRpm > 0) {
                     latestEngineRpm = decodedRpm
-                    synchronized(lock) { evaluateGuardAndPublishLocked(nowMs) }
+                    // 仅当油温处于冷车区间 (< 52°C) 或当前存在冷车高转提示时才评估护车弹窗，消除怠速 800 RPM 抖动唤醒主线程
+                    val oilC = latestOilTempC
+                    val hasColdAlert = _uiState.value.activeAlert?.kind == ActiveVehicleGuard.AlertKind.COLD_OIL_HIGH_RPM
+                    if ((oilC != null && oilC < 52f && decodedRpm >= 2_300) || hasColdAlert) {
+                        synchronized(lock) { evaluateGuardAndPublishLocked(nowMs) }
+                    }
                 }
             }
             VHAL_VEHICLE_SPEED_VENDOR -> {
                 val rawSpd = (raw as? Number)?.toInt() ?: return
+                var shouldRefreshUi = false
                 TurnBlindSpotController.decodeGeelyVendorSpeedKmh(rawSpd)?.let { decodedKmh ->
+                    val wasObserved = speedSignalObservedFlag
+                    val wasParkedThreshold = latestSpeedKmh <= 0.5f
                     latestSpeedKmh = decodedKmh
                     speedSignalObservedFlag = true
+                    val nowParkedThreshold = decodedKmh <= 0.5f
+                    shouldRefreshUi = !wasObserved || wasParkedThreshold != nowParkedThreshold
                 }
                 publishTurnBlindSpotState(turnBlindSpotController?.onVendorSpeedCallback(rawSpd))
-                synchronized(lock) { refreshUiSnapshotLocked() }
+                if (shouldRefreshUi) {
+                    synchronized(lock) { refreshUiSnapshotLocked() }
+                }
             }
             VHAL_TURN_LAMP_LEFT_VENDOR -> {
                 val lamp = (raw as? Number)?.toInt() ?: return
@@ -2730,45 +2870,50 @@ object XingruiCockpitCoordinator {
     }
 
     private fun refreshDvrStorageAsync(context: Context) {
+        if (strSleeping) return
+        if (!dvrRefreshQueued.compareAndSet(false, true)) return
         val appCtx = context.applicationContext
-        Thread(
-            {
-                if (strSleeping) return@Thread
-                val extUsbDvrDir = runCatching {
-                    SharedBdstarEvsPipeline.resolveWritableExternalUsbDvrDir(appCtx)
-                }.getOrNull()
-                if (extUsbDvrDir != null) {
-                    synchronized(lock) {
-                        if (!strSleeping) ensureIncidentLockerForRootLocked(extUsbDvrDir)
-                    }
-                }
-                SharedBdstarEvsPipeline.configureUsbAutoRecording(
-                    externalDvrDir = extUsbDvrDir,
-                    enabled = usbDvrAutoRecordPref,
-                    onSegmentFinalized = { sealedFile ->
-                        val activeLocker = synchronized(lock) { incidentLocker }
-                        runCatching { activeLocker?.onSegmentSealed(sealedFile, System.currentTimeMillis()) }
-                        refreshDvrStorageAsync(appCtx)
-                    },
-                )
-                val resolved = runCatching { DvrStorageResolver.resolveAsyncSafe(appCtx) }.getOrNull() ?: return@Thread
-                cachedDvrResolution = resolved
-                cachedLockedIncidentCount = resolved.lockedIncidentCount
-                val locker: AutoIncidentLocker?
-                synchronized(lock) {
-                    if (strSleeping) return@Thread
-                    ensureIncidentLockerForRootLocked(resolved.preferredRoot)
-                    locker = incidentLocker
-                    refreshUiSnapshotLocked()
-                }
-                if (locker != null && resolved.videoCount > 0) {
-                    indexRecentDvrSegmentsQuietly(resolved.preferredRoot, locker)
-                }
+        submitCockpitBgTask {
+            dvrRefreshQueued.set(false)
+            if (!strSleeping) {
+                refreshDvrStorageSync(appCtx)
+            }
+        }
+    }
+
+    private fun refreshDvrStorageSync(appCtx: Context) {
+        if (strSleeping) return
+        val resolved = runCatching { DvrStorageResolver.resolveAsyncSafe(appCtx) }.getOrNull()
+        val extUsbDvrDir = runCatching {
+            SharedBdstarEvsPipeline.resolveWritableExternalUsbDvrDir(appCtx)
+        }.getOrNull()
+        if (strSleeping) return
+        if (extUsbDvrDir != null) {
+            synchronized(lock) {
+                if (!strSleeping) ensureIncidentLockerForRootLocked(extUsbDvrDir)
+            }
+        }
+        SharedBdstarEvsPipeline.configureUsbAutoRecording(
+            externalDvrDir = extUsbDvrDir,
+            enabled = usbDvrAutoRecordPref,
+            onSegmentFinalized = { sealedFile ->
+                val activeLocker = synchronized(lock) { incidentLocker }
+                runCatching { activeLocker?.onSegmentSealed(sealedFile, System.currentTimeMillis()) }
+                refreshDvrStorageAsync(appCtx)
             },
-            "xingrui-dvr-async-resolve",
-        ).apply {
-            isDaemon = true
-            start()
+        )
+        if (resolved == null) return
+        cachedDvrResolution = resolved
+        cachedLockedIncidentCount = resolved.lockedIncidentCount
+        val locker: AutoIncidentLocker?
+        synchronized(lock) {
+            if (strSleeping) return
+            ensureIncidentLockerForRootLocked(resolved.preferredRoot)
+            locker = incidentLocker
+            refreshUiSnapshotLocked()
+        }
+        if (locker != null && resolved.videoCount > 0) {
+            indexRecentDvrSegmentsQuietly(resolved.preferredRoot, locker)
         }
     }
 

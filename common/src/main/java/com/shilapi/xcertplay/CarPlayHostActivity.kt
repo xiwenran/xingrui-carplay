@@ -1411,6 +1411,7 @@ class CarPlayHostActivity : ComponentActivity() {
         CarPlayBackgroundSession.audioFocus(this).release(this)
         stopMicrophoneGainTest()
         mainHandler.removeCallbacks(applyDisplaySize)
+        XingruiCockpitCoordinator.updateClusterHostUiContext(null)
         detachHardwareClusterSurface()
         clusterPreviewSurface?.let { detachSurface(SCREEN_TYPE_ALT, it); it.release() }
         clusterPreviewSurface = null
@@ -3801,11 +3802,20 @@ class CarPlayHostActivity : ComponentActivity() {
         }
         val placement = mainAreaPlacement(view.width, view.height)
         val mappedBatches = if (placement == null) {
-            CarPlayTouchMapper.contactBatches(event, view.width, view.height)
+            CarPlayTouchMapper.contactBatches(
+                event = event,
+                viewWidth = view.width,
+                viewHeight = view.height,
+                unbufferedRealtime = true,
+            )
         } else {
             // Touch is normalized to the active area, then to the whole declared display.
             val (rect, share) = placement
-            CarPlayTouchMapper.contactBatches(event, rect).map { batch ->
+            CarPlayTouchMapper.contactBatches(
+                event = event,
+                rect = rect,
+                unbufferedRealtime = true,
+            ).map { batch ->
                 batch.map { it.copy(x = it.x * share[0], y = it.y * share[1]) }
             }
         }
@@ -4191,10 +4201,18 @@ class CarPlayHostActivity : ComponentActivity() {
             XingruiCockpitCoordinator.onCarPlayNowPlayingUpdated(state)
         }
         target.artworkListener = { transferId, bytes ->
-            XingruiCockpitCoordinator.onCarPlayArtworkUpdated(transferId, bytes)
+            CarPlayBackgroundSession.cacheArtwork(target, transferId, bytes)
+            if (CarPlayBackgroundSession.markArtworkDispatched(transferId, bytes.size)) {
+                XingruiCockpitCoordinator.onCarPlayArtworkUpdated(transferId, bytes)
+            }
         }
         target.nowPlayingState()?.let { initial ->
             XingruiCockpitCoordinator.onCarPlayNowPlayingUpdated(initial)
+        }
+        CarPlayBackgroundSession.cachedArtworkFor(target)?.let { art ->
+            if (CarPlayBackgroundSession.markArtworkDispatched(art.fileTransferId, art.data.size)) {
+                XingruiCockpitCoordinator.onCarPlayArtworkUpdated(art.fileTransferId, art.data)
+            }
         }
     }
 
@@ -4221,9 +4239,10 @@ class CarPlayHostActivity : ComponentActivity() {
 
     private fun openHardwareClusterProjectionIfReady() {
         if (clusterWebDisplay.enabled || shuttingDown.get()) return
-        // 仅预绑定副屏 Surface 回调，平时保持原车默认仪表；点「开始导航」自动飞屏、结束导航自动退回原车仪表
+        // 仅预绑定副屏 Surface 回调与前台宿主 Activity 弱引用，平时保持原车默认仪表；点「开始导航」自动飞屏、结束导航自动退回
         XingruiCockpitCoordinator.bindClusterSessionForAutoNavigation(
             hostClassName = CarPlayHostActivity::class.java.name,
+            hostUiContext = this,
         ) { surface, _, _ ->
             runOnUiThread {
                 val prev = clusterHardwareSurface
@@ -4234,6 +4253,14 @@ class CarPlayHostActivity : ComponentActivity() {
                 if (surface != null && surface.isValid) {
                     attachDisplaySurface(SCREEN_TYPE_ALT, surface)
                     sink?.requestKeyFrame(SCREEN_TYPE_ALT)
+                    mainHandler.postDelayed(
+                        {
+                            if (!shuttingDown.get() && clusterHardwareSurface === surface && surface.isValid) {
+                                sink?.requestKeyFrame(SCREEN_TYPE_ALT)
+                            }
+                        },
+                        280L,
+                    )
                 }
             }
         }
@@ -4249,6 +4276,7 @@ class CarPlayHostActivity : ComponentActivity() {
         if (shuttingDown.get()) return
         controller?.sendTouch(emptyList())
         if (flyToCluster) {
+            XingruiCockpitCoordinator.updateClusterHostUiContext(this)
             val ok = XingruiCockpitCoordinator.triggerManualClusterFlyScreen(
                 hostClassName = CarPlayHostActivity::class.java.name,
                 flyToCluster = true,
@@ -4262,6 +4290,14 @@ class CarPlayHostActivity : ComponentActivity() {
                     if (surface != null && surface.isValid) {
                         attachDisplaySurface(SCREEN_TYPE_ALT, surface)
                         sink?.requestKeyFrame(SCREEN_TYPE_ALT)
+                        mainHandler.postDelayed(
+                            {
+                                if (!shuttingDown.get() && clusterHardwareSurface === surface && surface.isValid) {
+                                    sink?.requestKeyFrame(SCREEN_TYPE_ALT)
+                                }
+                            },
+                            280L,
+                        )
                     }
                 }
             }
@@ -4589,9 +4625,29 @@ class CarPlayHostActivity : ComponentActivity() {
             // 自研 360 弹窗与自研转向盲区小窗已彻底退役，全量 360 体验零冲突交回原车 360；后台仅保留 U 盘静默四向记录与应急锁存。
 
             // 5) L2 方案 A 一屏 Bento 快捷车控中心（停手 4s 自动消失，零顶部页签栏）
-            if (!safeAreaEditorActive) {
+            // 完全关闭且退场动画完成后彻底卸出组合树，避免每 1.5s cockpitSnap 无关字段变化引发全抽屉重组；
+            // 入场时先以 visible=false 挂树并在下一帧切 true，100% 保留淡入缩放展开/收起动画。
+            var climateDrawerMounted by remember { mutableStateOf(xingruiClimateDrawerOpen) }
+            var climateDrawerTargetVisible by remember { mutableStateOf(xingruiClimateDrawerOpen) }
+            LaunchedEffect(xingruiClimateDrawerOpen) {
+                if (xingruiClimateDrawerOpen) {
+                    if (!climateDrawerMounted) {
+                        climateDrawerTargetVisible = false
+                        climateDrawerMounted = true
+                        kotlinx.coroutines.yield()
+                    }
+                    climateDrawerTargetVisible = true
+                } else {
+                    climateDrawerTargetVisible = false
+                    if (climateDrawerMounted) {
+                        kotlinx.coroutines.delay(220L)
+                        climateDrawerMounted = false
+                    }
+                }
+            }
+            if (!safeAreaEditorActive && climateDrawerMounted) {
                 XingruiClimateDrawerSheet(
-                    visible = xingruiClimateDrawerOpen,
+                    visible = climateDrawerTargetVisible,
                     state = climateSnap,
                     actions = drawerActions,
                     onDismiss = { xingruiClimateDrawerOpen = false },
@@ -7270,6 +7326,11 @@ private object CarPlayBackgroundSession {
     fun audioFocus(context: android.content.Context): AndroidMediaSink.AudioFocusSession =
         audioFocusSession ?: AndroidMediaSink.createAudioFocus(context).also { audioFocusSession = it }
 
+    data class CachedArtwork(
+        val fileTransferId: Int,
+        val data: ByteArray,
+    )
+
     data class Snapshot(
         val controller: CarPlayController,
         val sink: AndroidMediaSink,
@@ -7287,6 +7348,39 @@ private object CarPlayBackgroundSession {
     private var handshakeTimeline: HandshakeTimeline? = null
     private var activeScreenStreamTypes = mutableSetOf<Int>()
     private var viewAreas: CarPlayViewAreas? = null
+    private var cachedArtworkOwner: CarPlayController? = null
+    private var cachedArtwork: CachedArtwork? = null
+    private var lastDispatchedArtworkId: Int = Int.MIN_VALUE
+    private var lastDispatchedArtworkSize: Int = -1
+
+    @Synchronized
+    fun cacheArtwork(owner: CarPlayController, fileTransferId: Int, data: ByteArray) {
+        if (data.isEmpty()) return
+        val existing = cachedArtwork
+        if (cachedArtworkOwner === owner &&
+            existing != null &&
+            existing.fileTransferId == fileTransferId &&
+            existing.data.size == data.size
+        ) {
+            return
+        }
+        cachedArtworkOwner = owner
+        cachedArtwork = CachedArtwork(fileTransferId, data)
+    }
+
+    @Synchronized
+    fun cachedArtworkFor(owner: CarPlayController): CachedArtwork? =
+        if (cachedArtworkOwner === owner) cachedArtwork else null
+
+    @Synchronized
+    fun markArtworkDispatched(fileTransferId: Int, dataSize: Int): Boolean {
+        if (lastDispatchedArtworkId == fileTransferId && lastDispatchedArtworkSize == dataSize) {
+            return false
+        }
+        lastDispatchedArtworkId = fileTransferId
+        lastDispatchedArtworkSize = dataSize
+        return true
+    }
 
     @Synchronized
     fun snapshot(): Snapshot? {
@@ -7325,5 +7419,9 @@ private object CarPlayBackgroundSession {
         handshakeTimeline = null
         activeScreenStreamTypes = mutableSetOf()
         viewAreas = null
+        cachedArtworkOwner = null
+        cachedArtwork = null
+        lastDispatchedArtworkId = Int.MIN_VALUE
+        lastDispatchedArtworkSize = -1
     }
 }

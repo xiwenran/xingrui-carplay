@@ -4,7 +4,12 @@
 
 ## 当前主线
 
-- 🚧 **`v0.3.3` 纯原厂 360 零冲突减法、主屏 60fps 帧率绝对优先、Apple 官方风图标与车标快切、通话硬件 AEC 回声消除 + 方向盘电话键、无线闪断秒级静默自愈与仪表地图+专辑封面全满血（代码与单测/APK 构建已就绪，待上车实测验收）**：
+- 🚧 **`v0.3.4` 主屏起滑 0 重排零顿挫、记录仪一键真全屏回放 + 4 处漏录根治与零侵入仪表地图/封面闭环（代码、单测与车机 APK 已就绪，待上车实测验收）**：
+  - 🚧 **根治主屏划屏起步 `67ms`（4 帧）缓冲顿挫**：新增 `H264SpsLowLatencyPatcher` 精确向 CarPlay H.264 SPS VUI 注入 `max_num_reorder_frames=0` 并开启 MTK 零 B 帧低延迟硬解与入队当场 `1.6ms` 即时排空；零缓冲触控直通期 `CarPlayTouchMapper` 严格单帧等间隔直发，消除同毫秒双包导致 iOS 测速忽快忽停。
+  - 🚧 **记录仪回放一键真全屏 ＋ 根治 4 处漏录与列表截断**：播放器新增右下角全屏键与双击真全屏（零销毁复用同一 GL 表面、无操作 `3.5s` 自动隐去浮层）；补齐 `ACTION_MEDIA_MOUNTED` 外置 U 盘延迟挂载监听与前台 `12s` 自动补探、放行 `0x2140A654/A668` `st=3` 退出状态位、倒车/开原车 360 期间保持 `bdstar` `"dvr"` 并行槽位不断录，并解除回放列表 40 条截断升级为 `180` 段 `LazyColumn` 虚拟列表。
+  - 🚧 **100% 零质保风险补齐仪表地图、高清专辑封面与 STR 唤醒自愈**：`ClusterArtworkProvider` 单封面槽位上限放宽至 4MB（强验魔数、零穿越），解锁 `DimClusterBridge`/`FlymeMediaCenterBridge` 封面 `uuid` 差异化刷新并修复 `CarPlayMediaSessionBridge` 切歌复用 `artworkFileTransferId` 缓存陈旧；`DimClusterBridge` 移除启动期误调菜单重置（仅退出归还），补齐 `APP_TYPE_DEFAULT->AMAP` 协商、状态位确认与双关键帧请求；修复 `VehiclePowerManager` STR 休眠 1.5s 后回前台自动唤醒及 `TurnBlindSpotController` 唤醒恢复 EVS 重绑。
+
+- ✅ **`v0.3.3` 纯原厂 360 零冲突减法、主屏 60fps 帧率绝对优先、Apple 官方风图标与车标快切、通话硬件 AEC 回声消除 + 方向盘电话键、无线闪断秒级静默自愈与仪表地图+专辑封面全满血（已发版 `v0.3.3` 实车路测反馈收口至 `v0.3.4`）**：
   - 🚧 **彻底退役自研 360 弹窗与转向盲区小窗 + 保留后台四向 U 盘静默记录与自动锁存**：移除实时屏幕自研 2D 鸟瞰弹窗、转向小窗及快捷车控鸡肋手动锁存键，方向盘 `*` 键与快捷车控「360」全工况一键直调原车 360（解除未知车速/`≥15 km/h` 对原车 Activity 拉起的误拦，退出自动回弹 CarPlay）；保留 `SharedBdstarEvsPipeline` 后台纯静默四向 `1920×800` U 盘循环录制与急刹/ABS 自动锁存，驻车可在「记录仪与视频 → 紧急锁定」四向回放与扫码快传。
   - 🚧 **Apple 官方风桌面图标、SF Symbols 菜单徽章与 3 款 CarPlay 车标一键切换**：新增纯正 Apple CarPlay 翡翠绿自适应桌面图标 `ic_xingrui_carplay`；设置页左侧 5 项一级菜单全面替换为 Apple SF Symbols 矢量图标；内置 `Apple 原厂车标 / 星瑞极简银盾 / CarPlay 翡翠绿` 3 款左侧 Dock 返回车标一键切换。
   - 🚧 **触控全采样零合批直通 + 主屏 60fps 绝对优先调度 + 下线启动驾驶模式设置**：下线启动默认驾驶模式入口与点火自动恢复触发；`TouchCoalescingQueue` 信道畅通期 100% 全采样零合批逐帧直发并保留双帧瞬时滑页初速度 + 第 2 指 `45ms` 预冻防高德误缩放；手指滑动主屏及 `750ms` 惯性动画期自动将后台 U 盘录像降帧让路并顺延 `MediaMuxer` 封尾 IO。

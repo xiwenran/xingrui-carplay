@@ -72,26 +72,34 @@ class AndroidMediaSink(
 
     fun setSurface(type: Int, surface: Surface) {
         surfaces[type] = surface
-        if (!forwarded(type)) {
+        if (!forwarded(type) && !isOnDemandSecondaryScreen(type)) {
             videoDecoders[type]?.setSurface(surface)
             return
         }
-        // A forwarded stream has no local decoder until a preview appears; start at the last config.
+        // A forwarded or on-demand secondary (cluster 111) stream has no active decoder until its
+        // Surface appears, avoiding TCP ZeroWindow backpressure on the iPhone sender while idle.
         synchronized(previewLock) {
             val decoder = videoDecoders[type]
-            if (decoder != null) decoder.setSurface(surface)
-            else videoConfigs[type]?.let { (codec, data) -> videoDecoder(type, midStream = true).configure(codec, data) }
+            if (decoder != null) {
+                decoder.setSurface(surface)
+            } else {
+                videoConfigs[type]?.let { (codec, data) ->
+                    videoDecoder(type, midStream = true).configure(codec, data)
+                }
+            }
         }
     }
 
     fun clearSurface(type: Int, surface: Surface) {
-        if (!forwarded(type)) {
+        if (!forwarded(type) && !isOnDemandSecondaryScreen(type)) {
             if (surfaces.remove(type, surface)) videoDecoders[type]?.setSurface(null)
             return
         }
-        // Holding frames for a future Surface would apply backpressure to the forwarded stream.
+        // Holding frames for a future Surface would apply TCP backpressure to the iPhone Wi-Fi stack.
         synchronized(previewLock) {
-            if (surfaces.remove(type, surface)) videoDecoders.remove(type)?.apply { setSurface(null) }?.close()
+            if (surfaces.remove(type, surface)) {
+                videoDecoders.remove(type)?.apply { setSurface(null) }?.close()
+            }
         }
     }
 
@@ -120,11 +128,13 @@ class AndroidMediaSink(
     override fun onVideoConfig(type: Int, codecData: ByteArray) {
         val codec = pendingVideoCodec[type] ?: VideoCodec.H264
         videoConfigs[type] = codec to codecData.copyOf()
-        if (!forwarded(type)) {
+        if (!forwarded(type) && !isOnDemandSecondaryScreen(type)) {
             videoDecoder(type).configure(codec, codecData)
             return
         }
-        mediaTap?.onVideoConfig(type, codec, codecData.copyOf())
+        if (forwarded(type)) {
+            mediaTap?.onVideoConfig(type, codec, codecData.copyOf())
+        }
         synchronized(previewLock) {
             if (surfaces[type] != null) videoDecoder(type).configure(codec, codecData)
         }
@@ -134,18 +144,21 @@ class AndroidMediaSink(
         val arrivalNs = System.nanoTime()
         val arrivalUs = arrivalNs / 1_000L
         if (type == STREAM_TYPE_MAIN_SCREEN) mediaMetricsMonitor?.recordVideoFrameReceived(arrivalNs)
-        if (!forwarded(type)) {
+        if (!forwarded(type) && !isOnDemandSecondaryScreen(type)) {
             videoDecoder(type).submit(accessUnit, arrivalUs)
             return
         }
-        if (mediaTap?.wantsVideoFrames(type) == true) {
+        if (forwarded(type) && mediaTap?.wantsVideoFrames(type) == true) {
             val forwardedUnit = MediaCodecSupport.toLengthPrefixed(accessUnit.bytes.copyOf(accessUnit.size))
             if (forwardedUnit.isNotEmpty()) mediaTap.onVideoFrame(type, forwardedUnit, arrivalUs)
         }
-        // Only a preview decoder created with a Surface may take frames; it never holds them.
-        val decoder = videoDecoders[type]
+        // Only an active Surface decoder takes frames; when cluster 111 is hidden, drop compressed
+        // units in O(1) so ScreenStream(111) never stalls on VideoWorkQueue semaphore backpressure.
+        val decoder = if (surfaces[type] != null) videoDecoders[type] else null
         if (decoder != null) decoder.submit(accessUnit, arrivalUs) else accessUnit.close()
     }
+
+    private fun isOnDemandSecondaryScreen(type: Int): Boolean = type != STREAM_TYPE_MAIN_SCREEN
 
     override fun onScreenStreamActive(type: Int, active: Boolean) {
         if (!active) {
@@ -522,17 +535,34 @@ private class VideoDecoder(
         else MediaFormat.MIMETYPE_VIDEO_AVC
         val csd: ByteArray
         val pps: ByteArray?
+        val parameters: VideoParameters
         if (codec == VideoCodec.H265) {
             csd = MediaCodecSupport.hevcCodecSpecificData(codecData)
             pps = null
+            require(csd.isNotEmpty()) { "Missing or invalid video parameter sets" }
+            parameters = VideoParameters.parse(codec, csd)
         } else {
             val sets = MediaCodecSupport.avcParameterSets(codecData)
             require(sets.first.isNotEmpty() && sets.second.isNotEmpty()) { "Missing AVC parameter sets" }
-            csd = START_CODE + sets.first
+            val rawCsd = START_CODE + sets.first
+            val rawParams = VideoParameters.parse(codec, rawCsd)
+            val patchedSps = H264SpsLowLatencyPatcher.patchZeroReorderFrames(sets.first)
+            val patchedCsd = if (patchedSps !== sets.first && !patchedSps.contentEquals(sets.first)) {
+                val candidateCsd = START_CODE + patchedSps
+                val verified = runCatching { VideoParameters.parse(codec, candidateCsd) }.getOrNull()
+                if (verified != null && verified.width == rawParams.width && verified.height == rawParams.height) {
+                    candidateCsd
+                } else {
+                    rawCsd
+                }
+            } else {
+                rawCsd
+            }
+            csd = patchedCsd
             pps = START_CODE + sets.second
+            parameters = rawParams
         }
         require(csd.isNotEmpty()) { "Missing or invalid video parameter sets" }
-        val parameters = VideoParameters.parse(codec, csd)
         val format = buildVideoFormat(mime, parameters, csd, pps)
         var next = createDecoder(mime)
         val isMtkPreR = Build.VERSION.SDK_INT < Build.VERSION_CODES.R &&
@@ -546,6 +576,7 @@ private class VideoDecoder(
                 activeFormat.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             } else if (isMtkPreR) {
                 activeFormat.setInteger(KEY_MTK_VDEC_LOWLATENCY, 1)
+                activeFormat.setInteger(KEY_MAX_B_FRAMES_COMPAT, 0)
                 activeFormat.setInteger(MediaFormat.KEY_OPERATING_RATE, MTK_OPERATING_RATE_FPS)
             }
             try {
@@ -723,6 +754,10 @@ private class VideoDecoder(
         }
         pendingSinceNs = System.nanoTime()
         activePump.tick()
+        if (inFlight > 0) {
+            val postQueueTimeoutUs = if (queue.size > 2) IMMEDIATE_POST_QUEUE_DRAIN_US else 0L
+            decoder?.let { drainOutput(it, postQueueTimeoutUs) }
+        }
     }
 
     private fun drainOutput(codec: MediaCodec, firstTimeoutUs: Long = 0) {
@@ -740,7 +775,13 @@ private class VideoDecoder(
                     outputCount++
                     if (inFlight > 0) inFlight--
                     maxOutputAgeUs = maxOf(maxOutputAgeUs, System.nanoTime() / 1000 - info.presentationTimeUs)
-                    codec.releaseOutputBuffer(index, render)
+                    if (render) {
+                        // renderTimestampNs == 0L 显式指示 Android 9 SurfaceFlinger 在下一 VSYNC 立即无条件上屏，
+                        // 不按 queueInputBuffer 的收包墙钟 PTS 做时间戳延迟排期或过时丢帧。
+                        codec.releaseOutputBuffer(index, 0L)
+                    } else {
+                        codec.releaseOutputBuffer(index, false)
+                    }
                     if (render) {
                         // feed() assigns the System.nanoTime-based arrival as input PTS. This
                         // measurement assumes MediaCodec preserves that PTS in BufferInfo.
@@ -822,10 +863,13 @@ private class VideoDecoder(
         const val SURFACE_DETACH_TIMEOUT_MS = 1_000L
         /** Longest single block on the codec, kept tight (1.5ms) so newly arrived frames overlap decoding immediately. */
         const val OUTPUT_WAIT_US = 1_500L
+        /** 当输入队列积压 > 2 帧时在推帧后短等 1.6ms 排空输出，常规 60fps 流水线走非阻塞 0L 即时排空。 */
+        const val IMMEDIATE_POST_QUEUE_DRAIN_US = 1_600L
         /** 待决输入槽位满时先限时排空输出队列，防止输入/输出缓冲互锁。 */
         const val PENDING_DRAIN_WAIT_US = 1_000L
         const val MTK_OMX_PREFIX = "OMX.MTK."
         const val KEY_MTK_VDEC_LOWLATENCY = "vdec-lowlatency"
+        const val KEY_MAX_B_FRAMES_COMPAT = "max-bframes"
         const val MTK_OPERATING_RATE_FPS = 120
         /** After this, a queued picture with no output is treated as dropped by the codec. */
         const val OUTPUT_WAIT_LIMIT_NS = 500_000_000L

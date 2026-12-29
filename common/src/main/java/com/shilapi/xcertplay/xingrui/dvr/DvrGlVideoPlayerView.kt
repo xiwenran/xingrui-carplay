@@ -11,6 +11,7 @@ import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.Matrix
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
@@ -185,6 +186,8 @@ class DvrGlVideoPlayerView(
         private var mpPrepared = false
         private var currentLoadedPath: String? = null
         private var hasDecodedFrame = false
+        @Volatile private var videoW = 0
+        @Volatile private var videoH = 0
         private var closed = false
 
         private val progressTicker = object : Runnable {
@@ -280,27 +283,64 @@ class DvrGlVideoPlayerView(
             val mp = mediaPlayer ?: MediaPlayer().also { mediaPlayer = it }
             mpPrepared = false
             currentLoadedPath = path
+            videoW = 0
+            videoH = 0
             if (path.isNullOrBlank()) {
                 runCatching { mp.reset() }
+                hasDecodedFrame = false
+                clearSurfaceOnGlThread()
                 return
             }
             val fileObj = File(path)
-            if (!fileObj.exists()) return
+            if (!fileObj.exists()) {
+                runCatching { mp.reset() }
+                hasDecodedFrame = false
+                clearSurfaceOnGlThread()
+                return
+            }
 
             runCatching {
                 mp.reset()
                 mp.setSurface(surf)
+                mp.setOnErrorListener { _, _, _ ->
+                    if (!closed && currentLoadedPath == path) {
+                        mpPrepared = false
+                    }
+                    true
+                }
+                mp.setOnVideoSizeChangedListener { _, vw, vh ->
+                    if (closed || currentLoadedPath != path) return@setOnVideoSizeChangedListener
+                    if (vw > 0 && vh > 0 && (vw != videoW || vh != videoH)) {
+                        videoW = vw
+                        videoH = vh
+                        if (hasDecodedFrame) {
+                            handler.post { redrawLastFrameOnGlThread() }
+                        }
+                    }
+                }
                 mp.setDataSource(path)
                 mp.setOnPreparedListener { prepared ->
                     if (closed || currentLoadedPath != path) return@setOnPreparedListener
                     mpPrepared = true
+                    val vw = runCatching { prepared.videoWidth }.getOrDefault(0)
+                    val vh = runCatching { prepared.videoHeight }.getOrDefault(0)
+                    if (vw > 0 && vh > 0) {
+                        videoW = vw
+                        videoH = vh
+                    }
                     val dur = runCatching { prepared.duration }.getOrDefault(0)
                     DvrClipRepository.recordMeasuredDurationMs(fileObj, dur)
                     if (wantPlay && autoPlay) {
                         runCatching { prepared.start() }
                     } else {
                         // 暂停态也渲染首帧画面
-                        runCatching { prepared.seekTo(1) }
+                        runCatching {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                prepared.seekTo(1L, MediaPlayer.SEEK_CLOSEST)
+                            } else {
+                                prepared.seekTo(1)
+                            }
+                        }
                     }
                     mainHandler.post {
                         onDurationAndPosition(dur.coerceAtLeast(1), 0, wantPlay && autoPlay)
@@ -329,8 +369,23 @@ class DvrGlVideoPlayerView(
             runCatching {
                 val dur = mp.duration.coerceAtLeast(1)
                 val targetMs = (dur * fraction).toInt().coerceIn(0, dur)
-                mp.seekTo(targetMs)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    mp.seekTo(targetMs.toLong(), MediaPlayer.SEEK_CLOSEST)
+                } else {
+                    mp.seekTo(targetMs)
+                }
             }
+        }
+
+        private fun clearSurfaceOnGlThread() {
+            if (closed || eglDisplay == EGL14.EGL_NO_DISPLAY || eglSurface == EGL14.EGL_NO_SURFACE) return
+            if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) return
+            val w = outW.coerceAtLeast(16)
+            val h = outH.coerceAtLeast(16)
+            GLES20.glViewport(0, 0, w, h)
+            GLES20.glClearColor(0.06f, 0.07f, 0.09f, 1.0f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            EGL14.eglSwapBuffers(eglDisplay, eglSurface)
         }
 
         private fun onVideoFrameAvailable() {
@@ -359,15 +414,44 @@ class DvrGlVideoPlayerView(
             GLES20.glViewport(0, 0, w, h)
             GLES20.glClearColor(0.06f, 0.07f, 0.09f, 1.0f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+
+            val viewAspect = w.toFloat() / h.toFloat()
+            val targetAspect = if (quadClip) {
+                BdstarEvsSurfaceClient.DVR_WIDTH.toFloat() / BdstarEvsSurfaceClient.DVR_HEIGHT.toFloat()
+            } else if (videoW > 0 && videoH > 0) {
+                (videoW.toFloat() / videoH.toFloat()).takeIf { it.isFinite() && it > 0.05f } ?: viewAspect
+            } else {
+                viewAspect
+            }
+            val vpX: Int
+            val vpY: Int
+            val vpW: Int
+            val vpH: Int
+            if (viewAspect > targetAspect) {
+                vpH = h
+                vpW = (h * targetAspect).toInt().coerceIn(1, w)
+                vpX = (w - vpW) / 2
+                vpY = 0
+            } else {
+                vpW = w
+                vpH = (w / targetAspect).toInt().coerceIn(1, h)
+                vpX = 0
+                vpY = (h - vpH) / 2
+            }
+            GLES20.glViewport(vpX, vpY, vpW, vpH)
+
             GLES20.glUseProgram(programId)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
             GLES20.glUniform1i(uTexLoc, 0)
             GLES20.glUniformMatrix4fv(uTexMatLoc, 1, false, texMatrix, 0)
             GLES20.glUniform1f(uDimLoc, 1.0f)
-            // 已录制 MP4 中的左上前视在录制期已完成翻转，此处 uFlipFrontQuad = 0 防二次翻转；仅对四路 DVR 片段应用鱼眼反畸变
+            // 已录制 MP4 中的左上前视在录制期已完成翻转，此处 uFlipFrontQuad = 0 防二次翻转；四路同屏或普通视频禁开单镜头径向去畸变
             GLES20.glUniform1f(uFlipFrontLoc, 0.0f)
-            GLES20.glUniform1f(uUndistortLoc, if (quadClip && fisheyeUndistort) 1.0f else 0.0f)
+            GLES20.glUniform1f(
+                uUndistortLoc,
+                if (quadClip && fisheyeUndistort && viewAngle != DvrQuadViewAngle.QUAD) 1.0f else 0.0f,
+            )
             if (uRenderModeLoc >= 0) GLES20.glUniform1f(uRenderModeLoc, 0.0f)
 
             val mode = if (!quadClip) {
@@ -399,6 +483,7 @@ class DvrGlVideoPlayerView(
             GLES20.glDisableVertexAttribArray(aPosLoc)
             GLES20.glDisableVertexAttribArray(aUvLoc)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+            GLES20.glViewport(0, 0, w, h)
             EGL14.eglSwapBuffers(eglDisplay, eglSurface)
         }
 

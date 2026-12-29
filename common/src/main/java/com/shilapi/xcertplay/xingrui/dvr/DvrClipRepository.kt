@@ -20,6 +20,8 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object DvrClipRepository {
     const val PARKING_SNAPSHOTS_DIR_NAME = "ParkingSnapshots"
+    const val MAX_LOOP_CATALOG_ITEMS = 360
+    const val MAX_LOCKED_CATALOG_ITEMS = 100
     private const val DEFAULT_DVR_SEGMENT_SEC = 60
 
     private val durationCacheSec = ConcurrentHashMap<String, Int>()
@@ -82,7 +84,7 @@ object DvrClipRepository {
                         (it.name.endsWith(".mp4", true) || it.name.endsWith(".ts", true))
                 }
                 ?.sortedByDescending { it.lastModified() }
-                ?.take(40)
+                ?.take(MAX_LOOP_CATALOG_ITEMS)
                 ?.forEach { f ->
                     val lockedByName = f.name.contains("lock", true) || f.name.contains("event", true)
                     val cat = if (lockedByName) DvrMediaCategory.LOCKED_INCIDENT else DvrMediaCategory.LOOP_DVR
@@ -112,7 +114,7 @@ object DvrClipRepository {
                             (it.name.endsWith(".mp4", true) || it.name.endsWith(".ts", true))
                     }
                     ?.sortedByDescending { it.lastModified() }
-                    ?.take(30)
+                    ?.take(MAX_LOCKED_CATALOG_ITEMS)
                     ?.forEach { f ->
                         result += DvrMediaClipItem(
                             id = f.absolutePath,

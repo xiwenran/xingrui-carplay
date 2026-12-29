@@ -1,5 +1,6 @@
 package com.shilapi.xcertplay.xingrui
 
+import androidx.activity.compose.BackHandler
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -241,8 +242,17 @@ fun XingruiSettingsScreen(
     ProvideXingruiDensity {
         val tokens = remember(state.darkMode) { XingruiDesignTokens.forMode(state.darkMode) }
         var selectedTab by remember { mutableStateOf(state.initialTab) }
+        var dvrFullscreen by remember { mutableStateOf(false) }
         LaunchedEffect(state.initialTab) {
             selectedTab = state.initialTab
+        }
+        LaunchedEffect(selectedTab) {
+            if (selectedTab != XingruiSettingsTab.CAMERA) {
+                dvrFullscreen = false
+            }
+        }
+        BackHandler(enabled = dvrFullscreen) {
+            dvrFullscreen = false
         }
         var showExitConfirmDialog by remember { mutableStateOf(false) }
         var showDvrQrModal by remember { mutableStateOf(false) }
@@ -253,10 +263,11 @@ fun XingruiSettingsScreen(
             Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(20.dp),
-                horizontalArrangement = Arrangement.spacedBy(18.dp),
+                    .padding(if (dvrFullscreen) 0.dp else 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(if (dvrFullscreen) 0.dp else 18.dp),
             ) {
-                // ==================== 左侧毛玻璃侧栏：原生 CarPlay 大字尺度 ====================
+                // ==================== 左侧毛玻璃侧栏：原生 CarPlay 大字尺度（全屏视频回放时自动收起） ====================
+                if (!dvrFullscreen) {
                 LiquidGlassShell(
                     tokens = tokens,
                     cornerRadius = 38.dp,
@@ -407,11 +418,12 @@ fun XingruiSettingsScreen(
                         }
                     }
                 }
+                }
 
                 // ==================== 右侧主面板 ====================
                 LiquidGlassShell(
                     tokens = tokens,
-                    cornerRadius = 38.dp,
+                    cornerRadius = if (dvrFullscreen) 0.dp else 38.dp,
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight(),
@@ -421,12 +433,17 @@ fun XingruiSettingsScreen(
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .padding(horizontal = 32.dp, vertical = 28.dp),
+                                    .padding(
+                                        horizontal = if (dvrFullscreen) 0.dp else 32.dp,
+                                        vertical = if (dvrFullscreen) 0.dp else 28.dp,
+                                    ),
                             ) {
                                 XingruiDvrVideoCenterPane(
                                     tokens = tokens,
                                     isParkedSafeForVideo = state.cockpit.isParkedSafeForVideo,
                                     isEmulatorDemo = state.cockpit.isEmulatorDemo,
+                                    isFullscreen = dvrFullscreen,
+                                    onToggleFullscreen = { dvrFullscreen = !dvrFullscreen },
                                     onOpenPhoneQuickTransfer = {
                                         if (state.cockpit.dvrGalleryUrl == null) {
                                             actions.onStartDvrLanQr()

@@ -13,8 +13,8 @@ android {
         minSdk = 28
         // 锁定 API 28 与星瑞 Flyme Auto Android 9 系统分区行为一致，直读外置 USB 挂载点零沙盒阻碍
         targetSdk = 28
-        versionCode = 133
-        versionName = "0.3.3"
+        versionCode = 134
+        versionName = "0.3.4"
     }
 
     signingConfigs {

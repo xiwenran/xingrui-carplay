@@ -52,8 +52,12 @@ object CarPlayTouchMapper {
     }
 
     /**
-     * 提取单次 MotionEvent 的触控帧序列：当 ACTION_MOVE 携带系统历史采样点时，
-     * 附带紧邻的最后 1 个历史采样点 + 当前采样点，确保 iOS 桌面翻页与地图甩动获得真实瞬时脱手速度。
+     * 提取单次 MotionEvent 的触控帧序列：
+     * - 当 [unbufferedRealtime] 为 true（宿主已开启 `requestUnbufferedDispatch` 零缓冲直通）时，
+     *   系统已在电容屏每次硬件中断即时回调，单次 `ACTION_MOVE` 仅发当前最新 1 帧坐标，
+     *   避免 `< 0.1ms` 同毫秒连发两包导致无时间戳的 AirPlay HID 被 iOS 按收包墙钟误判为百倍突增手速而顿挫；
+     * - 当 [unbufferedRealtime] 为 false（普通 16.6ms VSync 合批模式）且 `ACTION_MOVE` 携带历史采样点时，
+     *   附带紧邻的最后 1 个历史采样点 + 当前采样点以保留脱手速度向量。
      */
     fun contactBatches(
         event: MotionEvent,
@@ -61,18 +65,24 @@ object CarPlayTouchMapper {
         viewHeight: Int,
         streamWidth: Int = viewWidth,
         streamHeight: Int = viewHeight,
+        unbufferedRealtime: Boolean = false,
     ): List<List<AirPlayContact>> {
         val width = viewWidth.coerceAtLeast(1)
         val height = viewHeight.coerceAtLeast(1)
         return contactBatches(
-            event,
-            contentRect(width, height, streamWidth.coerceAtLeast(1), streamHeight.coerceAtLeast(1)),
+            event = event,
+            rect = contentRect(width, height, streamWidth.coerceAtLeast(1), streamHeight.coerceAtLeast(1)),
+            unbufferedRealtime = unbufferedRealtime,
         )
     }
 
-    fun contactBatches(event: MotionEvent, rect: DoubleArray): List<List<AirPlayContact>> {
+    fun contactBatches(
+        event: MotionEvent,
+        rect: DoubleArray,
+        unbufferedRealtime: Boolean = false,
+    ): List<List<AirPlayContact>> {
         require(rect.size == 4 && rect[2] > 0 && rect[3] > 0)
-        if (event.actionMasked == MotionEvent.ACTION_MOVE && event.historySize > 0) {
+        if (!unbufferedRealtime && event.actionMasked == MotionEvent.ACTION_MOVE && event.historySize > 0) {
             val count = minOf(MAX_CONTACTS, event.pointerCount)
             val histIdx = event.historySize - 1
             val trailingHistory = ArrayList<AirPlayContact>(count)

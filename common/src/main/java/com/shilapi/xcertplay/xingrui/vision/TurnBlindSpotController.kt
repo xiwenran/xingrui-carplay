@@ -207,6 +207,12 @@ class TurnBlindSpotController(
         next
     }
 
+    /** `STRMODE` 唤醒通电：解除休眠封锁并按当前挡位/原车 360 状态重算 `mayAttachEvsStream`。 */
+    fun onExitStrWake(): TurnBlindSpotState = synchronized(lock) {
+        strShutdown = false
+        recomputeLocked(nowMillis())
+    }
+
     private fun recomputeLocked(now: Long): TurnBlindSpotState {
         val speedKmh = resolveFusedSpeedKmhLocked()
         if (strShutdown) {

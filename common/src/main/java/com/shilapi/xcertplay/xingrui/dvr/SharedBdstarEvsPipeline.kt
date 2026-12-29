@@ -56,8 +56,12 @@ object SharedBdstarEvsPipeline {
     private const val TOUCH_PRIORITY_YIELD_WINDOW_MS = 750L
     private const val RECORD_BITRATE_BPS = 4_000_000
     private const val RECORD_FPS = 15
-    private const val MIN_FREE_USB_BYTES = 1_536L * 1024L * 1024L // 1.5 GB
-    private const val MAX_NORMAL_CLIPS = 180
+    private const val MIN_FREE_USB_BYTES = (12L * 1024L * 1024L * 1024L) / 10L // 1.2 GB
+    private const val MAX_NORMAL_CLIPS = 360
+    private const val MIN_VALID_MP4_BYTES = 4_096L
+    private const val STREAM_STALL_REBUILD_MS = 6_000L
+    private const val SURFACE_REBUILD_COOLDOWN_MS = 3_000L
+    private const val ENCODER_RETRY_BACKOFF_MS = 2_000L
 
     private val lock = Any()
     private val strSleeping = AtomicBoolean(false)
@@ -279,11 +283,18 @@ object SharedBdstarEvsPipeline {
     }
 
     private fun shouldRunPipelineLocked(): Boolean {
-        if (strSleeping.get() || !mayAttachToBdstar) return false
-        val wantPreview = previewSurface != null && previewSurface?.isValid == true && !avnOffPaused
+        if (strSleeping.get()) return false
+        val wantPreview = previewSurface != null &&
+            previewSurface?.isValid == true &&
+            !avnOffPaused &&
+            mayAttachToBdstar
         val wantRecord = recordingPreferenceEnabled &&
             externalWritableDvrDir?.let { it.exists() && it.canWrite() } == true
-        return wantPreview || wantRecord
+        if (!wantPreview && !wantRecord) return false
+        // 对齐《星瑞车伴》bdstar 双并行槽位机制：
+        // - 若管线尚未启动且此刻原车 360/倒车激活 (!mayAttachToBdstar)，暂缓冷启动挂载避免争抢；
+        // - 若管线已在运行（已建立 "dvr" 共享流），倒车或开原车 360 期间绝不销毁管线切断 U 盘录像（仅停预览并禁发新 Binder 重绑）！
+        return mayAttachToBdstar || engineSession != null
     }
 
     private fun syncPipelineRunStateLocked() {
@@ -367,12 +378,17 @@ object SharedBdstarEvsPipeline {
         private var activeFinalFile: File? = null
         private var segmentStartElapsedMs: Long = 0L
         private var lastRecordFrameMs: Long = 0L
+        private var nextEncoderRetryAfterElapsedMs: Long = 0L
+        private var lastFrameReceivedElapsedMs: Long = 0L
+        private var lastAttachedElapsedMs: Long = 0L
+        private var lastSurfaceRebuildElapsedMs: Long = 0L
         private val bufferInfo = MediaCodec.BufferInfo()
         private var closed = false
 
         private val watchdog = object : Runnable {
             override fun run() {
                 if (closed || strSleeping.get()) return
+                checkStallAndSelfHealIfNeeded()
                 tryAttachInputIfNeeded()
                 syncTargetsOnGlThread()
                 glHandler.postDelayed(this, if (recovery.isStreaming) 1_000L else 500L)
@@ -398,7 +414,7 @@ object SharedBdstarEvsPipeline {
 
         fun onPreviewSurfaceUpdated() {
             if (closed || eglDisplay == EGL14.EGL_NO_DISPLAY) return
-            val target = previewSurface?.takeIf { it.isValid && !avnOffPaused }
+            val target = previewSurface?.takeIf { it.isValid && !avnOffPaused && mayAttachToBdstar }
             if (target === boundPreviewNativeSurface) return
             destroyPreviewEglSurface()
             if (target != null) {
@@ -418,14 +434,15 @@ object SharedBdstarEvsPipeline {
             onPreviewSurfaceUpdated()
             val dir = externalWritableDvrDir
             val shouldRecord = !strSleeping.get() &&
-                mayAttachToBdstar &&
                 recordingPreferenceEnabled &&
                 recovery.isStreaming &&
                 dir != null &&
                 dir.exists() &&
                 dir.canWrite()
             if (shouldRecord && !isEncoderRunning) {
-                startNewEncoderSegment(dir!!)
+                if (SystemClock.elapsedRealtime() >= nextEncoderRetryAfterElapsedMs) {
+                    startNewEncoderSegment(dir!!)
+                }
             } else if (!shouldRecord && isEncoderRunning) {
                 stopAndFinalizeCurrentSegment(abortFast = false)
             }
@@ -446,6 +463,7 @@ object SharedBdstarEvsPipeline {
 
             val now = SystemClock.elapsedRealtime()
             if (recovery.onFrameTimestamp(now, frameTsNs)) {
+                lastFrameReceivedElapsedMs = now
                 publishStreamState(EvsStreamUiState.STREAMING)
             }
             if (!recovery.isStreaming) return
@@ -472,7 +490,7 @@ object SharedBdstarEvsPipeline {
             // 2) 零拷贝绘制到外置 U 盘硬件 H.264 编码器（常态 ~15fps，主屏滑动期自动退让至 ~7fps 并延后封尾 IO）
             val dir = externalWritableDvrDir
             if (recordingPreferenceEnabled && !strSleeping.get() && dir != null && dir.canWrite()) {
-                if (!isEncoderRunning) {
+                if (!isEncoderRunning && now >= nextEncoderRetryAfterElapsedMs) {
                     startNewEncoderSegment(dir)
                 }
                 val yieldDeadline = mainScreenYieldUntilElapsedMs
@@ -482,7 +500,9 @@ object SharedBdstarEvsPipeline {
                 ) {
                     if (shouldFinalizeSegmentNow(now - segmentStartElapsedMs, now, yieldDeadline)) {
                         stopAndFinalizeCurrentSegment(abortFast = false)
-                        startNewEncoderSegment(dir)
+                        if (now >= nextEncoderRetryAfterElapsedMs) {
+                            startNewEncoderSegment(dir)
+                        }
                     }
                     if (isEncoderRunning &&
                         EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)
@@ -722,9 +742,11 @@ object SharedBdstarEvsPipeline {
                     activePartFile = partFile
                     activeFinalFile = finalFile
                     segmentStartElapsedMs = SystemClock.elapsedRealtime()
+                    nextEncoderRetryAfterElapsedMs = 0L
                     isEncoderRunning = true
                 }
             }.onFailure {
+                nextEncoderRetryAfterElapsedMs = SystemClock.elapsedRealtime() + ENCODER_RETRY_BACKOFF_MS
                 stopAndFinalizeCurrentSegment(abortFast = true)
             }
         }
@@ -821,7 +843,7 @@ object SharedBdstarEvsPipeline {
                 }
                 runCatching { oldMuxer.release() }
             }
-            if (finalizedOk && part != null && finalTarget != null && part.exists() && part.length() > 16_384L) {
+            if (finalizedOk && part != null && finalTarget != null && part.exists() && part.length() > MIN_VALID_MP4_BYTES) {
                 if (runCatching { part.renameTo(finalTarget) }.getOrDefault(false)) {
                     onSegmentFinalizedCallback?.invoke(finalTarget)
                 }
@@ -854,6 +876,48 @@ object SharedBdstarEvsPipeline {
             }
         }
 
+        private fun checkStallAndSelfHealIfNeeded() {
+            if (closed || strSleeping.get() || !mayAttachToBdstar) return
+            if (eglDisplay == EGL14.EGL_NO_DISPLAY) return
+            val wantPreview = previewSurface?.isValid == true && !avnOffPaused
+            val dir = externalWritableDvrDir
+            val wantRecord = recordingPreferenceEnabled && dir != null && dir.exists() && dir.canWrite()
+            if (!wantPreview && !wantRecord) return
+
+            val now = SystemClock.elapsedRealtime()
+            val stalledAfterFrame = lastFrameReceivedElapsedMs > 0L &&
+                (now - lastFrameReceivedElapsedMs) >= STREAM_STALL_REBUILD_MS
+            val stalledAfterAttach = lastAttachedElapsedMs > 0L &&
+                lastFrameReceivedElapsedMs < lastAttachedElapsedMs &&
+                (now - lastAttachedElapsedMs) >= STREAM_STALL_REBUILD_MS
+            if (!stalledAfterFrame && !stalledAfterAttach) return
+
+            if (lastSurfaceRebuildElapsedMs > 0L &&
+                (now - lastSurfaceRebuildElapsedMs) < SURFACE_REBUILD_COOLDOWN_MS
+            ) {
+                return
+            }
+
+            rebuildInputSurfaceAndReattach(now)
+        }
+
+        private fun rebuildInputSurfaceAndReattach(nowElapsedMs: Long) {
+            if (closed || strSleeping.get() || eglDisplay == EGL14.EGL_NO_DISPLAY) return
+            EGL14.eglMakeCurrent(eglDisplay, pbufferSurface, pbufferSurface, eglContext)
+            releaseInputHandlesFallback()
+            if (oesTexId != 0) {
+                runCatching { GLES20.glDeleteTextures(1, intArrayOf(oesTexId), 0) }
+                oesTexId = 0
+            }
+            createInputSurfaceOnGlThread()
+            lastSurfaceRebuildElapsedMs = nowElapsedMs
+            lastFrameReceivedElapsedMs = 0L
+            lastAttachedElapsedMs = 0L
+            recovery.reset()
+            publishStreamState(EvsStreamUiState.PROBING)
+            tryAttachInputIfNeeded()
+        }
+
         private fun tryAttachInputIfNeeded() {
             if (closed || strSleeping.get() || !mayAttachToBdstar) return
             val now = SystemClock.elapsedRealtime()
@@ -862,7 +926,10 @@ object SharedBdstarEvsPipeline {
             recovery.markAttachAttempted(now)
             val result = BdstarEvsSurfaceClient.attachDvrSurface(surface)
             when {
-                result.attached -> publishStreamState(EvsStreamUiState.WAITING_FIRST_FRAME)
+                result.attached -> {
+                    lastAttachedElapsedMs = now
+                    publishStreamState(EvsStreamUiState.WAITING_FIRST_FRAME)
+                }
                 !result.serviceOnline -> publishStreamState(EvsStreamUiState.SERVICE_OFFLINE)
                 else -> publishStreamState(EvsStreamUiState.WAITING_FIRST_FRAME)
             }
@@ -916,6 +983,16 @@ object SharedBdstarEvsPipeline {
             uFlipFrontLoc = GLES20.glGetUniformLocation(programId, "uFlipFrontQuad")
             uRenderModeLoc = GLES20.glGetUniformLocation(programId, "uRenderMode")
 
+            createInputSurfaceOnGlThread()
+            lastFrameReceivedElapsedMs = 0L
+            lastAttachedElapsedMs = 0L
+            lastSurfaceRebuildElapsedMs = 0L
+            nextEncoderRetryAfterElapsedMs = 0L
+            recovery.reset()
+            return true
+        }
+
+        private fun createInputSurfaceOnGlThread() {
             val texIds = IntArray(1)
             GLES20.glGenTextures(1, texIds, 0)
             oesTexId = texIds[0]
@@ -934,8 +1011,6 @@ object SharedBdstarEvsPipeline {
                 inputTexture = st
                 inputSurface = surf
             }
-            recovery.reset()
-            return true
         }
 
         private fun destroyPreviewEglSurface() {

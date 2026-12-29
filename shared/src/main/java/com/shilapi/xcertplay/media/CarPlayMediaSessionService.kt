@@ -38,8 +38,12 @@ internal object CarPlayMediaSessionBridge {
     private var commandSink: ((Iap2MediaRemoteCommand) -> Boolean)? = null
     private var snapshot = CarPlayMediaSnapshot()
     private var cachedArtwork: CarPlayArtwork? = null
+    private var cachedArtworkTrackKey: String? = null
     private var observer: ((CarPlayMediaSnapshot) -> Unit)? = null
     private var serviceBinding: Closeable? = null
+
+    private fun trackKeyFor(nowPlaying: Iap2NowPlayingState?): String? =
+        nowPlaying?.let { "${it.title}|${it.artist}|${it.album}" }
 
     fun attach(
         context: Context,
@@ -54,6 +58,7 @@ internal object CarPlayMediaSessionBridge {
             this.commandSink = commandSink
             snapshot = CarPlayMediaSnapshot()
             cachedArtwork = null
+            cachedArtworkTrackKey = null
             observer to snapshot
         }
         update.first?.invoke(update.second)
@@ -66,6 +71,7 @@ internal object CarPlayMediaSessionBridge {
             commandSink = null
             snapshot = CarPlayMediaSnapshot()
             cachedArtwork = null
+            cachedArtworkTrackKey = null
             // Release under the ownership lock so an old close cannot stop a replacement owner.
             context.applicationContext.stopService(
                 Intent(context.applicationContext, CarPlayMediaSessionService::class.java),
@@ -78,32 +84,47 @@ internal object CarPlayMediaSessionBridge {
     }
 
     fun publish(owner: Any, nowPlaying: Iap2NowPlayingState) = update(owner) {
-        if (it.nowPlaying?.artworkFileTransferId != nowPlaying.artworkFileTransferId) {
+        val nextTrackKey = trackKeyFor(nowPlaying)
+        if (it.nowPlaying?.artworkFileTransferId != nowPlaying.artworkFileTransferId ||
+            cachedArtworkTrackKey != nextTrackKey
+        ) {
             cachedArtwork = null
+            cachedArtworkTrackKey = null
         }
         it.copy(
             nowPlaying = nowPlaying,
-            artwork = cachedArtwork?.takeIf {
-                artwork -> artwork.fileTransferId == nowPlaying.artworkFileTransferId
+            artwork = cachedArtwork?.takeIf { artwork ->
+                artwork.fileTransferId == nowPlaying.artworkFileTransferId &&
+                    cachedArtworkTrackKey == nextTrackKey
             },
         )
     }
 
     fun publishArtwork(owner: Any, fileTransferId: Int, data: ByteArray) = update(owner) {
-        if (it.nowPlaying?.artworkFileTransferId != fileTransferId ||
-            cachedArtwork?.fileTransferId == fileTransferId
+        if (it.nowPlaying?.artworkFileTransferId != fileTransferId) {
+            return@update it
+        }
+        val currentTrackKey = trackKeyFor(it.nowPlaying)
+        val existing = cachedArtwork
+        if (existing != null &&
+            existing.fileTransferId == fileTransferId &&
+            cachedArtworkTrackKey == currentTrackKey &&
+            existing.data.contentEquals(data)
         ) {
             return@update it
         }
         val artwork = CarPlayArtwork(fileTransferId, data)
         cachedArtwork = artwork
+        cachedArtworkTrackKey = currentTrackKey
         it.copy(artwork = artwork)
     }
 
     fun hasArtwork(owner: Any, fileTransferId: Int): Boolean = synchronized(this) {
+        val currentTrackKey = trackKeyFor(snapshot.nowPlaying)
         this.owner === owner &&
             snapshot.nowPlaying?.artworkFileTransferId == fileTransferId &&
-            cachedArtwork?.fileTransferId == fileTransferId
+            cachedArtwork?.fileTransferId == fileTransferId &&
+            cachedArtworkTrackKey == currentTrackKey
     }
 
     fun setControlsAvailable(owner: Any, available: Boolean) = update(owner) {
@@ -120,6 +141,37 @@ internal object CarPlayMediaSessionBridge {
 
     fun send(command: Iap2MediaRemoteCommand): Boolean =
         synchronized(this) { commandSink }?.invoke(command) == true
+
+    internal fun attachForTest(
+        owner: Any,
+        commandSink: (Iap2MediaRemoteCommand) -> Boolean = { false },
+    ) {
+        val update = synchronized(this) {
+            this.owner = owner
+            this.commandSink = commandSink
+            snapshot = CarPlayMediaSnapshot()
+            cachedArtwork = null
+            cachedArtworkTrackKey = null
+            observer to snapshot
+        }
+        update.first?.invoke(update.second)
+    }
+
+    internal fun resetForTest(owner: Any? = null) {
+        synchronized(this) {
+            if (owner != null && this.owner !== owner) return
+            this.owner = null
+            commandSink = null
+            snapshot = CarPlayMediaSnapshot()
+            cachedArtwork = null
+            cachedArtworkTrackKey = null
+            serviceBinding = null
+            observer = null
+        }
+    }
+
+    internal fun currentSnapshotForTest(): CarPlayMediaSnapshot =
+        synchronized(this) { snapshot }
 
     private fun createServiceBinding(context: Context): Closeable {
         val application = context.applicationContext

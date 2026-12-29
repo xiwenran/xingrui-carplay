@@ -58,6 +58,7 @@ object VehiclePowerManager {
     var lastStrCutoffDurationMs: Long = -1L
         private set
 
+    private var lastStrSleepElapsedMs: Long = -10_000L
     private var registeredContext: Context? = null
     private var receiver: BroadcastReceiver? = null
 
@@ -71,6 +72,7 @@ object VehiclePowerManager {
                 addAction(ACTION_STRMODE)
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
                 addAction(Intent.ACTION_SHUTDOWN)
                 addAction(ACTION_QUICKBOOT_POWEROFF)
             }
@@ -115,17 +117,31 @@ object VehiclePowerManager {
         listeners.remove(listener)
     }
 
-    /** 供 Activity onStop/onResume 同步前后台态（不覆盖 STR_SLEEP_SHUTDOWN）。 */
-    fun onHostVisibilityChanged(visible: Boolean) {
+    /** 供 Activity onStop/onResume 同步前后台态；若 STR 唤醒广播漏接且亮屏回前台超 1.5s，自动兜底解锁 STR。 */
+    @JvmOverloads
+    fun onHostVisibilityChanged(
+        visible: Boolean,
+        clockMs: () -> Long = { SystemClock.elapsedRealtime() },
+    ) {
+        var wakeFromStr = false
         synchronized(lock) {
-            if (currentState == PowerState.STR_SLEEP_SHUTDOWN) return
-            val target = if (visible) {
-                PowerState.ACTIVE_FOREGROUND
+            if (currentState == PowerState.STR_SLEEP_SHUTDOWN) {
+                if (!visible) return
+                if ((clockMs() - lastStrSleepElapsedMs) <= STR_WAKE_FALLBACK_GUARD_MS) return
+                wakeFromStr = true
             } else {
-                PowerState.POWERED_BACKGROUND_AVNOFF
+                val target = if (visible) {
+                    PowerState.ACTIVE_FOREGROUND
+                } else {
+                    PowerState.POWERED_BACKGROUND_AVNOFF
+                }
+                if (target == currentState) return
+                currentState = target
             }
-            if (target == currentState) return
-            currentState = target
+        }
+        if (wakeFromStr) {
+            transitionToStrWake("activity_visible_post_str")
+            return
         }
         if (visible) {
             dispatch { it.onExitPoweredBackground("activity_visible") }
@@ -160,7 +176,7 @@ object VehiclePowerManager {
                 dispatch { it.onEnterPoweredBackground(action) }
                 currentState
             }
-            ACTION_AVNON, Intent.ACTION_SCREEN_ON -> {
+            ACTION_AVNON, Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
                 val wasStr: Boolean
                 synchronized(lock) {
                     wasStr = currentState == PowerState.STR_SLEEP_SHUTDOWN
@@ -181,6 +197,7 @@ object VehiclePowerManager {
         val startedAt = clockMs()
         synchronized(lock) {
             currentState = PowerState.STR_SLEEP_SHUTDOWN
+            lastStrSleepElapsedMs = startedAt
         }
         dispatch { it.onEnterStrSleep(reason) }
         val elapsed = (clockMs() - startedAt).coerceAtLeast(0L)
@@ -248,11 +265,14 @@ object VehiclePowerManager {
         return map
     }
 
+    private const val STR_WAKE_FALLBACK_GUARD_MS = 1_500L
+
     /** 仅用于单元测试重置状态。 */
     internal fun resetForTest() {
         synchronized(lock) {
             currentState = PowerState.ACTIVE_FOREGROUND
             lastStrCutoffDurationMs = -1L
+            lastStrSleepElapsedMs = -10_000L
             listeners.clear()
         }
     }

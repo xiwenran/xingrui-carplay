@@ -7,6 +7,7 @@ import com.shilapi.xcertplay.transport.BlockingDuplexByteStream
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.Closeable
+import java.io.OutputStream
 import java.math.BigInteger
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -75,6 +76,7 @@ class AirPlaySession(
     private val notified = AtomicBoolean(false)
     private var eventServer: ServerSocket? = null
     private var eventSocket: Socket? = null
+    private var eventOutputStream: OutputStream? = null
     private var eventCipher: ControlCipher? = null
     private var eventCseq = 0
     private var pendingNightMode: Boolean? = null
@@ -90,6 +92,7 @@ class AirPlaySession(
     }
     private val displayControl = AirPlayDisplayControlFactory.create(config, ::sendCommand) { debugLog(it) }
     private val touchBplistBuffer = TOUCH_BPLIST_TEMPLATE.copyOf()
+    private val touchPlainBuffers = arrayOfNulls<ByteArray>(MAX_CSEQ_DIGITS + 1)
 
     val host: String = socket.inetAddress?.hostAddress ?: ""
     val localAddress: InetAddress? = socket.localAddress
@@ -137,7 +140,7 @@ class AirPlaySession(
     }
 
     private fun sendRawPlistCommandLocked(body: ByteArray, commandTypeForLog: Any?): Boolean {
-        val socket = eventSocket ?: return false
+        val output = eventOutputStream ?: eventSocket?.getOutputStream() ?: return false
         val cipher = eventCipher ?: return false
         eventCseq++
         val head = "POST /command RTSP/1.0\r\n" +
@@ -151,12 +154,59 @@ class AirPlaySession(
             System.arraycopy(headBytes, 0, plain, 0, headBytes.size)
             System.arraycopy(body, 0, plain, headBytes.size, body.size)
             val bytes = cipher.encrypt(plain)
-            val output = socket.getOutputStream()
             output.write(bytes)
             output.flush()
             true
         } catch (error: Exception) {
             Log.w(TAG, "airplay event command failed type=$commandTypeForLog", error)
+            close()
+            false
+        }
+    }
+
+    /**
+     * 触控与 iAP2/command 协议上复用同一条 eventSocket 及有状态流密码 eventCipher，禁止拆锁以免打乱加密帧流；
+     * 在锁内直接复写预编译 HTTP+bplist 模板缓冲，消除字符串拼接与多次临时 ByteArray 拷贝。
+     */
+    private fun sendTouchReportLocked(report: ByteArray): Boolean {
+        if (report.size != TOUCH_SENTINEL.size) {
+            val fastPlist = encodeTouchCommandBplistFast(report, touchBplistBuffer)
+            return sendRawPlistCommandLocked(fastPlist, "hidSendReport")
+        }
+        val output = eventOutputStream ?: eventSocket?.getOutputStream() ?: return false
+        val cipher = eventCipher ?: return false
+        eventCseq++
+        val cseqDigits = decimalDigitCount(eventCseq)
+        if (cseqDigits > MAX_CSEQ_DIGITS) {
+            val fastPlist = encodeTouchCommandBplistFast(report, touchBplistBuffer)
+            eventCseq--
+            return sendRawPlistCommandLocked(fastPlist, "hidSendReport")
+        }
+        val prefixLen = TOUCH_COMMAND_HEAD_PREFIX.size
+        val headerEndLen = HTTP_HEADER_END.size
+        val templateLen = TOUCH_BPLIST_TEMPLATE.size
+        val plain = touchPlainBuffers[cseqDigits]
+            ?: ByteArray(prefixLen + cseqDigits + headerEndLen + templateLen).also { buf ->
+                System.arraycopy(TOUCH_COMMAND_HEAD_PREFIX, 0, buf, 0, prefixLen)
+                System.arraycopy(HTTP_HEADER_END, 0, buf, prefixLen + cseqDigits, headerEndLen)
+                System.arraycopy(TOUCH_BPLIST_TEMPLATE, 0, buf, prefixLen + cseqDigits + headerEndLen, templateLen)
+                touchPlainBuffers[cseqDigits] = buf
+            }
+        writeAsciiDecimal(plain, prefixLen, cseqDigits, eventCseq)
+        val reportOffset = prefixLen + cseqDigits + headerEndLen + TOUCH_BPLIST_REPORT_OFFSET
+        System.arraycopy(report, 0, plain, reportOffset, TOUCH_SENTINEL.size)
+        if (verboseTraceEnabled) {
+            val head = String(plain, 0, prefixLen + cseqDigits + headerEndLen, Charsets.US_ASCII)
+            val bodyHex = plain.copyOfRange(prefixLen + cseqDigits + headerEndLen, plain.size).toHex()
+            trace("airplay event tx headers=$head bodyHex=$bodyHex")
+        }
+        return try {
+            val bytes = cipher.encrypt(plain)
+            output.write(bytes)
+            output.flush()
+            true
+        } catch (error: Exception) {
+            Log.w(TAG, "airplay event command failed type=hidSendReport", error)
             close()
             false
         }
@@ -168,24 +218,19 @@ class AirPlaySession(
     fun showViewArea(index: Int): Boolean = displayControl.showViewArea(index)
 
     fun sendTouch(contacts: List<AirPlayContact>): Boolean {
-        val scaled = ArrayList<AirPlayContact>(contacts.size)
         val w = config.main.widthPixels
         val h = config.main.heightPixels
-        for (index in contacts.indices) {
-            val c = contacts[index]
-            scaled.add(AirPlayContact(id = c.id, x = c.x * w, y = c.y * h, down = c.down))
-        }
-        val report = AirPlayHid.touchReport(scaled)
+        val report = encodeScaledTouchReport(contacts, w, h)
         val sent = synchronized(eventWriteLock) {
-            val fastPlist = encodeTouchCommandBplistFast(report, touchBplistBuffer)
-            sendRawPlistCommandLocked(fastPlist, "hidSendReport")
+            sendTouchReportLocked(report)
         }
         if (sent && firstTouchSendLogged.compareAndSet(false, true)) {
-            val first = scaled.firstOrNull()
+            val first = contacts.firstOrNull()
             Log.i(
                 TAG,
-                "airplay touch report sent contacts=${scaled.size} first=" +
-                    "(${first?.x},${first?.y},down=${first?.down}) report=${report.toHexString()}",
+                "airplay touch report sent contacts=${contacts.size} first=" +
+                    "(${first?.let { it.x * w }},${first?.let { it.y * h }},down=${first?.down}) " +
+                    "report=${report.toHexString()}",
             )
         } else if (!sent && touchSendFailureLogged.compareAndSet(false, true)) {
             Log.w(TAG, "airplay touch dropped: event channel is not ready")
@@ -701,6 +746,7 @@ class AirPlaySession(
         eventServer = null
         safeClose(eventSocket)
         eventSocket = null
+        eventOutputStream = null
         eventCipher = null
         eventThreads.forEach { it.interrupt() }
         eventThreads.clear()
@@ -714,6 +760,7 @@ class AirPlaySession(
             socket.setSoLinger(true, 0)
             debugLog("airplay event connection accepted from ${socket.remoteSocketAddress}")
             eventSocket = socket
+            eventOutputStream = socket.getOutputStream()
             val shared = pairVerify.shared
             if (shared == null) {
                 Log.e(TAG, "airplay event rejected: pair-verify shared secret unavailable")
@@ -795,7 +842,10 @@ class AirPlaySession(
             if (!closed.get()) Log.e(TAG, "airplay event read failed", error)
         } finally {
             debugLog("airplay event connection closed")
-            if (eventSocket === socket) eventSocket = null
+            if (eventSocket === socket) {
+                eventSocket = null
+                eventOutputStream = null
+            }
             eventCipher = null
             safeClose(socket)
             if (!closed.get()) close()
@@ -854,6 +904,72 @@ class AirPlaySession(
             }
             check(found >= 0) { "Failed to locate touch hidReport payload in bplist template" }
             found
+        }
+        private const val MAX_CSEQ_DIGITS = 10
+        private const val TOUCH_CONTACTS = 2
+        private const val BYTES_PER_FINGER = 6
+        private val TOUCH_COMMAND_HEAD_PREFIX = (
+            "POST /command RTSP/1.0\r\n" +
+                "Content-Type: $PLIST_CONTENT_TYPE\r\n" +
+                "Content-Length: ${TOUCH_BPLIST_TEMPLATE.size}\r\n" +
+                "CSeq: "
+            ).toByteArray(Charsets.US_ASCII)
+        private val HTTP_HEADER_END = "\r\n\r\n".toByteArray(Charsets.US_ASCII)
+
+        private fun decimalDigitCount(value: Int): Int {
+            var v = value
+            var digits = 1
+            while (v >= 10) {
+                v /= 10
+                digits++
+            }
+            return digits
+        }
+
+        private fun writeAsciiDecimal(dest: ByteArray, offset: Int, digits: Int, value: Int) {
+            var v = value
+            for (i in digits - 1 downTo 0) {
+                dest[offset + i] = ('0'.code + (v % 10)).toByte()
+                v /= 10
+            }
+        }
+
+        private fun encodeScaledTouchReport(
+            contacts: List<AirPlayContact>,
+            width: Int,
+            height: Int,
+        ): ByteArray {
+            val report = ByteArray(BYTES_PER_FINGER * TOUCH_CONTACTS)
+            var slot0Idx = -1
+            var slot1Idx = -1
+            for (i in contacts.indices) {
+                when (contacts[i].id) {
+                    0 -> if (slot0Idx < 0) slot0Idx = i
+                    1 -> if (slot1Idx < 0) slot1Idx = i
+                }
+            }
+            for (i in contacts.indices) {
+                val id = contacts[i].id
+                if ((id != 0 && id != 1) || (id == 0 && slot0Idx != i) || (id == 1 && slot1Idx != i)) {
+                    if (slot0Idx < 0) slot0Idx = i
+                    else if (slot1Idx < 0) slot1Idx = i
+                }
+            }
+            for (slot in 0 until TOUCH_CONTACTS) {
+                val offset = slot * BYTES_PER_FINGER
+                report[offset] = slot.toByte()
+                val idx = if (slot == 0) slot0Idx else slot1Idx
+                if (idx < 0) continue
+                val contact = contacts[idx]
+                report[offset + 1] = if (contact.down) 0x01 else 0x00
+                val x = Math.round((contact.x * width).coerceAtLeast(0.0)).toInt()
+                val y = Math.round((contact.y * height).coerceAtLeast(0.0)).toInt()
+                report[offset + 2] = (x and 0xff).toByte()
+                report[offset + 3] = ((x ushr 8) and 0xff).toByte()
+                report[offset + 4] = (y and 0xff).toByte()
+                report[offset + 5] = ((y ushr 8) and 0xff).toByte()
+            }
+            return report
         }
 
         private fun applyLowLatencySocketOptions(sock: Socket) {

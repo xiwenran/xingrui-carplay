@@ -76,6 +76,18 @@ class FlymeMediaCenterBridge(
                 state: Iap2NowPlayingState?,
                 lyric: String = "",
                 artworkUri: Uri? = null,
+            ): PlaybackSnapshot = fromNowPlayingWithArtworkKey(
+                state = state,
+                lyric = lyric,
+                artworkUri = artworkUri,
+                artworkUriKey = artworkUri?.toString(),
+            )
+
+            internal fun fromNowPlayingWithArtworkKey(
+                state: Iap2NowPlayingState?,
+                lyric: String = "",
+                artworkUri: Uri? = null,
+                artworkUriKey: String? = artworkUri?.toString(),
             ): PlaybackSnapshot {
                 if (state == null) return PlaybackSnapshot()
                 val title = state.title?.takeIf { it.isNotBlank() }
@@ -86,7 +98,17 @@ class FlymeMediaCenterBridge(
                 val playing = state.status == Iap2PlaybackStatus.PLAYING ||
                     state.status == Iap2PlaybackStatus.SEEKING_FORWARD ||
                     state.status == Iap2PlaybackStatus.SEEKING_BACKWARD
-                val uuid = listOf(title, artist, album).joinToString("|")
+                val queueIndex = (state.queueIndex ?: 0L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                val transferId = state.artworkFileTransferId ?: -1
+                val artworkHash = artworkUriKey?.hashCode() ?: 0
+                val uuid = listOf(
+                    title,
+                    artist,
+                    album,
+                    queueIndex.toString(),
+                    transferId.toString(),
+                    artworkHash.toString(),
+                ).joinToString("|")
                 return PlaybackSnapshot(
                     title = title,
                     artist = artist,
@@ -94,7 +116,7 @@ class FlymeMediaCenterBridge(
                     durationMs = (state.durationMillis ?: 0L).coerceAtLeast(0L),
                     elapsedMs = state.elapsedMillis.coerceAtLeast(0L),
                     isPlaying = playing,
-                    queueIndex = (state.queueIndex ?: 0L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
+                    queueIndex = queueIndex,
                     lyric = lyric,
                     appName = state.appName?.takeIf { it.isNotBlank() } ?: DEFAULT_TITLE,
                     artworkUri = artworkUri,
@@ -228,7 +250,9 @@ class FlymeMediaCenterBridge(
             prev.album != snapshot.album ||
             prev.isPlaying != snapshot.isPlaying ||
             prev.durationMs != snapshot.durationMs ||
-            prev.artworkUri != snapshot.artworkUri
+            prev.queueIndex != snapshot.queueIndex ||
+            prev.artworkUri != snapshot.artworkUri ||
+            prev.uuid != snapshot.uuid
         val lyricChanged = force || prev.lyric != snapshot.lyric
         sched.post {
             publishOnWorker(
@@ -969,9 +993,9 @@ class FlymeMediaCenterBridge(
                 INFO_TX_GET_ALBUM -> out.writeString(snap.album)
                 INFO_TX_GET_RADIO_FREQUENCY,
                 INFO_TX_GET_RADIO_STATION_NAME,
-                INFO_TX_GET_LYRIC_CONTENT,
                 INFO_TX_GET_PLAYING_MEDIA_LIST_ID,
                 -> out.writeString("")
+                INFO_TX_GET_LYRIC_CONTENT -> out.writeString(snap.lyric)
                 INFO_TX_GET_DURATION -> out.writeLong(snap.durationMs.coerceAtLeast(0L))
                 INFO_TX_GET_QUEUE_POSITION -> out.writeInt(snap.queueIndex.coerceAtLeast(0))
                 INFO_TX_GET_SOURCE_TYPE -> out.writeInt(SOURCE_TYPE_ONLINE)
@@ -993,7 +1017,7 @@ class FlymeMediaCenterBridge(
                 -> out.writeInt(0)
                 INFO_TX_GET_UUID -> out.writeString(snap.uuid)
                 INFO_TX_GET_APP_NAME -> out.writeString(snap.appName.ifBlank { PlaybackSnapshot.DEFAULT_TITLE })
-                INFO_TX_GET_APP_ICON -> out.writeString("android.resource://$packageName/mipmap/ic_launcher")
+                INFO_TX_GET_APP_ICON -> out.writeString("android.resource://$packageName/mipmap/ic_xingrui_carplay")
                 INFO_TX_GET_PACKAGE_NAME -> out.writeString(packageName)
                 INFO_TX_IS_SUPPORT_VR_CTRL_PLAY_STATUS -> out.writeInt(1) // true: 支持原车语音控播
                 else -> out.writeInt(0)

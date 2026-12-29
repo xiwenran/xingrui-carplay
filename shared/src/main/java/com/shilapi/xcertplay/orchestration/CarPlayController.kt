@@ -192,7 +192,7 @@ class CarPlayController(
         ).apply { isDaemon = true }
     }
     private val touchQueue = TouchCoalescingQueue(
-        maxTrailingMovesBeforeCoalesce = TouchCoalescingQueue.FULL_FIDELITY_PASSTHROUGH_WINDOW,
+        maxTrailingMovesBeforeCoalesce = TouchCoalescingQueue.DEFAULT_TRAILING_MOVE_WINDOW,
     )
     private val tunnelExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())

@@ -107,6 +107,10 @@ data class LiveVehicleSignalsSnapshot(
         const val PROP_FUEL_LEVEL = 0x11600307 // 实车恒定 15000.0(st=3) 假桩，严禁放行 st=3
         val PROP_FUEL_PERCENT_VENDOR: Int get() = ObfuscatedVault.propFuelPercentVendor
         const val PROP_ENGINE_RPM_VENDOR = 0x2140A609 // 实车热车怠速 3230..3256 (st=3) -> raw / 4.0f RPM
+        const val PROP_AVM_DISPLAY_SWITCH_VENDOR = 0x2140A654 // 实车原车 360 开关 (3=开, 4=关, st=3)
+        const val PROP_AVM_SHOW_MODE_VENDOR = 0x2140A668 // 实车原车 360 显示回调 (1=开, 0/3=关, st=0/3)
+        const val PROP_VEHICLE_SPEED_VENDOR = 0x2140A258 // 吉利 Vendor 车速回调 (st=0/3)
+        const val PROP_TURN_SIGNAL_STD = 0x11400408 // 实车标准转向灯 (0=关, 2=左, 1=右, 3=双闪, st=3)
 
         const val XINGRUI_TANK_CAPACITY_LITERS = 50.0f
 
@@ -173,7 +177,11 @@ data class LiveVehicleSignalsSnapshot(
                     propertyId == PROP_TIRE_TEMP_RL ||
                     propertyId == PROP_TIRE_TEMP_RR ||
                     propertyId == PROP_COOLANT_OIL_TEMP_VENDOR ||
-                    propertyId == PROP_ENGINE_RPM_VENDOR
+                    propertyId == PROP_ENGINE_RPM_VENDOR ||
+                    propertyId == PROP_AVM_DISPLAY_SWITCH_VENDOR ||
+                    propertyId == PROP_AVM_SHOW_MODE_VENDOR ||
+                    propertyId == PROP_VEHICLE_SPEED_VENDOR ||
+                    propertyId == PROP_TURN_SIGNAL_STD
             }
             return false
         }

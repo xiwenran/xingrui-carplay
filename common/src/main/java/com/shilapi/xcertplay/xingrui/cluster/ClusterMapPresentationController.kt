@@ -1,5 +1,6 @@
 package com.shilapi.xcertplay.xingrui.cluster
 
+import android.app.Activity
 import android.app.Presentation
 import android.content.Context
 import android.graphics.Color
@@ -10,11 +11,14 @@ import android.hardware.display.DisplayManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
+import android.provider.Settings
 import android.util.Log
 import android.view.Display
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -24,6 +28,7 @@ import com.shilapi.xcertplay.iap2.wire.Iap2Frame
 import com.shilapi.xcertplay.xingrui.core.CarReturnCoordinator
 import com.shilapi.xcertplay.xingrui.core.LogSanitizer
 import java.io.Closeable
+import java.lang.ref.WeakReference
 import java.util.Locale
 
 /**
@@ -54,6 +59,11 @@ class ClusterMapPresentationController(
         displayBackend = AndroidClusterDisplayBackend(context.applicationContext),
         presentationFactory = AndroidClusterPresentationFactory(context.applicationContext),
     )
+
+    /** 绑定或清理当前前台宿主 Activity 弱引用，避免在 FLAG_PRESENTATION=false 副屏上因无 Activity Token 抛 BadTokenException。 */
+    fun updateHostUiContext(hostContext: Context?) {
+        (presentationFactory as? AndroidClusterPresentationFactory)?.updateHostUiContext(hostContext)
+    }
 
     data class DisplayCandidate(
         val displayId: Int,
@@ -99,6 +109,9 @@ class ClusterMapPresentationController(
 
     private val lock = Any()
     private val routeParser = ClusterRouteGuidanceParser()
+    private val asyncRetryHandler: Handler? = runCatching {
+        Looper.getMainLooper()?.let { Handler(it) }
+    }.getOrNull()
     private var activePresentation: PresentationHandle? = null
     private var displayListenerHandle: Closeable? = null
     private var surfaceCallback: ((Surface?, Int, Int) -> Unit)? = null
@@ -109,6 +122,44 @@ class ClusterMapPresentationController(
     private var autoOpenOnNavigation = true
     private var hasRealGuidance = false
     private var userDismissedDuringCurrentNav = false
+
+    private val stagedWarmupRunnable = object : Runnable {
+        private var stepIndex = 0
+
+        fun scheduleFresh() {
+            val h = asyncRetryHandler ?: return
+            h.removeCallbacks(this)
+            stepIndex = 0
+            h.postDelayed(this, WARMUP_RETRY_DELAYS_MS[0])
+        }
+
+        fun cancel() {
+            asyncRetryHandler?.removeCallbacks(this)
+            stepIndex = 0
+        }
+
+        override fun run() {
+            val stillRequested: Boolean
+            val activeNav: Boolean
+            synchronized(lock) {
+                stillRequested = projectionRequested
+                activeNav = hasRealGuidance
+            }
+            if (!stillRequested) return
+            // 冷启动初期 mPowerOperation 或 DashboardMapDisplay 可能滞后 0.2~2.5s 就绪，阶梯温和补推三要素
+            if (!activeNav && !dimBridge.isProjectionConfirmedBySystem()) {
+                dimBridge.pushWaitingNavigationPlaceholder()
+            }
+            tryAttachPendingDisplay()
+            reassertProjectionIfActive()
+            val attachedAndConfirmed = synchronized(lock) { activePresentation != null } &&
+                dimBridge.isProjectionConfirmedBySystem()
+            stepIndex++
+            if (!attachedAndConfirmed && stepIndex < WARMUP_RETRY_DELAYS_MS.size) {
+                asyncRetryHandler?.postDelayed(this, WARMUP_RETRY_DELAYS_MS[stepIndex])
+            }
+        }
+    }
 
     val isProjectionOpen: Boolean get() = synchronized(lock) { activePresentation != null }
     val isProjectionRequestedOrOpen: Boolean
@@ -248,10 +299,14 @@ class ClusterMapPresentationController(
 
         candidate = selectDashboardDisplay(displayBackend.listCandidates())
         if (candidate != null) {
-            return attachPresentation(candidate, onSurfaceChanged)
+            val attached = attachPresentation(candidate, onSurfaceChanged)
+            if (!dimBridge.isProjectionConfirmedBySystem()) {
+                stagedWarmupRunnable.scheduleFresh()
+            }
+            return attached
         }
 
-        // 若仪表虚拟屏在 setPresentationToDimSwitch 之后延迟挂载，注册一次热插拔监听等待点亮
+        // 若仪表虚拟屏或 mPowerOperation 在 setPresentationToDimSwitch 之后延迟就绪，注册热插拔监听 + 阶梯补推
         synchronized(lock) {
             if (displayListenerHandle == null && projectionRequested) {
                 displayListenerHandle = runCatching {
@@ -261,6 +316,7 @@ class ClusterMapPresentationController(
                 }.getOrNull()
             }
         }
+        stagedWarmupRunnable.scheduleFresh()
         return null
     }
 
@@ -367,6 +423,7 @@ class ClusterMapPresentationController(
             callback = surfaceCallback
             hostCls = currentHostClassName.ifBlank { packageName }
         }
+        stagedWarmupRunnable.cancel()
         runCatching { listener?.close() }
         if (presentation != null) {
             runCatching { presentation.dismiss() }
@@ -449,6 +506,7 @@ class ClusterMapPresentationController(
         }
 
         routeParser.reset()
+        stagedWarmupRunnable.cancel()
         runCatching { listener?.close() }
         if (presentation != null) {
             runCatching { presentation.dismiss() }
@@ -486,8 +544,15 @@ class ClusterMapPresentationController(
         candidate: DisplayCandidate,
         onSurfaceChanged: (Surface?, Int, Int) -> Unit,
     ): ClusterDisplayMetrics? {
+        // 对齐 cp10-oem notifyClusterDisplaySource：副屏 SurfaceView 真正就绪瞬间二次巩固显示源与电源投屏开关
+        val wrappedCallback: (Surface?, Int, Int) -> Unit = { surface, w, h ->
+            onSurfaceChanged(surface, w, h)
+            if (surface != null && surface.isValid) {
+                runCatching { reassertProjectionIfActive() }
+            }
+        }
         val handle = runCatching {
-            presentationFactory.create(candidate.displayId, onSurfaceChanged)
+            presentationFactory.create(candidate.displayId, wrappedCallback)
         }.onFailure { err ->
             runCatching { Log.w(TAG, "Create cluster presentation failed: ${LogSanitizer.sanitize(err.message)}") }
         }.getOrNull() ?: return null
@@ -581,11 +646,33 @@ class ClusterMapPresentationController(
         }
     }
 
-    /** 标准 android.app.Presentation (FLAG_NOT_TOUCHABLE) + 全屏硬件直出 SurfaceView。 */
+    /**
+     * 标准 android.app.Presentation + DisplayContext 直挂双通道容错工厂：
+     * - 优先绑定存活的前台 Activity Context 执行标准 Presentation.show()；
+     * - 针对 003355 探针测出 E02 实车副屏 FLAG_PRESENTATION == false 的特性，若标准 Presentation 因无 Token
+     *   抛 BadTokenException / InvalidDisplayException，当场零侵入回退至副屏 DisplayContext WindowManager 直挂全屏 SurfaceView。
+     */
     private class AndroidClusterPresentationFactory(
         private val appContext: Context,
     ) : ClusterPresentationFactory {
         private val mainHandler = Handler(Looper.getMainLooper())
+        @Volatile private var hostUiContextRef: WeakReference<Context>? = null
+
+        fun updateHostUiContext(hostContext: Context?) {
+            if (hostContext == null) {
+                hostUiContextRef = null
+            } else if (hostContext is Activity) {
+                hostUiContextRef = WeakReference(hostContext)
+            }
+        }
+
+        private fun resolveBestOuterContext(): Context {
+            val act = hostUiContextRef?.get() as? Activity
+            if (act != null && !act.isFinishing && !act.isDestroyed) {
+                return act
+            }
+            return appContext
+        }
 
         override fun create(
             displayId: Int,
@@ -597,18 +684,68 @@ class ClusterMapPresentationController(
                 override val displayId: Int = displayId
                 @Volatile private var dismissed = false
                 private var presentation: ClusterMapPresentation? = null
+                private var fallbackWm: WindowManager? = null
+                private var fallbackView: View? = null
 
                 override fun show() {
                     runOnMain {
                         if (dismissed) return@runOnMain
                         val currentDisplay = dm.getDisplay(displayId) ?: display
-                        val instance = presentation ?: ClusterMapPresentation(
-                            appContext,
-                            currentDisplay,
-                            onSurfaceChanged,
-                        ).also { presentation = it }
-                        if (!instance.isShowing) {
+                        if (presentation?.isShowing == true || fallbackView != null) return@runOnMain
+
+                        val outerCtx = resolveBestOuterContext()
+                        val needOverlayWindowType = outerCtx !is Activity && canUseOverlayWindow(appContext)
+                        val shownViaPresentation = runCatching {
+                            val instance = ClusterMapPresentation(
+                                outerContext = outerCtx,
+                                display = currentDisplay,
+                                useOverlayWindowType = needOverlayWindowType,
+                                onSurfaceChanged = onSurfaceChanged,
+                            )
                             instance.show()
+                            presentation = instance
+                            true
+                        }.onFailure { err ->
+                            presentation = null
+                            runCatching {
+                                Log.w(
+                                    TAG,
+                                    "Standard Presentation.show failed on display=$displayId, trying DisplayContext fallback: " +
+                                        LogSanitizer.sanitize(err.message),
+                                )
+                            }
+                        }.getOrDefault(false)
+
+                        if (!shownViaPresentation && !dismissed) {
+                            attachFallbackDisplayWindow(currentDisplay, onSurfaceChanged)
+                        }
+                    }
+                }
+
+                private fun attachFallbackDisplayWindow(
+                    targetDisplay: Display,
+                    surfaceListener: (Surface?, Int, Int) -> Unit,
+                ) {
+                    if (!canUseOverlayWindow(appContext)) return
+                    runCatching {
+                        val dispCtx = appContext.createDisplayContext(targetDisplay)
+                        val wm = dispCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
+                        val root = buildFullscreenClusterSurfaceContainer(dispCtx, surfaceListener)
+                        val lp = WindowManager.LayoutParams(
+                            WindowManager.LayoutParams.MATCH_PARENT,
+                            WindowManager.LayoutParams.MATCH_PARENT,
+                            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                            PixelFormat.OPAQUE,
+                        )
+                        wm.addView(root, lp)
+                        fallbackWm = wm
+                        fallbackView = root
+                    }.onFailure { err ->
+                        runCatching {
+                            Log.w(TAG, "DisplayContext cluster window fallback failed: ${LogSanitizer.sanitize(err.message)}")
                         }
                     }
                 }
@@ -618,13 +755,28 @@ class ClusterMapPresentationController(
                     runOnMain {
                         val instance = presentation
                         presentation = null
-                        if (instance != null && instance.isShowing) {
-                            instance.dismiss()
+                        if (instance != null) {
+                            runCatching {
+                                if (instance.isShowing) instance.dismiss()
+                            }
+                        }
+                        val view = fallbackView
+                        val wm = fallbackWm
+                        fallbackView = null
+                        fallbackWm = null
+                        if (view != null && wm != null) {
+                            runCatching { wm.removeViewImmediate(view) }
+                                .onFailure { runCatching { wm.removeView(view) } }
+                            runCatching { onSurfaceChanged(null, 0, 0) }
                         }
                     }
                 }
             }
         }
+
+        private fun canUseOverlayWindow(ctx: Context): Boolean =
+            Process.myUid() == Process.SYSTEM_UID ||
+                runCatching { Settings.canDrawOverlays(ctx) }.getOrDefault(false)
 
         private fun runOnMain(block: () -> Unit) {
             if (Looper.myLooper() === Looper.getMainLooper()) {
@@ -638,13 +790,16 @@ class ClusterMapPresentationController(
     private class ClusterMapPresentation(
         outerContext: Context,
         display: Display,
+        private val useOverlayWindowType: Boolean = false,
         private val onSurfaceChanged: (Surface?, Int, Int) -> Unit,
     ) : Presentation(outerContext, display) {
-        private var currentSurface: Surface? = null
 
         override fun onCreate(savedInstanceState: Bundle?) {
             super.onCreate(savedInstanceState)
             window?.apply {
+                if (useOverlayWindowType) {
+                    runCatching { setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY) }
+                }
                 setBackgroundDrawable(ColorDrawable(Color.BLACK))
                 setFormat(PixelFormat.OPAQUE)
                 // 对齐 coplay-ecarx EcarxClusterPresentation：必须同时声明 FLAG_NOT_FOCUSABLE 与 FLAG_NOT_TOUCHABLE，
@@ -655,55 +810,47 @@ class ClusterMapPresentationController(
                         WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 )
             }
-            val root = FrameLayout(context).apply {
+            setContentView(buildFullscreenClusterSurfaceContainer(context, onSurfaceChanged))
+        }
+    }
+
+    companion object {
+        private const val TAG = "xingrui-cluster-pres"
+
+        private fun buildFullscreenClusterSurfaceContainer(
+            ctx: Context,
+            onSurfaceChanged: (Surface?, Int, Int) -> Unit,
+        ): FrameLayout {
+            val root = FrameLayout(ctx).apply {
                 setBackgroundColor(Color.BLACK)
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT,
                 )
             }
-            val surfaceView = SurfaceView(context).apply {
+            val surfaceView = SurfaceView(ctx).apply {
                 layoutParams = FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT,
                 )
                 holder.addCallback(object : SurfaceHolder.Callback {
                     override fun surfaceCreated(holder: SurfaceHolder) {
-                        val s = holder.surface
-                        currentSurface = s
                         val rect = holder.surfaceFrame
-                        onSurfaceChanged(s, rect.width(), rect.height())
+                        onSurfaceChanged(holder.surface, rect.width(), rect.height())
                     }
 
                     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                        val s = holder.surface
-                        currentSurface = s
-                        onSurfaceChanged(s, width, height)
+                        onSurfaceChanged(holder.surface, width, height)
                     }
 
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
-                        if (currentSurface === holder.surface) {
-                            currentSurface = null
-                        }
                         onSurfaceChanged(null, 0, 0)
                     }
                 })
             }
             root.addView(surfaceView)
-            setContentView(root)
+            return root
         }
-
-        override fun onStop() {
-            if (currentSurface != null) {
-                currentSurface = null
-                onSurfaceChanged(null, 0, 0)
-            }
-            super.onStop()
-        }
-    }
-
-    companion object {
-        private const val TAG = "xingrui-cluster-pres"
 
         const val DASHBOARD_DISPLAY_NAME = "DashboardMapDisplay"
         const val EXCLUDED_ACTIVITY_VIEW_PREFIX = "ActivityViewVirtualDisplay"
@@ -711,6 +858,7 @@ class ClusterMapPresentationController(
         const val MIN_DIMENSION_PX = 16
         const val FALLBACK_CLUSTER_WIDTH_PX = 1920
         const val FALLBACK_CLUSTER_HEIGHT_PX = 720
+        private val WARMUP_RETRY_DELAYS_MS = longArrayOf(200L, 500L, 1_000L, 1_800L, 3_000L)
 
         /**
          * 纯 JVM 可测真实仪表屏筛选规则（对齐 E02 实车与 DiPlay-ECARX / coplay-ecarx Display 1 HDMI 副屏拓扑）：
