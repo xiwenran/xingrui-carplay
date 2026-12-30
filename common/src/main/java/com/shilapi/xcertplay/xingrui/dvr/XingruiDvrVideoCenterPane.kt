@@ -1028,7 +1028,7 @@ private fun EmptyDvrStorageGuideOverlay(category: DvrMediaCategory) {
             text = when (category) {
                 DvrMediaCategory.LOOP_DVR -> "等待外置 U 盘接入自动录像"
                 DvrMediaCategory.LOCKED_INCIDENT -> "暂无紧急锁定录像"
-                DvrMediaCategory.USB_VIDEO -> "U 盘未发现可播放的 MP4 视频"
+                DvrMediaCategory.USB_VIDEO -> "U 盘未发现普通视频文件"
             },
             color = Color.White,
             fontSize = 27.sp,
@@ -1037,9 +1037,9 @@ private fun EmptyDvrStorageGuideOverlay(category: DvrMediaCategory) {
         Spacer(Modifier.height(10.dp))
         Text(
             text = when (category) {
-                DvrMediaCategory.LOOP_DVR -> "插入 U 盘后自动启用原车 360 四路循环录制（不写入车机内置闪存）"
-                DvrMediaCategory.LOCKED_INCIDENT -> "急刹碰撞或手动点锁图标的录像将永久保存在此"
-                DvrMediaCategory.USB_VIDEO -> "将 MP4 视频放入 U 盘根目录或 Video 文件夹即可驻车播放"
+                DvrMediaCategory.LOOP_DVR -> "插入中控数据口 U 盘后自动启用 360 四路循环录制（不写入车机内置闪存）"
+                DvrMediaCategory.LOCKED_INCIDENT -> "仅真实急刹 (≥0.65g) / ABS / 防滑介入或手动锁定时永久保存在此"
+                DvrMediaCategory.USB_VIDEO -> "将 .mp4 / .mkv / .mov / .ts 视频放入 U 盘任意文件夹即可驻车播放"
             },
             color = Color(0xFFB0B3BC),
             fontSize = 19.sp,

@@ -165,7 +165,12 @@ object VehicleProbeExporter {
 
         val adaptApiMap = E02HardwareProbe.probeAdaptApiSignalsReadOnly(appContext)
         val vhalSection = probeVhalFullReadOnly(appContext, adaptApiMap)
-        val displaysSection = E02HardwareProbe.probeDisplays(appContext)
+        val displaysSection = buildString {
+            appendLine(E02HardwareProbe.probeDisplays(appContext))
+            appendLine()
+            appendLine("--- DimClusterBridge / ClusterMap 实车飞屏诊断 ---")
+            append(com.shilapi.xcertplay.xingrui.cockpit.XingruiCockpitCoordinator.formatClusterDiagnosticSnapshot())
+        }.trimEnd()
         val camerasSection = E02HardwareProbe.probeCamerasReadOnly(appContext)
         val calibSection = buildString {
             appendLine(E02HardwareProbe.formatCalibrationReport(E02HardwareProbe.scanFactoryCalibrationFiles()))

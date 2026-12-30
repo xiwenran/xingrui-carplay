@@ -166,6 +166,39 @@ class ClusterMapPresentationController(
         get() = synchronized(lock) { activePresentation != null || projectionRequested }
     val currentDisplayMetrics: ClusterDisplayMetrics? get() = synchronized(lock) { activeMetrics }
 
+    /** 导出正前方 10.2" 仪表飞屏状态机 + 实时副屏列表 + DimClusterBridge 诊断快照。 */
+    fun formatDiagnosticSnapshot(): String {
+        val projOpen: Boolean
+        val projReq: Boolean
+        val manualPin: Boolean
+        val autoOpen: Boolean
+        val realNav: Boolean
+        val metrics: ClusterDisplayMetrics?
+        synchronized(lock) {
+            projOpen = activePresentation != null
+            projReq = projectionRequested
+            manualPin = manualPinnedOpen
+            autoOpen = autoOpenOnNavigation
+            realNav = hasRealGuidance
+            metrics = activeMetrics
+        }
+        val candidates = runCatching { displayBackend.listCandidates() }.getOrDefault(emptyList())
+        val selected = selectDashboardDisplay(candidates)
+        return buildString {
+            appendLine(
+                "ClusterMapCtrl: open=$projOpen requested=$projReq manualPinned=$manualPin " +
+                    "autoOnNav=$autoOpen hasGuidance=$realNav activeMetrics=$metrics",
+            )
+            appendLine(
+                "DisplayCandidates(${candidates.size}): " + candidates.joinToString(" | ") {
+                    "id=${it.displayId} name=\"${it.name}\" ${it.widthPx}x${it.heightPx} pres=${it.isPresentationDisplay}"
+                },
+            )
+            appendLine("SelectedDashboard=${selected?.let { "id=${it.displayId} name=\"${it.name}\"" } ?: "<none>"}")
+            append(dimBridge.formatDiagnosticSnapshot())
+        }.trimEnd()
+    }
+
     /**
      * CarPlay 会话连接后仅预绑定宿主 Surface 回调，平时保持原车默认仪表不抢屏；
      * 若上车前手机已在导航途中（iAP2 0x5201 先于 AirPlay 画面绑定到达），绑定瞬间自动补点亮仪表飞屏。

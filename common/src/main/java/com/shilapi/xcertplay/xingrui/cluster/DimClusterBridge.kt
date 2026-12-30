@@ -150,6 +150,7 @@ class DimClusterBridge(
         fun pushMediaPlayback(media: ClusterDimMediaInfo): Boolean = false
         fun clearMediaPlayback(): Boolean = false
         fun isProjectionConfirmedBySystem(): Boolean = false
+        fun formatDiagnosticSnapshot(): String = "adapter=custom available=$isAvailable"
     }
 
     private val lock = Any()
@@ -167,6 +168,16 @@ class DimClusterBridge(
     /** 读取车机底层 `navi.isScreenProjection` 或 `sys.ecarx.navsyncscreen.status == "1"` 真实投屏激活位。 */
     fun isProjectionConfirmedBySystem(): Boolean =
         !released && runCatching { adapter.isProjectionConfirmedBySystem() }.getOrDefault(false)
+
+    /** 导出 DimInteraction 实车零侵入诊断快照（含底层连接态、方法签名、投影标志位与最近调用回执）。 */
+    fun formatDiagnosticSnapshot(): String = synchronized(lock) {
+        val adapterInfo = runCatching { adapter.formatDiagnosticSnapshot() }
+            .getOrElse { "diag_error=${LogSanitizer.sanitize(it.message)}" }
+        buildString {
+            appendLine("DimClusterBridge: available=$isAvailable released=$released confirmed=${isProjectionConfirmedBySystem()} lastTbtActive=${lastTbtState?.active == true}")
+            append(adapterInfo)
+        }.trimEnd()
+    }
 
     /** 注册到「一键彻底退出归还原车」协调器，保证 <=100ms 内归还原车仪表。 */
     fun bindReturnHook(hookId: String = "dim-cluster-bridge", order: Int = 20) {
@@ -406,6 +417,60 @@ class DimClusterBridge(
         private var lastSwitchPackageName: String = appContext?.packageName.orEmpty()
         private var lastSwitchClassName: String =
             appContext?.javaClass?.name ?: "com.shilapi.xcertplay.CarPlayHostActivity"
+        private val diagEvents = ArrayDeque<String>(DIAG_EVENT_LIMIT)
+
+        private fun recordDiag(msg: String) {
+            val ts = java.text.SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(java.util.Date())
+            val line = "$ts ${LogSanitizer.sanitize(msg)}"
+            synchronized(diagEvents) {
+                if (diagEvents.size >= DIAG_EVENT_LIMIT) diagEvents.removeFirst()
+                diagEvents.addLast(line)
+            }
+        }
+
+        override fun formatDiagnosticSnapshot(): String = buildString {
+            val dim = dimInstance
+            val navi = cachedNaviInteraction ?: dim?.let { invokeNoArg(it, listOf("getNaviInteraction", "getINaviInteraction")) }
+            val menu = cachedDimMenuInteraction ?: dim?.let { invokeNoArg(it, listOf("getDimMenuInteraction", "getIDimMenuInteraction")) }
+            val media = cachedMediaInteraction ?: dim?.let { invokeNoArg(it, listOf("getMediaInteraction", "getIMediaInteraction")) }
+            val vmConnected = dim?.let {
+                runCatching {
+                    val vm = findField(it.javaClass, "mVehicleManager")?.get(it)
+                    vm?.javaClass?.methods?.firstOrNull { m -> m.name == "isConnected" && m.parameterCount == 0 }?.invoke(vm)
+                }.getOrNull()
+            }
+            val isScreenProjField = navi?.let {
+                runCatching { findField(it.javaClass, "isScreenProjection")?.get(it) }.getOrNull()
+            }
+            val hasPowerOp = navi?.let { hasPowerOperationHandle(it) } ?: false
+            val sysProp = readSystemProperty(SYS_PROP_NAV_SYNC_SCREEN, "<unset>")
+            appendLine("dimClass=${dim?.javaClass?.name ?: "<null>"} vmConnected=$vmConnected")
+            appendLine("naviClass=${navi?.javaClass?.name ?: "<null>"} isScreenProjection=$isScreenProjField hasPowerOp=$hasPowerOp sysProp=$sysProp")
+            appendLine("menuClass=${menu?.javaClass?.name ?: "<null>"} mediaClass=${media?.javaClass?.name ?: "<null>"}")
+            appendLine("lastSwitchPkg=$lastSwitchPackageName pendingSwitch=${pendingSwitchOnConnect != null}")
+            fun summarizeMethods(obj: Any?): String {
+                if (obj == null) return "<none>"
+                val kws = listOf("dim", "switch", "proj", "navi", "display", "screen", "mode", "menu", "tbt", "status")
+                return obj.javaClass.methods
+                    .filter { m -> kws.any { kw -> m.name.contains(kw, ignoreCase = true) } }
+                    .map { m -> "${m.name}(${m.parameterTypes.joinToString(",") { it.simpleName }})" }
+                    .distinct()
+                    .sorted()
+                    .take(24)
+                    .joinToString("; ")
+                    .ifBlank { "<no_matching_methods>" }
+            }
+            appendLine("dimMethods=[${summarizeMethods(dim)}]")
+            appendLine("naviMethods=[${summarizeMethods(navi)}]")
+            appendLine("menuMethods=[${summarizeMethods(menu)}]")
+            val events = synchronized(diagEvents) { diagEvents.toList() }
+            if (events.isEmpty()) {
+                appendLine("recentEvents=(none)")
+            } else {
+                appendLine("recentEvents(${events.size}):")
+                events.forEach { appendLine("  - $it") }
+            }
+        }.trimEnd()
 
         init {
             val created = if (!useSystemDimFactory) {
@@ -494,6 +559,7 @@ class DimClusterBridge(
                         "hashCode" -> System.identityHashCode(inst)
                         "toString" -> "XingruiDimConnectWatcher"
                         "onConnected" -> {
+                            recordDiag("watcher onConnected")
                             synchronized(adapterLock) {
                                 refreshInteractionsLocked(dim)
                             }
@@ -501,6 +567,7 @@ class DimClusterBridge(
                             Unit
                         }
                         "onDisConnected", "onDisconnected" -> {
+                            recordDiag("watcher onDisconnected")
                             synchronized(adapterLock) {
                                 cachedNaviInteraction = null
                                 cachedMediaInteraction = null
@@ -734,8 +801,13 @@ class DimClusterBridge(
                             "enabled=$enabled confirmed=${isProjectionConfirmedBySystem()}",
                     )
                 }
+                recordDiag(
+                    "setDimSwitch ok appType=$appType enabled=$enabled confirmed=${isProjectionConfirmedBySystem()} " +
+                        "powerMissing=$powerMissing sysProp=${readSystemProperty(SYS_PROP_NAV_SYNC_SCREEN, "<unset>")}",
+                )
                 return true
             }
+            recordDiag("setDimSwitch noMethodOrFailed appType=$appType enabled=$enabled naviNull=${navi == null}")
             if (enabled) {
                 pendingSwitchOnConnect = PendingDimSwitch(appType, packageName, className, true)
                 if (navi == null || !hasPowerOperationHandle(navi)) {
@@ -1237,6 +1309,7 @@ class DimClusterBridge(
             "com.ecarx.xui.adaptapi.diminteraction.IMediaInteraction\$IPlaybackInfo"
         private const val POWER_HANDLE_RETRY_INTERVAL_MS = 250L
         private const val POWER_HANDLE_RETRY_MAX_ATTEMPTS = 10
+        private const val DIAG_EVENT_LIMIT = 40
 
         const val DEFAULT_MIN_PUSH_INTERVAL_MS = 500L
         const val STATUS_UNNAVI = 0

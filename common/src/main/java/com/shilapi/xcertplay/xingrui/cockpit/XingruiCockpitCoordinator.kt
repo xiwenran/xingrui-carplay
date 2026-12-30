@@ -320,6 +320,7 @@ object XingruiCockpitCoordinator {
     private var parkingServer: ParkingGuideExporter.ParkingGuideServer? = null
     private var clusterBridge: DimClusterBridge? = null
     private var clusterMapController: ClusterMapPresentationController? = null
+    @Volatile private var cachedAdaptCarFuncObj: Any? = null
     private var turnBlindSpotController: TurnBlindSpotController? = null
     private val avmSessionController = BdstarAvmBridge.SessionCoordinator()
 
@@ -380,8 +381,7 @@ object XingruiCockpitCoordinator {
 
     // 实时车况缓存（零轮询事件驱动更新）
     @Volatile private var latestSpeedKmh: Float = 0f
-    @Volatile private var prevSpeedMpsForDecel: Float = 0f
-    @Volatile private var prevSpeedSampleMs: Long = 0L
+    private val hardBrakeDetector = AutoIncidentLocker.HardBrakeWindowDetector()
     @Volatile private var latestGearCode: Int = VehicleGear.PARK.rawCode
     @Volatile private var latestOdometerKm: Double? = null
     @Volatile private var latestFuelLiters: Double? = null
@@ -1171,6 +1171,31 @@ object XingruiCockpitCoordinator {
         synchronized(lock) { refreshUiSnapshotLocked() }
     }
 
+    /** 三指下拉呼出快捷车控前在后台线程只读重同步一次原车真实空调与座椅状态，绝不发任何写指令。 */
+    fun refreshVehicleHvacStateQuietly() {
+        val carFunc = cachedAdaptCarFuncObj ?: return
+        if (strSleeping) return
+        runCatching {
+            bgWorkerExecutor.execute {
+                if (!strSleeping) {
+                    runCatching { syncInitialAdaptCarFunctions(carFunc) }
+                }
+            }
+        }
+    }
+
+    /** 导出正前方仪表飞屏桥的实车诊断快照（供 U 盘探针核验 DimInteraction 连接与方法签名）。 */
+    fun formatClusterDiagnosticSnapshot(): String {
+        val (ctrl, bridge) = synchronized(lock) { clusterMapController to clusterBridge }
+        return when {
+            ctrl != null -> runCatching { ctrl.formatDiagnosticSnapshot() }
+                .getOrElse { "ClusterMapCtrl diag_error=${it.message}" }
+            bridge != null -> runCatching { bridge.formatDiagnosticSnapshot() }
+                .getOrElse { "DimClusterBridge diag_error=${it.message}" }
+            else -> "ClusterMapCtrl=<uninitialized> DimClusterBridge=<uninitialized>"
+        }
+    }
+
     private fun buildHostLaunchPendingIntent(context: Context): PendingIntent? = runCatching {
         val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)
             ?: Intent().setPackage(context.packageName)
@@ -1276,11 +1301,13 @@ object XingruiCockpitCoordinator {
                 ?: throw IllegalStateException("未检测到车机 Wi-Fi / 5GHz 热点局域网 IPv4，请先开启无线 CarPlay 或热点")
             ensureIncidentLockerForRootLocked(root)
             lockerToIndex = incidentLocker
+            val usbRoots = com.shilapi.xcertplay.xingrui.VehicleProbeExporter.detectReadableUsbDirs(appCtx)
             val server = DvrLanStreamServer(
                 dvrRootDir = root,
                 boundHost = boundIp,
                 requestedPort = 0,
                 emptyDiagnosticHint = resolved.emptyPageHint,
+                extraVideoRoots = usbRoots,
             )
             server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
             dvrServer = server
@@ -1657,6 +1684,7 @@ object XingruiCockpitCoordinator {
 
                     // 2) ICarFunction 初始读取 + 回调注册（副驾重力、四窗开度、四门开闭）
                     if (carFuncObj != null) {
+                        cachedAdaptCarFuncObj = carFuncObj
                         syncInitialAdaptCarFunctions(carFuncObj)
                         val watcherCls = runCatching {
                             Class.forName(ObfuscatedVault.ecarxFuncWatcherClass)
@@ -2015,8 +2043,8 @@ object XingruiCockpitCoordinator {
                 climateController?.onRainLevelChanged(mapAdaptFrontWiperToRainLevel(value))
             }
             XingruiVehicleActuator.ADAPT_HVAC_POWER -> {
-                if (value != 255) {
-                    climateController?.applyVehicleHvacFeedback(hvacPowerOn = value > 0)
+                if (value == 0 || value == 1) {
+                    climateController?.applyVehicleHvacFeedback(hvacPowerOn = value == 1)
                 }
             }
             XingruiVehicleActuator.ADAPT_HVAC_FAN_SPEED -> {
@@ -2155,17 +2183,9 @@ object XingruiCockpitCoordinator {
                 val rawFloat = (raw as? Number)?.toFloat() ?: return
                 val speedMps = rawFloat.coerceAtLeast(0f)
                 val speedKmh = speedMps * 3.6f
-                val prevTs = prevSpeedSampleMs
-                val decelG = if (prevTs > 0L && nowMs > prevTs && (nowMs - prevTs) <= 1_500L) {
-                    val dtSec = (nowMs - prevTs) / 1000f
-                    ((prevSpeedMpsForDecel - speedMps) / dtSec / 9.80665f).coerceAtLeast(0f)
-                } else {
-                    0f
-                }
+                val decelG = hardBrakeDetector.onSpeedSample(nowMs, speedMps)
                 val wasObserved = speedSignalObservedFlag
                 val wasParkedThreshold = latestSpeedKmh <= 0.5f
-                prevSpeedMpsForDecel = speedMps
-                prevSpeedSampleMs = nowMs
                 latestSpeedKmh = speedKmh
                 speedSignalObservedFlag = true
                 val nowParkedThreshold = speedKmh <= 0.5f
@@ -2194,7 +2214,7 @@ object XingruiCockpitCoordinator {
                         ),
                     )
                 }
-                if (decelG > 0.50f || latestAbsActive || latestTcsActive) {
+                if (decelG >= AutoIncidentLocker.HARD_BRAKE_THRESHOLD_G || latestAbsActive || latestTcsActive) {
                     triggerIncidentDynamicsWithSegmentRefresh(
                         AutoIncidentLocker.DrivingDynamicsSample(
                             timestampMs = nowMs,
@@ -2219,6 +2239,7 @@ object XingruiCockpitCoordinator {
                 synchronized(lock) {
                     _uiState.value = _uiState.value.copy(isInReverseGear = (gear == VehicleGear.REVERSE))
                     if (gear == VehicleGear.PARK && prevGear != VehicleGear.PARK.rawCode) {
+                        hardBrakeDetector.reset()
                         val rec = tripEngine?.onParkOrStrSleep(nowMs)
                         refreshTripAndMaintenanceSummariesLocked(
                             settledOnBoot = null,

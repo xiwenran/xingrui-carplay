@@ -873,6 +873,17 @@ class CarPlayHostActivity : ComponentActivity() {
     private val expireOldLogLines = Runnable { refreshLogView(System.currentTimeMillis()) }
     private var mainStreamReadyAt = 0L
     private val revealMainStream = Runnable { maybeRevealMainStream() }
+    /**
+     * 短暂切后台（例如倒车或左右转弯自动弹出原车 360 盖住页面）延后 8 秒再冻结渲染与恢复系统栏：
+     * 避免 360 短时弹出/退回瞬间在主线程同步 detachSurface + 重切系统栏引发页面卡顿定格；
+     * 真实 AVNOFF 关屏与 STRMODE 熄火由进程级广播 0ms 立即触发，不受此延迟影响。
+     */
+    private val deferredBackgroundFreezeRunnable = Runnable {
+        if (!shuttingDown.get() && !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            FlymeSystemBarController.restoreSystemBars(applicationContext)
+            VehiclePowerManager.onHostVisibilityChanged(visible = false)
+        }
+    }
     private val applyDisplaySize = Runnable {
         val size = pendingDisplaySize ?: return@Runnable
         pendingDisplaySize = null
@@ -938,18 +949,31 @@ class CarPlayHostActivity : ComponentActivity() {
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
-                    if (menuOpen) {
-                        when {
-                            safeAreaEditorActive -> closeSafeAreaEditor()
-                            audioQualityOpen -> audioQualityOpen = false
-                            xingruiAdvancedSettingsOpen -> xingruiAdvancedSettingsOpen = false
-                            settingsCategory != null && !settingsTwoPane -> settingsCategory = null
-                            else -> cancelSettingsEdits()
+                    when {
+                        menuOpen -> {
+                            when {
+                                safeAreaEditorActive -> closeSafeAreaEditor()
+                                audioQualityOpen -> audioQualityOpen = false
+                                xingruiAdvancedSettingsOpen -> xingruiAdvancedSettingsOpen = false
+                                settingsCategory != null && !settingsTwoPane -> settingsCategory = null
+                                else -> cancelSettingsEdits()
+                            }
                         }
-                    } else {
-                        isEnabled = false
-                        onBackPressedDispatcher.onBackPressed()
-                        isEnabled = true
+                        xingruiLive360ModalOpen -> {
+                            xingruiLive360ModalOpen = false
+                        }
+                        xingruiClimateDrawerOpen -> {
+                            xingruiClimateDrawerOpen = false
+                        }
+                        mainStreamActive || SCREEN_TYPE_MAIN in activeScreenStreamTypes || activeAirPlaySession != null -> {
+                            // 方向盘返回键 (KEYCODE_BACK)：在 CarPlay 投屏主界面一律拦截并发送 HID AC Home 回到 CarPlay 首页，绝不退回车机桌面
+                            controller?.sendCarPlayHome()
+                        }
+                        else -> {
+                            isEnabled = false
+                            onBackPressedDispatcher.onBackPressed()
+                            isEnabled = true
+                        }
                     }
                 }
             },
@@ -1205,7 +1229,10 @@ class CarPlayHostActivity : ComponentActivity() {
                             globalThreeFingerTracking = false
                             cancelUnderlyingChildTouch(ev)
                             val nextOpen = !xingruiClimateDrawerOpen
-                            if (nextOpen) xingruiLive360ModalOpen = false
+                            if (nextOpen) {
+                                xingruiLive360ModalOpen = false
+                                XingruiCockpitCoordinator.refreshVehicleHvacStateQuietly()
+                            }
                             xingruiClimateDrawerOpen = nextOpen
                             return true
                         } else if (dy <= -thresholdPx && verticalDominant && xingruiClimateDrawerOpen) {
@@ -1248,8 +1275,8 @@ class CarPlayHostActivity : ComponentActivity() {
         if (reopenLive360) {
             intent.removeExtra(Oem360ReturnFloatingPill.EXTRA_REOPEN_LIVE_360)
         }
-        // 从原车桌面或原车 360 点击图标切回本应用时：默认收起残留的设置页直达 CarPlay 主页面
-        xingruiLive360ModalOpen = false
+        // 从原车桌面或原车 360 点击图标切回本应用时：若携带 reopenLive360 标志则回到四向弹窗，否则收起残留设置页直达 CarPlay
+        xingruiLive360ModalOpen = reopenLive360
         if (menuOpen && !safeAreaEditorActive && xingruiPendingLanApk == null && !xingruiBurstRunning) {
             cancelSettingsEdits()
         }
@@ -1338,6 +1365,7 @@ class CarPlayHostActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        mainHandler.removeCallbacks(deferredBackgroundFreezeRunnable)
         Oem360ReturnFloatingPill.dismiss()
         xingruiLive360ModalOpen = false
         // 从后台任务栈/原车界面切回时（仅走 onResume 未走 onNewIntent）：只要视频流已就绪，自动收起残留设置页直达 CarPlay
@@ -1368,11 +1396,12 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        FlymeSystemBarController.restoreSystemBars(applicationContext)
         stopMicrophoneGainTest()
         stopLiveVehicleSignalsMonitor()
-        VehiclePowerManager.onHostVisibilityChanged(visible = false)
-        // 通电期退后台仅冻结渲染，音频与局域网服务按需保留；真实熄火由进程级 STRMODE 总闸 100ms 全断。
+        // 短暂退后台（如倒车/转弯自动弹出原车 360）延后 8s 再冻结渲染与恢复系统栏，避免来回拆装 Surface 卡顿；
+        // 真实 AVNOFF 关背光或 STRMODE 熄火仍由进程级广播实时触发，100% 遵守 0mA 待机红线。
+        mainHandler.removeCallbacks(deferredBackgroundFreezeRunnable)
+        mainHandler.postDelayed(deferredBackgroundFreezeRunnable, DEFERRED_BACKGROUND_FREEZE_MS)
         super.onStop()
     }
 
@@ -1418,6 +1447,7 @@ class CarPlayHostActivity : ComponentActivity() {
         mainHandler.removeCallbacks(expireOldLogLines)
         mainHandler.removeCallbacks(logFrame)
         mainHandler.removeCallbacks(revealMainStream)
+        mainHandler.removeCallbacks(deferredBackgroundFreezeRunnable)
         mainHandler.removeCallbacks(expireSilentReconnectGraceRunnable)
         currentSurface?.let { detachSurface(SCREEN_TYPE_MAIN, it) }
         currentSurface = null
@@ -1455,6 +1485,7 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     private fun handleHostStrSleepCutoff() {
+        mainHandler.removeCallbacks(deferredBackgroundFreezeRunnable)
         mainHandler.removeCallbacks(expireSilentReconnectGraceRunnable)
         silentReconnectGraceActive = false
         FlymeSystemBarController.restoreSystemBars(applicationContext)
@@ -3758,19 +3789,20 @@ class CarPlayHostActivity : ComponentActivity() {
                 val absDeltaY = Math.abs(rawDeltaY)
                 val thresholdPx = dp(THREE_FINGER_SWIPE_DISTANCE_DP)
 
-                // 1) 三指下拉 -> 随时呼出/收起居中「快捷车控」液态玻璃卡片
+                // 1) 三指下拉 -> 随时呼出/收起居中「快捷车控」液态玻璃卡片（保持 gestureSequenceActive 直到全指抬起，杜绝惯性误触温度/风量条）
                 if (rawDeltaY >= thresholdPx && absDeltaY >= absDeltaX * THREE_FINGER_SWIPE_DIRECTION_RATIO) {
-                    gestureSequenceActive = false
                     gestureTracking = false
                     controller?.sendTouch(emptyList())
                     val nextOpen = !xingruiClimateDrawerOpen
-                    if (nextOpen) xingruiLive360ModalOpen = false
+                    if (nextOpen) {
+                        xingruiLive360ModalOpen = false
+                        XingruiCockpitCoordinator.refreshVehicleHvacStateQuietly()
+                    }
                     xingruiClimateDrawerOpen = nextOpen
                     return true
                 }
                 // 2) 三指上推 -> 打开星瑞设置与记录仪中心
                 if (rawDeltaY <= -thresholdPx && absDeltaY >= absDeltaX * THREE_FINGER_SWIPE_DIRECTION_RATIO) {
-                    gestureSequenceActive = false
                     gestureTracking = false
                     xingruiClimateDrawerOpen = false
                     xingruiAdvancedSettingsOpen = false
@@ -3779,14 +3811,12 @@ class CarPlayHostActivity : ComponentActivity() {
                 }
                 // 3) 原车同款三指左滑飞屏 -> 将高德导航地图飞到正前方 10.2 寸仪表屏
                 if (rawDeltaX <= -thresholdPx && absDeltaX >= absDeltaY * THREE_FINGER_SWIPE_DIRECTION_RATIO) {
-                    gestureSequenceActive = false
                     gestureTracking = false
                     triggerThreeFingerClusterFlyScreen(flyToCluster = true)
                     return true
                 }
                 // 4) 原车同款三指右滑收屏 -> 收回前方仪表飞屏并恢复原车仪表
                 if (rawDeltaX >= thresholdPx && absDeltaX >= absDeltaY * THREE_FINGER_SWIPE_DIRECTION_RATIO) {
-                    gestureSequenceActive = false
                     gestureTracking = false
                     triggerThreeFingerClusterFlyScreen(flyToCluster = false)
                     return true
@@ -4578,12 +4608,7 @@ class CarPlayHostActivity : ComponentActivity() {
                 )
             }
 
-            // 2.5) 挂 R 倒车挡且在主画面时叠加 2800mm 轴距三层物理冗余动态倒车轨迹线（信号超时 >300ms 自动熔断静态安全走廊）
-            if (!safeAreaEditorActive && !menuOpen && cockpitSnap.isInReverseGear) {
-                AckermannTrajectoryOverlay(
-                    signalProvider = { XingruiCockpitCoordinator.currentSteeringSignal() },
-                )
-            }
+            // 原车 360 已负责倒车动态轨迹，CarPlay 主画面不再叠加多余的 AckermannTrajectoryOverlay 减少切屏开销。
 
             // 4) 100% 全屏 CarPlay 右侧边缘 24×84dp 隐形快捷车控拉手（0 像素遮挡地图与 App 列表）
             if (!safeAreaEditorActive && !menuOpen && !homeVisible && xingruiQuickCapsuleEnabled) {
@@ -4612,6 +4637,7 @@ class CarPlayHostActivity : ComponentActivity() {
                         if (!xingruiClimateDrawerOpen) {
                             controller?.sendTouch(emptyList())
                             xingruiLive360ModalOpen = false
+                            XingruiCockpitCoordinator.refreshVehicleHvacStateQuietly()
                         }
                         xingruiClimateDrawerOpen = !xingruiClimateDrawerOpen
                     },
@@ -4622,7 +4648,21 @@ class CarPlayHostActivity : ComponentActivity() {
                 )
             }
 
-            // 自研 360 弹窗与自研转向盲区小窗已彻底退役，全量 360 体验零冲突交回原车 360；后台仅保留 U 盘静默四向记录与应急锁存。
+            // 应急四向 360 弹窗（仅从三指下拉车控卡「四向」主动点开时挂树，平时 0 占用；四路同屏＋点击单边放大＋一键切原车 360）
+            if (!safeAreaEditorActive && xingruiLive360ModalOpen) {
+                XingruiLiveAvmModal(
+                    visible = true,
+                    darkMode = effectiveDark,
+                    isAvnOffPaused = VehiclePowerManager.currentState == VehiclePowerManager.PowerState.POWERED_BACKGROUND_AVNOFF,
+                    isStrSleeping = VehiclePowerManager.currentState == VehiclePowerManager.PowerState.STR_SLEEP_SHUTDOWN,
+                    oemAvmConflictActive = blindState.oemAvmConflictActive,
+                    mayAttachEvsStream = blindState.mayAttachEvsStream,
+                    preferredBlindSide = blindState.activeSide,
+                    steeringSignalProvider = { XingruiCockpitCoordinator.currentSteeringSignal() },
+                    onSwitchToOem360 = { launchCar360ZeroConflict(reopenLive360OnReturn = true) },
+                    onDismiss = { xingruiLive360ModalOpen = false },
+                )
+            }
 
             // 5) L2 方案 A 一屏 Bento 快捷车控中心（停手 4s 自动消失，零顶部页签栏）
             // 完全关闭且退场动画完成后彻底卸出组合树，避免每 1.5s cockpitSnap 无关字段变化引发全抽屉重组；
@@ -4655,6 +4695,10 @@ class CarPlayHostActivity : ComponentActivity() {
                     clusterFlyActive = cockpitSnap.isClusterProjectionOpen,
                     onToggleClusterFly = {
                         triggerThreeFingerClusterFlyScreen(!cockpitSnap.isClusterProjectionOpen)
+                    },
+                    onOpenLive360Modal = {
+                        xingruiClimateDrawerOpen = false
+                        xingruiLive360ModalOpen = true
                     },
                     onOpenSettings = {
                         xingruiClimateDrawerOpen = false
@@ -7053,6 +7097,7 @@ class CarPlayHostActivity : ComponentActivity() {
         const val RECONNECT_MAX_SHIFT = 4
         const val MAX_RECONNECT_ATTEMPTS = 5
         const val SILENT_RECONNECT_GRACE_MILLIS = 3_200L
+        const val DEFERRED_BACKGROUND_FREEZE_MS = 8_000L
         const val IAP_TUNNEL_RECONNECT_DELAY_MILLIS = 15_000L
         const val CONTROLLER_CLOSE_TIMEOUT_MILLIS = 4_000L
         const val AUDIO_CAPTURE_DIRECTORY = "audio-captures"

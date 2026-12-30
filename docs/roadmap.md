@@ -4,7 +4,15 @@
 
 ## 当前主线
 
-- 🚧 **`v0.3.4` 主屏起滑 0 重排零顿挫、记录仪一键真全屏回放 + 4 处漏录根治与零侵入仪表地图/封面闭环（代码、单测与车机 APK 已就绪，待上车实测验收）**：
+- 🚧 **`v0.3.5` 实车 7 项核心体验闭环（代码、全量单测与 `v0.3.5` 车机 APK 已就绪，待上车实测验收）**：
+  - 🚧 **正前方仪表飞屏诊断补盲 ＋ 清理 `0x5001` 刷屏日志**：屏蔽每 0.45s 刷爆环形缓冲的 `iap2 rx=0x5001`，探针 `[5]` 新增 `DimClusterBridge` 连接态、反射方法签名、`isScreenProjection`、`sys.ecarx.navsyncscreen.status` 与实时副屏列表回执。
+  - 🚧 **倒车/转弯自动弹出 360 零卡顿优化**：短退后台（原车 360 覆盖）延后 `8s` 再冻结渲染与恢复系统栏（真实 `AVNOFF` / `STRMODE` 仍 `0ms` 即时断锁），移除 CarPlay 主画面多余倒车轨迹叠层，原车 360 活跃期后台录像降帧并顺延分段封尾 IO。
+  - 🚧 **三指下拉车控不自动开空调 ＋ 应急四向 360 弹窗**：`ClimateCockpitState` 默认 `hvacPowerOn=false/fanSpeed=0`、`seatPresetLinkTempEnabled` 默认 `false`（含 `v0.3.5` 一次性迁移）、下拉瞬间只读重同步原车空调状态并锁全指抬起防误触、关空调态不自动写内外循环；车控卡新增「四向」应急弹窗（默认四路同屏、点任意单边放大、一键切原车 3D、遇原车 360 自动退让）。
+  - 🚧 **急刹自动锁存 5 重车规级重设计**：废除 CAN 单帧微分，升级为 `HardBrakeWindowDetector`（`500–1000ms` 滑动窗口平均减速度 `≥ 0.65g` ＋ 初速 `≥ 25 km/h` ＋ 降速 `≥ 15 km/h`）＋ `45s` 冷却 ＋ `90s` 同批文件去重，`ABS`/`TCS` 仍瞬时锁定。
+  - 🚧 **手机端＋车机端记录仪按 4 大类型重构**：手机端 `DvrLanStreamServer` 分桶独立配额（行车循环 / 紧急锁定事件聚合＋触发原因徽章 / 车位留证相册 / 外置 U 盘视频），新增顶部吸顶播放器四向/单边放大切换、倍速与日期筛选；车机 `DvrClipRepository` 升级为浅层递归全盘扫描 `.mp4/.mkv/.mov/.ts`，支持多外置 U 盘卷优先选择。
+  - 🚧 **方向盘返回键直回 CarPlay 首页**：在 `AirPlayHid` 媒体 Consumer HID 中补齐 `AC Home (0x0223)` / `AC Back (0x0224)`（不启用旋钮设备、无高德四角标），投屏主画面拦截 `KEYCODE_BACK` 直回 CarPlay 首页而非退回车机桌面。
+
+- ✅ **`v0.3.4` 主屏起滑 0 重排零顿挫、记录仪一键真全屏回放 + 4 处漏录根治与零侵入仪表地图/封面闭环（已上车实测，反馈收口至 `v0.3.5`）**：
   - 🚧 **根治主屏划屏起步 `67ms`（4 帧）缓冲顿挫**：新增 `H264SpsLowLatencyPatcher` 精确向 CarPlay H.264 SPS VUI 注入 `max_num_reorder_frames=0` 并开启 MTK 零 B 帧低延迟硬解与入队当场 `1.6ms` 即时排空；零缓冲触控直通期 `CarPlayTouchMapper` 严格单帧等间隔直发，消除同毫秒双包导致 iOS 测速忽快忽停。
   - 🚧 **记录仪回放一键真全屏 ＋ 根治 4 处漏录与列表截断**：播放器新增右下角全屏键与双击真全屏（零销毁复用同一 GL 表面、无操作 `3.5s` 自动隐去浮层）；补齐 `ACTION_MEDIA_MOUNTED` 外置 U 盘延迟挂载监听与前台 `12s` 自动补探、放行 `0x2140A654/A668` `st=3` 退出状态位、倒车/开原车 360 期间保持 `bdstar` `"dvr"` 并行槽位不断录，并解除回放列表 40 条截断升级为 `180` 段 `LazyColumn` 虚拟列表。
   - 🚧 **100% 零质保风险补齐仪表地图、高清专辑封面与 STR 唤醒自愈**：`ClusterArtworkProvider` 单封面槽位上限放宽至 4MB（强验魔数、零穿越），解锁 `DimClusterBridge`/`FlymeMediaCenterBridge` 封面 `uuid` 差异化刷新并修复 `CarPlayMediaSessionBridge` 切歌复用 `artworkFileTransferId` 缓存陈旧；`DimClusterBridge` 移除启动期误调菜单重置（仅退出归还），补齐 `APP_TYPE_DEFAULT->AMAP` 协商、状态位确认与双关键帧请求；修复 `VehiclePowerManager` STR 休眠 1.5s 后回前台自动唤醒及 `TurnBlindSpotController` 唤醒恢复 EVS 重绑。

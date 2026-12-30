@@ -1148,6 +1148,8 @@ class XingruiClimateController(
         val cur = _state.value
         if (cur.currentGear == VehicleGear.PARK) return@synchronized
         if (cur.activeDefogPreset != DefogPreset.NONE) return@synchronized
+        // 原车空调本身处于关闭态时，绝不后台写循环寄存器（避免在吉利车机上唤醒关闭的空调）
+        if (!cur.hvacPowerOn || cur.fanSpeed <= 0) return@synchronized
 
         val now = nowMillis()
         // <20 km/h 堵车跟车自动切内循环防尾气
@@ -1179,6 +1181,8 @@ class XingruiClimateController(
 
     private fun applyParkRecircPolicyLocked() {
         if (!prefs.autoRecircStrategyEnabled && !prefs.hometownOdorLockRecircInPark) return
+        val cur = _state.value
+        if (!prefs.hometownOdorLockRecircInPark && (!cur.hvacPowerOn || cur.fanSpeed <= 0)) return
         val target = if (prefs.hometownOdorLockRecircInPark) {
             XingruiVehicleActuator.RecirculationMode.INNER
         } else {

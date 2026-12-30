@@ -38,11 +38,72 @@ class AutoIncidentLocker(
     private val onEventLocked: (LockedIncidentResult) -> Unit = {},
 ) : Closeable {
     enum class TriggerReason(val code: String, val label: String) {
-        HARD_BRAKE("HARD_BRAKE", "急刹 (>0.55g)"),
+        HARD_BRAKE("HARD_BRAKE", "急刹 (≥0.65g)"),
         ABS_ACTIVE("ABS_ACTIVE", "ABS 防抱死介入"),
         TRACTION_CONTROL_ACTIVE("TCS_ACTIVE", "TCS 防滑介入"),
         SHARP_STEER("SHARP_STEER", "急转向闪避"),
         MANUAL_EMERGENCY("MANUAL_LOCK", "手动紧急锁存"),
+    }
+
+    /**
+     * 车规级 5 重急刹滑动窗口评估器（根治 CAN 短周期量化阶跃导致的“轻踩刹车即误录”）：
+     * 1) 必须在 `500ms..1000ms` 滑动窗口内计算持续平均减速度（彻底滤除 20ms~100ms 单帧毛刺）；
+     * 2) 减速前窗口峰值初速必须 `>= 25 km/h`（过滤红灯慢刹、堵车蠕行、倒车入库轻点刹车）；
+     * 3) 窗口内真实降速幅度必须 `>= 15 km/h`（过滤轻刹减速 3~10 km/h）；
+     * 4) 窗口持续平均减速度 `>= 0.65g`（约 1 秒内骤降 >= 23 km/h）才返回有效急刹减速度，否则返回 0f。
+     */
+    class HardBrakeWindowDetector(
+        private val minWindowMs: Long = HARD_BRAKE_MIN_WINDOW_MS,
+        private val maxWindowMs: Long = HARD_BRAKE_MAX_WINDOW_MS,
+        private val minInitialSpeedKmh: Float = HARD_BRAKE_MIN_INITIAL_SPEED_KMH,
+        private val minSpeedDropKmh: Float = HARD_BRAKE_MIN_DROP_KMH,
+        private val minSustainedDecelG: Float = HARD_BRAKE_THRESHOLD_G,
+    ) {
+        private data class SpeedPoint(val timestampMs: Long, val speedMps: Float)
+
+        private val samples = ArrayDeque<SpeedPoint>(32)
+
+        @Synchronized
+        fun reset() {
+            samples.clear()
+        }
+
+        /** 喂入单帧车速样本（m/s），命中全部 4 项门槛时返回窗口持续减速度（g），否则返回 0f。 */
+        @Synchronized
+        fun onSpeedSample(timestampMs: Long, speedMps: Float): Float {
+            if (!speedMps.isFinite() || speedMps < 0f) return 0f
+            val prev = samples.lastOrNull()
+            if (prev != null && timestampMs < prev.timestampMs) {
+                samples.clear()
+            }
+            if (prev != null && timestampMs == prev.timestampMs) {
+                samples.removeLast()
+            }
+            samples.addLast(SpeedPoint(timestampMs, speedMps))
+            val retentionCutoff = timestampMs - (maxWindowMs + 250L)
+            while (samples.size > 1 && samples.first().timestampMs < retentionCutoff) {
+                samples.removeFirst()
+            }
+            while (samples.size > 48) {
+                samples.removeFirst()
+            }
+
+            var bestDecelG = 0f
+            for (pt in samples) {
+                val dtMs = timestampMs - pt.timestampMs
+                if (dtMs !in minWindowMs..maxWindowMs) continue
+                val initialKmh = pt.speedMps * 3.6f
+                if (initialKmh < minInitialSpeedKmh) continue
+                val dropMps = pt.speedMps - speedMps
+                val dropKmh = dropMps * 3.6f
+                if (dropKmh < minSpeedDropKmh) continue
+                val decelG = dropMps / (dtMs / 1000f) / 9.80665f
+                if (decelG >= minSustainedDecelG && decelG > bestDecelG) {
+                    bestDecelG = decelG
+                }
+            }
+            return bestDecelG
+        }
     }
 
     data class DrivingDynamicsSample(
@@ -89,6 +150,8 @@ class AutoIncidentLocker(
     private val pendingIncidents = mutableListOf<PendingIncident>()
     private val completedResults = CopyOnWriteArrayList<LockedIncidentResult>()
     private var lastTriggerMs: Long = Long.MIN_VALUE
+    private var lastCopiedSourceKeys: Set<String> = emptySet()
+    private var lastCopiedEventEpochMs: Long = Long.MIN_VALUE
 
     private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "xingrui-dvr-locker-io").apply {
@@ -234,7 +297,20 @@ class AutoIncidentLocker(
                 val coversPostWindow = overlapping.any { it.sealed && it.endEpochMs >= pending.windowEndMs }
                 if (allOverlappingSealed && coversPostWindow) {
                     iter.remove()
-                    tasksToRun.add(pending to overlapping)
+                    val srcKeys = overlapping.mapTo(LinkedHashSet()) { seg ->
+                        runCatching { seg.file.canonicalPath }.getOrDefault(seg.file.absolutePath)
+                    }
+                    val isManual = TriggerReason.MANUAL_EMERGENCY in pending.reasons
+                    val isDuplicateAutoWindow = !isManual &&
+                        srcKeys.isNotEmpty() &&
+                        srcKeys == lastCopiedSourceKeys &&
+                        lastCopiedEventEpochMs != Long.MIN_VALUE &&
+                        (pending.eventEpochMs - lastCopiedEventEpochMs) in 0L..DUPLICATE_SEGMENT_DEDUP_MS
+                    if (!isDuplicateAutoWindow) {
+                        lastCopiedSourceKeys = srcKeys
+                        lastCopiedEventEpochMs = pending.eventEpochMs
+                        tasksToRun.add(pending to overlapping)
+                    }
                 }
             }
         }
@@ -421,12 +497,17 @@ class AutoIncidentLocker(
 
     companion object {
         const val LOCKED_DIR_NAME = "XingruiLockedEvents"
-        const val HARD_BRAKE_THRESHOLD_G = 0.55f
+        const val HARD_BRAKE_THRESHOLD_G = 0.65f
+        const val HARD_BRAKE_MIN_WINDOW_MS = 500L
+        const val HARD_BRAKE_MAX_WINDOW_MS = 1_000L
+        const val HARD_BRAKE_MIN_INITIAL_SPEED_KMH = 25.0f
+        const val HARD_BRAKE_MIN_DROP_KMH = 15.0f
         const val SHARP_STEER_RATE_DEG_PER_SEC = 240.0f
         const val SHARP_STEER_LATERAL_G = 0.45f
         const val DEFAULT_PRE_WINDOW_MS = 30_000L
         const val DEFAULT_POST_WINDOW_MS = 15_000L
-        const val DEFAULT_TRIGGER_COOLDOWN_MS = 10_000L
+        const val DEFAULT_TRIGGER_COOLDOWN_MS = 45_000L
+        const val DUPLICATE_SEGMENT_DEDUP_MS = 90_000L
         private const val DEFAULT_FALLBACK_SEGMENT_MS = 60_000L
         private const val MAX_SEGMENT_RETENTION_MS = 15L * 60L * 1000L
         private const val STREAM_COPY_BUFFER_BYTES = 64 * 1024
@@ -434,7 +515,7 @@ class AutoIncidentLocker(
 
         fun evaluateTriggerReasons(sample: DrivingDynamicsSample): Set<TriggerReason> {
             val reasons = LinkedHashSet<TriggerReason>()
-            if (sample.decelerationG > HARD_BRAKE_THRESHOLD_G) {
+            if (sample.decelerationG >= HARD_BRAKE_THRESHOLD_G) {
                 reasons += TriggerReason.HARD_BRAKE
             }
             if (sample.absActive) {

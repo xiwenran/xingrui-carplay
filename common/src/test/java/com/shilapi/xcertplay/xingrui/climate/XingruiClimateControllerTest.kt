@@ -236,6 +236,8 @@ class XingruiClimateControllerTest {
         val transport = RecordingTransport()
         val actuator = XingruiVehicleActuator(transport, nowMillis = { now })
         val controller = XingruiClimateController(actuator, InMemoryClimatePreferencesStore(), nowMillis = { now })
+        // 模拟车机空调处于开启态（空调关闭态下按 v0.3.5 策略禁止后台写循环寄存器以防误唤醒空调）
+        controller.applyVehicleHvacFeedback(hvacPowerOn = true, fanSpeed = 2)
 
         // 1) 挂 P 档默认切外循环防霉
         controller.onGearChanged(VehicleGear.PARK)

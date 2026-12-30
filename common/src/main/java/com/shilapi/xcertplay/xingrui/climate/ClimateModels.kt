@@ -61,7 +61,7 @@ data class ClimatePreferences(
     val defaultSeatVentTempC: Float = DEFAULT_SEAT_VENT_TEMP_C,
     val defaultSeatHeatLevel: Int = DEFAULT_SEAT_HEAT_LEVEL,
     val defaultSeatHeatTempC: Float = DEFAULT_SEAT_HEAT_TEMP_C,
-    val seatPresetLinkTempEnabled: Boolean = true,
+    val seatPresetLinkTempEnabled: Boolean = false,
 ) {
     fun normalized(): ClimatePreferences = copy(
         nightEyeShieldDimPercent = nightEyeShieldDimPercent.coerceIn(
@@ -98,13 +98,13 @@ data class ClimateCockpitState(
     val driveMode: XingruiVehicleActuator.DriveMode = XingruiVehicleActuator.DriveMode.COMFORT,
     val preferredDriveMode: XingruiVehicleActuator.DriveMode = XingruiVehicleActuator.DriveMode.COMFORT,
     val autoRestoreDriveModeOnIgnition: Boolean = false,
-    // 双区空调
-    val hvacPowerOn: Boolean = true,
+    // 双区空调（默认未知/关闭，仅在读取原车真实开机态或用户显式操作后置 true，避免误开空调）
+    val hvacPowerOn: Boolean = false,
     val acEnabled: Boolean = false,
     val dualZoneSync: Boolean = true,
     val driverTempC: Float = 24.0f,
     val passengerTempC: Float = 24.0f,
-    val fanSpeed: Int = 2,
+    val fanSpeed: Int = 0,
     val fanDirection: XingruiVehicleActuator.FanDirection = XingruiVehicleActuator.FanDirection.FACE,
     val recirculationMode: XingruiVehicleActuator.RecirculationMode =
         XingruiVehicleActuator.RecirculationMode.INNER,
@@ -118,7 +118,7 @@ data class ClimateCockpitState(
     val defaultSeatVentTempC: Float = ClimatePreferences.DEFAULT_SEAT_VENT_TEMP_C,
     val defaultSeatHeatLevel: Int = ClimatePreferences.DEFAULT_SEAT_HEAT_LEVEL,
     val defaultSeatHeatTempC: Float = ClimatePreferences.DEFAULT_SEAT_HEAT_TEMP_C,
-    val seatPresetLinkTempEnabled: Boolean = true,
+    val seatPresetLinkTempEnabled: Boolean = false,
     val cabinTempC: Float? = null,
     val outsideTempC: Float? = null,
     val engineOilTempC: Float? = null,
@@ -160,9 +160,13 @@ data class ClimateCockpitState(
     // 最近一次执行反馈提示
     val lastStatusBanner: String? = null,
 ) {
-    /** 供边缘微胶囊展示的精简摘要，例如 "24.0° · 风2 · 舒适"。 */
+    /** 供边缘微胶囊展示的精简摘要，例如 "24.0° · 风2 · 舒适" 或 "空调已关 · 舒适"。 */
     fun formatCapsuleSummary(): String =
-        "${XingruiVehicleActuator.formatTemp(driverTempC).removeSuffix("C")} · 风$fanSpeed · ${driveMode.label}"
+        if (!hvacPowerOn || fanSpeed <= 0) {
+            "空调已关 · ${driveMode.label}"
+        } else {
+            "${XingruiVehicleActuator.formatTemp(driverTempC).removeSuffix("C")} · 风$fanSpeed · ${driveMode.label}"
+        }
 
     fun hasWindshieldVent(): Boolean = (fanDirection.e02Code and 4) != 0
     fun hasFaceVent(): Boolean = (fanDirection.e02Code and 1) != 0

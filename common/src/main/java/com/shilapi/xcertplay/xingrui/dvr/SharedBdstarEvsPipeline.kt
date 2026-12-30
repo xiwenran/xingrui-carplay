@@ -92,17 +92,39 @@ object SharedBdstarEvsPipeline {
     val currentExternalDvrDir: File?
         get() = externalWritableDvrDir
 
+    @Volatile private var preferredExternalUsbRootPath: String? = null
+
+    /** 设置优先写入的外置 U 盘根目录（多块车机 USB 盘并存时可按需指定；为空则自动选首块可用外置盘）。 */
+    fun setPreferredExternalUsbRootPath(rootPath: String?) {
+        preferredExternalUsbRootPath = rootPath?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    /** 列出所有可读写的外置 USB / TF 存储卷（严格排除 /sdcard、/storage/emulated、/data 等车机内置闪存）。 */
+    fun listWritableExternalUsbRoots(context: Context): List<File> {
+        val candidates = VehicleProbeExporter.detectReadableUsbDirs(context.applicationContext)
+        return candidates.filter { usbRoot ->
+            val lower = usbRoot.absolutePath.lowercase(Locale.US)
+            !lower.contains("/emulated") &&
+                !lower.startsWith("/sdcard") &&
+                !lower.contains("/data/") &&
+                usbRoot.exists() &&
+                usbRoot.isDirectory &&
+                usbRoot.canWrite()
+        }
+    }
+
     /**
      * 仅探测外置可移动且可写的 USB / TF 存储卷，显式排除任何内置 `/sdcard`、`/storage/emulated`、`/data` 路径。
      */
     fun resolveWritableExternalUsbDvrDir(context: Context): File? {
-        val candidates = VehicleProbeExporter.detectReadableUsbDirs(context.applicationContext)
-        for (usbRoot in candidates) {
-            val lower = usbRoot.absolutePath.lowercase(Locale.US)
-            if (lower.contains("/emulated") || lower.startsWith("/sdcard") || lower.contains("/data/")) {
-                continue
-            }
-            if (!usbRoot.exists() || !usbRoot.isDirectory || !usbRoot.canWrite()) continue
+        val writableRoots = listWritableExternalUsbRoots(context)
+        val preferred = preferredExternalUsbRootPath
+        val ordered = if (preferred != null) {
+            writableRoots.sortedBy { if (it.absolutePath == preferred) 0 else 1 }
+        } else {
+            writableRoots
+        }
+        for (usbRoot in ordered) {
             val dvrDir = File(usbRoot, USB_DVR_DIR_NAME)
             if ((dvrDir.exists() || runCatching { dvrDir.mkdirs() }.getOrDefault(false)) && dvrDir.canWrite()) {
                 return dvrDir
@@ -130,8 +152,13 @@ object SharedBdstarEvsPipeline {
     /** 更新原车全屏 360 / R 档避让门禁与背光息屏状态。 */
     fun updateAttachPolicy(mayAttach: Boolean, isAvnOff: Boolean) {
         synchronized(lock) {
+            val enteringOemAvm = mayAttachToBdstar && !mayAttach
             mayAttachToBdstar = mayAttach
             avnOffPaused = isAvnOff
+            if (enteringOemAvm) {
+                // 原车 360 / 倒车刚弹出瞬间主动礼让 2.5s 编码带宽与封尾 IO，消除切屏瞬间卡顿
+                notifyMainScreenInteractiveTouch(SystemClock.elapsedRealtime() + 1_800L)
+            }
             if (!mayAttach) {
                 publishStreamState(EvsStreamUiState.OEM_AVM_ACTIVE)
             } else if (isAvnOff && previewSurface != null) {
@@ -487,13 +514,17 @@ object SharedBdstarEvsPipeline {
                 }
             }
 
-            // 2) 零拷贝绘制到外置 U 盘硬件 H.264 编码器（常态 ~15fps，主屏滑动期自动退让至 ~7fps 并延后封尾 IO）
+            // 2) 零拷贝绘制到外置 U 盘硬件 H.264 编码器（常态 ~15fps，主屏滑动或原车 360 活跃期自动退让至 ~7fps 并延后封尾 IO）
             val dir = externalWritableDvrDir
             if (recordingPreferenceEnabled && !strSleeping.get() && dir != null && dir.canWrite()) {
                 if (!isEncoderRunning && now >= nextEncoderRetryAfterElapsedMs) {
                     startNewEncoderSegment(dir)
                 }
-                val yieldDeadline = mainScreenYieldUntilElapsedMs
+                val yieldDeadline = if (!mayAttachToBdstar) {
+                    maxOf(mainScreenYieldUntilElapsedMs, now + 500L)
+                } else {
+                    mainScreenYieldUntilElapsedMs
+                }
                 val effectiveInterval = resolveEffectiveRecordIntervalMs(now, yieldDeadline)
                 if (isEncoderRunning && encoderEglSurface != EGL14.EGL_NO_SURFACE &&
                     now - lastRecordFrameMs >= effectiveInterval

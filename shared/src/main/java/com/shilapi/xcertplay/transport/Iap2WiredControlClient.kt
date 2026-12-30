@@ -149,7 +149,10 @@ class Iap2WiredControlClient(
                     }
 
                     else -> {
-                        onProgress("iap2 rx=0x${incoming.messageId.toString(16).padStart(4, '0')}")
+                        // 0x5001 (NowPlayingUpdate) 高频进度更新不写入环形诊断日志
+                        if (incoming.messageId != 0x5001) {
+                            onProgress("iap2 rx=0x${incoming.messageId.toString(16).padStart(4, '0')}")
+                        }
                         onIncoming(incoming)
                         forwardedFrames++
                     }

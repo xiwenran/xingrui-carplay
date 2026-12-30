@@ -235,38 +235,38 @@ fun XingruiLiveAvmModal(
 ) {
     ProvideXingruiDensity {
         val tokens = remember(darkMode) { XingruiDesignTokens.forMode(darkMode) }
-        var selectedMode by remember { mutableStateOf(EvsCameraViewMode.BEV_FRONT) }
+        var selectedMode by remember { mutableStateOf(EvsCameraViewMode.QUAD_ALL) }
         var undistort by remember { mutableStateOf(SharedBdstarEvsPipeline.fisheyeUndistortEnabled) }
         var interactionNonce by remember { mutableLongStateOf(0L) }
 
-        // 每次新打开时，若左/右转向灯激活则自动聚焦对应侧盲区，否则默认全景+前视
+        // 每次新打开默认四路同屏（点任意一侧立即放大看单边完整视角）；转向灯激活时聚焦对应侧
         LaunchedEffect(visible) {
             if (visible) {
                 selectedMode = when (preferredBlindSide) {
-                    TurnBlindSpotController.BlindSpotSide.LEFT -> EvsCameraViewMode.BEV_LEFT
-                    TurnBlindSpotController.BlindSpotSide.RIGHT -> EvsCameraViewMode.BEV_RIGHT
-                    else -> EvsCameraViewMode.BEV_FRONT
+                    TurnBlindSpotController.BlindSpotSide.LEFT -> EvsCameraViewMode.LEFT
+                    TurnBlindSpotController.BlindSpotSide.RIGHT -> EvsCameraViewMode.RIGHT
+                    else -> EvsCameraViewMode.QUAD_ALL
                 }
             }
         }
 
         val modes = remember {
             listOf(
-                EvsCameraViewMode.BEV_FRONT to "前视",
-                EvsCameraViewMode.BEV_REAR to "后视",
-                EvsCameraViewMode.BEV_LEFT to "左侧",
-                EvsCameraViewMode.BEV_RIGHT to "右侧",
-                EvsCameraViewMode.QUAD_ALL to "四路",
+                EvsCameraViewMode.QUAD_ALL to "四路同屏",
+                EvsCameraViewMode.FRONT to "前视",
+                EvsCameraViewMode.REAR to "后视",
+                EvsCameraViewMode.LEFT to "左侧",
+                EvsCameraViewMode.RIGHT to "右侧",
             )
         }
         val selectedIdx = modes.indexOfFirst { it.first == selectedMode }.coerceAtLeast(0)
 
         val cycleOrder = remember {
             listOf(
-                EvsCameraViewMode.BEV_FRONT,
-                EvsCameraViewMode.BEV_RIGHT,
-                EvsCameraViewMode.BEV_REAR,
-                EvsCameraViewMode.BEV_LEFT,
+                EvsCameraViewMode.FRONT,
+                EvsCameraViewMode.RIGHT,
+                EvsCameraViewMode.REAR,
+                EvsCameraViewMode.LEFT,
             )
         }
 
@@ -448,6 +448,42 @@ fun XingruiLiveAvmModal(
                                 },
                             )
 
+                            // 四路同屏态：点击任意象限立刻放大查看该单边完整视角；单边全屏态点画面或顶栏一键切回四路
+                            if (selectedMode == EvsCameraViewMode.QUAD_ALL) {
+                                QuadTapToFocusOverlay(
+                                    onSelectSide = { side -> selectedMode = side },
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            } else if (!selectedMode.isBevSplitMode) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .pointerInput(selectedMode) {
+                                            detectTapGestures {
+                                                selectedMode = EvsCameraViewMode.QUAD_ALL
+                                            }
+                                        },
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomCenter)
+                                            .padding(bottom = 16.dp)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(Color(0x991C1C1E))
+                                            .border(0.8.dp, Color(0x40FFFFFF), RoundedCornerShape(999.dp))
+                                            .clickable { selectedMode = EvsCameraViewMode.QUAD_ALL }
+                                            .padding(horizontal = 20.dp, vertical = 9.dp),
+                                    ) {
+                                        Text(
+                                            text = "点击画面返回四路同屏",
+                                            color = Color.White,
+                                            fontSize = 18.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    }
+                                }
+                            }
+
                             // BEV 双栏交互与俯视星瑞车模层（与 GLSL 分栏 0.36 / 0.375 像素级 1:1 对齐）
                             if (selectedMode.isBevSplitMode) {
                                 Row(modifier = Modifier.fillMaxSize()) {
@@ -488,6 +524,65 @@ fun XingruiLiveAvmModal(
                     }
                 }
             }
+        }
+    }
+}
+
+/**
+ * 四路同屏 2×2 交互热区（对应星瑞 bdstar 1920×800 四宫格：左上前、右上后、左下左、右下右）：
+ * 点击任意一边立刻切至该单边全幅去鱼眼视角。
+ */
+@Composable
+private fun QuadTapToFocusOverlay(
+    onSelectSide: (EvsCameraViewMode) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier) {
+        Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            QuadSectorBadgeCell("前视 · 点按放大", Modifier.weight(1f).fillMaxHeight()) {
+                onSelectSide(EvsCameraViewMode.FRONT)
+            }
+            QuadSectorBadgeCell("后视 · 点按放大", Modifier.weight(1f).fillMaxHeight()) {
+                onSelectSide(EvsCameraViewMode.REAR)
+            }
+        }
+        Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            QuadSectorBadgeCell("左侧 · 点按放大", Modifier.weight(1f).fillMaxHeight()) {
+                onSelectSide(EvsCameraViewMode.LEFT)
+            }
+            QuadSectorBadgeCell("右侧 · 点按放大", Modifier.weight(1f).fillMaxHeight()) {
+                onSelectSide(EvsCameraViewMode.RIGHT)
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuadSectorBadgeCell(
+    label: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = modifier
+            .border(0.6.dp, Color(0x28FFFFFF))
+            .clickable(onClick = onClick)
+            .padding(12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .clip(RoundedCornerShape(999.dp))
+                .background(Color(0x8814161B))
+                .border(0.7.dp, Color(0x36FFFFFF), RoundedCornerShape(999.dp))
+                .padding(horizontal = 12.dp, vertical = 5.dp),
+        ) {
+            Text(
+                text = label,
+                color = Color(0xF2FFFFFF),
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+            )
         }
     }
 }

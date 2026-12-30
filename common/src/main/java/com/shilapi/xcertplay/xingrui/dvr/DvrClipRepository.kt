@@ -22,7 +22,46 @@ object DvrClipRepository {
     const val PARKING_SNAPSHOTS_DIR_NAME = "ParkingSnapshots"
     const val MAX_LOOP_CATALOG_ITEMS = 360
     const val MAX_LOCKED_CATALOG_ITEMS = 100
+    const val MAX_USB_VIDEO_CATALOG_ITEMS = 60
+    private const val MAX_USB_VIDEO_SCAN_DEPTH = 3
     private const val DEFAULT_DVR_SEGMENT_SEC = 60
+    private val USB_VIDEO_EXTENSIONS = setOf("mp4", "mkv", "mov", "ts")
+    private val SKIPPED_USB_VIDEO_DIRS = setOf(
+        "xingruidvr",
+        "xingruilockedevents",
+        "parkingsnapshots",
+        "android",
+        "lost.dir",
+        "system volume information",
+        "mfi",
+    )
+
+    private fun collectUsbVideosRecursive(
+        dir: File,
+        depth: Int,
+        maxDepth: Int,
+        out: MutableList<File>,
+        maxCollect: Int,
+    ) {
+        if (depth > maxDepth || out.size >= maxCollect) return
+        if (!dir.exists() || !dir.isDirectory || !dir.canRead()) return
+        val children = runCatching { dir.listFiles() }.getOrNull() ?: return
+        for (child in children) {
+            if (out.size >= maxCollect) break
+            val name = child.name
+            if (name.startsWith(".")) continue
+            if (child.isDirectory) {
+                if (name.lowercase(Locale.US) !in SKIPPED_USB_VIDEO_DIRS) {
+                    collectUsbVideosRecursive(child, depth + 1, maxDepth, out, maxCollect)
+                }
+            } else if (child.isFile) {
+                val ext = child.extension.lowercase(Locale.US)
+                if (ext in USB_VIDEO_EXTENSIONS && !name.startsWith("dvr_", ignoreCase = true)) {
+                    out += child
+                }
+            }
+        }
+    }
 
     private val durationCacheSec = ConcurrentHashMap<String, Int>()
 
@@ -142,38 +181,37 @@ object DvrClipRepository {
             }
         }
 
-        // 4) 外置 U 盘普通 MP4 视频
+        // 4) 外置 U 盘普通视频（浅层递归全盘扫描，兼容 .mp4/.mkv/.mov/.ts，自动跳过记录仪与系统目录）
+        val seenIds = result.mapTo(HashSet()) { it.id }
+        val usbVideos = mutableListOf<File>()
         for (usb in usbRoots) {
-            val videoDirs = listOf(usb, File(usb, "Video"), File(usb, "Movies"))
-            for (vDir in videoDirs) {
-                if (!vDir.exists() || !vDir.isDirectory || !vDir.canRead()) continue
-                vDir.listFiles()
-                    ?.filter {
-                        it.isFile &&
-                            !it.name.startsWith(".") &&
-                            !it.name.startsWith("dvr_", true) &&
-                            it.name.endsWith(".mp4", true)
-                    }
-                    ?.sortedByDescending { it.lastModified() }
-                    ?.take(25)
-                    ?.forEach { f ->
-                        if (result.none { it.id == f.absolutePath }) {
-                            val cached = cachedDurationSecOrNull(f)
-                            result += DvrMediaClipItem(
-                                id = f.absolutePath,
-                                file = f,
-                                category = DvrMediaCategory.USB_VIDEO,
-                                displayTitle = formatNaturalClipTitle(f, DvrMediaCategory.USB_VIDEO),
-                                durationSec = cached ?: 0,
-                                durationMeasured = cached != null,
-                                isLocked = false,
-                                modifiedMs = f.lastModified(),
-                                isQuadDvrClip = false,
-                            )
-                        }
-                    }
-            }
+            collectUsbVideosRecursive(
+                dir = usb,
+                depth = 0,
+                maxDepth = MAX_USB_VIDEO_SCAN_DEPTH,
+                out = usbVideos,
+                maxCollect = MAX_USB_VIDEO_CATALOG_ITEMS,
+            )
         }
+        usbVideos
+            .sortedByDescending { it.lastModified() }
+            .take(MAX_USB_VIDEO_CATALOG_ITEMS)
+            .forEach { f ->
+                if (seenIds.add(f.absolutePath)) {
+                    val cached = cachedDurationSecOrNull(f)
+                    result += DvrMediaClipItem(
+                        id = f.absolutePath,
+                        file = f,
+                        category = DvrMediaCategory.USB_VIDEO,
+                        displayTitle = formatNaturalClipTitle(f, DvrMediaCategory.USB_VIDEO),
+                        durationSec = cached ?: 0,
+                        durationMeasured = cached != null,
+                        isLocked = false,
+                        modifiedMs = f.lastModified(),
+                        isQuadDvrClip = false,
+                    )
+                }
+            }
 
         if (result.isEmpty() && isEmulatorDemo) {
             val now = System.currentTimeMillis()

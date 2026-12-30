@@ -224,12 +224,12 @@ fun XingruiClimateDrawerSheet(
                                 .fillMaxHeight(),
                             verticalArrangement = Arrangement.spacedBy(24.dp),
                         ) {
-                            // 第 1 层：左半宽屏幕亮度滑条 + 右半并排 [飞屏] 与 [360] 大胶囊（移除鸡肋手动锁存键）
+                            // 第 1 层：屏幕亮度滑条 + [飞屏] + [四向快看（应急弹窗）] + [原车360]
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(104.dp),
-                                horizontalArrangement = Arrangement.spacedBy(18.dp),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 LiquidHorizontalBrightnessBar(
@@ -237,7 +237,7 @@ fun XingruiClimateDrawerSheet(
                                     onPercentChange = { pct -> actions.onSetScreenBrightnessPercent(pct) },
                                     tokens = tokens,
                                     height = 104.dp,
-                                    modifier = Modifier.weight(1.36f),
+                                    modifier = Modifier.weight(if (onOpenLive360Modal != null) 1.16f else 1.36f),
                                 )
 
                                 QuickTopBentoActionPill(
@@ -246,10 +246,27 @@ fun XingruiClimateDrawerSheet(
                                     tokens = tokens,
                                     onClick = onToggleClusterFly,
                                     modifier = Modifier
-                                        .weight(0.56f)
+                                        .weight(0.50f)
                                         .fillMaxHeight(),
                                 ) { iconTint ->
-                                    XingruiSfClusterFlyIcon(tint = iconTint, size = 32.dp)
+                                    XingruiSfClusterFlyIcon(tint = iconTint, size = 30.dp)
+                                }
+
+                                if (onOpenLive360Modal != null) {
+                                    QuickTopBentoActionPill(
+                                        label = "四向",
+                                        active = false,
+                                        tokens = tokens,
+                                        onClick = {
+                                            onDismiss()
+                                            onOpenLive360Modal()
+                                        },
+                                        modifier = Modifier
+                                            .weight(0.48f)
+                                            .fillMaxHeight(),
+                                    ) { iconTint ->
+                                        XingruiSfAvm360Icon(tint = iconTint, size = 28.dp)
+                                    }
                                 }
 
                                 QuickTopBentoActionPill(
@@ -261,10 +278,10 @@ fun XingruiClimateDrawerSheet(
                                         onLaunchCar360()
                                     },
                                     modifier = Modifier
-                                        .weight(0.56f)
+                                        .weight(0.48f)
                                         .fillMaxHeight(),
                                 ) { iconTint ->
-                                    XingruiSfAvm360Icon(tint = iconTint, size = 32.dp)
+                                    XingruiSfAvm360Icon(tint = iconTint, size = 30.dp)
                                 }
                             }
 

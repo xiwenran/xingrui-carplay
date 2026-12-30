@@ -468,6 +468,38 @@ class CarPlayController(
         }
     }
 
+    /** 发送 CarPlay Consumer HID AC Home (0x0223)，一键直回 CarPlay 首页/分屏主界面（不启旋钮设备，不给高德引出四角标）。 */
+    fun sendCarPlayHome(): Boolean {
+        if (closed) return false
+        val session = activeSession ?: return false
+        return try {
+            touchExecutor.execute {
+                if (closed || activeSession !== session) return@execute
+                val ok = session.sendMedia(com.shilapi.xcertplay.airplay.AirPlayHid.MEDIA_INDEX_AC_HOME)
+                debugLog("CarPlay AC Home dispatched ok=$ok")
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** 发送 CarPlay Consumer HID AC Back (0x0224)，在 CarPlay App 内返回上一级。 */
+    fun sendCarPlayBack(): Boolean {
+        if (closed) return false
+        val session = activeSession ?: return false
+        return try {
+            touchExecutor.execute {
+                if (closed || activeSession !== session) return@execute
+                val ok = session.sendMedia(com.shilapi.xcertplay.airplay.AirPlayHid.MEDIA_INDEX_AC_BACK)
+                debugLog("CarPlay AC Back dispatched ok=$ok")
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun onIap2Incoming(frame: Iap2Frame) {
         when (frame.messageId) {
             NOW_PLAYING_UPDATE -> {

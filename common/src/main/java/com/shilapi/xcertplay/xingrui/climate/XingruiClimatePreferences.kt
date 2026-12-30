@@ -70,6 +70,16 @@ class SharedPreferencesClimateStore(context: Context) : ClimatePreferencesStore 
         if (sharedPrefs.getBoolean(KEY_AUTO_RESTORE_DRIVE_MODE, false)) {
             sharedPrefs.edit().putBoolean(KEY_AUTO_RESTORE_DRIVE_MODE, false).apply()
         }
+        val seatLinkMigrated = sharedPrefs.getBoolean(KEY_SEAT_LINK_TEMP_V035_MIGRATED, false)
+        val seatPresetLinkTemp = if (!seatLinkMigrated) {
+            sharedPrefs.edit()
+                .putBoolean(KEY_SEAT_PRESET_LINK_TEMP, false)
+                .putBoolean(KEY_SEAT_LINK_TEMP_V035_MIGRATED, true)
+                .apply()
+            false
+        } else {
+            sharedPrefs.getBoolean(KEY_SEAT_PRESET_LINK_TEMP, false)
+        }
 
         return ClimatePreferences(
             preferredDriveMode = preferredMode,
@@ -107,7 +117,7 @@ class SharedPreferencesClimateStore(context: Context) : ClimatePreferencesStore 
                 KEY_DEFAULT_SEAT_HEAT_TEMP_C,
                 ClimatePreferences.DEFAULT_SEAT_HEAT_TEMP_C,
             ),
-            seatPresetLinkTempEnabled = sharedPrefs.getBoolean(KEY_SEAT_PRESET_LINK_TEMP, true),
+            seatPresetLinkTempEnabled = seatPresetLinkTemp,
         ).normalized()
     }
 
@@ -124,6 +134,7 @@ class SharedPreferencesClimateStore(context: Context) : ClimatePreferencesStore 
             .putBoolean(KEY_CALIB_USE_ADAPT, norm.driveModeCalibration.useAdaptDriveModeSelect)
             .putBoolean(KEY_CALIB_E02_ADAPT_V032_MIGRATED, true)
             .putBoolean(KEY_DRIVE_MODE_DEFAULT_OFF_V033_MIGRATED, true)
+            .putBoolean(KEY_SEAT_LINK_TEMP_V035_MIGRATED, true)
             .putBoolean(KEY_AUTO_SEAT_COMFORT_START, norm.autoSeatComfortOnStart)
             .putBoolean(KEY_AUTO_PASSENGER_SEAT_EMPTY_OFF, norm.autoPassengerSeatOffWhenEmpty)
             .putBoolean(KEY_AUTO_MIRROR_HEAT_RAIN, norm.autoMirrorHeatOnHeavyRain)
@@ -154,6 +165,7 @@ class SharedPreferencesClimateStore(context: Context) : ClimatePreferencesStore 
         private const val KEY_CALIB_USE_ADAPT = "drive_mode_calib_use_adapt"
         private const val KEY_CALIB_E02_ADAPT_V032_MIGRATED = "drive_mode_calib_e02_v032_migrated"
         private const val KEY_DRIVE_MODE_DEFAULT_OFF_V033_MIGRATED = "drive_mode_default_off_v033_migrated"
+        private const val KEY_SEAT_LINK_TEMP_V035_MIGRATED = "seat_link_temp_v035_migrated"
         private const val KEY_AUTO_SEAT_COMFORT_START = "auto_seat_comfort_start"
         private const val KEY_AUTO_PASSENGER_SEAT_EMPTY_OFF = "auto_passenger_seat_empty_off"
         private const val KEY_AUTO_MIRROR_HEAT_RAIN = "auto_mirror_heat_rain"
