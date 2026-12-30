@@ -140,7 +140,7 @@ class LanApkPushServer(
             <div class="card">
               <h1>星瑞 CarPlay 5GHz 局域网升级</h1>
               <p>仅接收包名 <b>$safePkg</b> 的 APK。上传完成后请在车机屏幕核对版本与 SHA-256 并点击「确认安装」。</p>
-              <input id="file" type="file" accept=".apk,application/vnd.android.package-archive" />
+              <input id="file" type="file" />
               <button id="btn">推送到车机</button>
               <div id="status"></div>
             </div>

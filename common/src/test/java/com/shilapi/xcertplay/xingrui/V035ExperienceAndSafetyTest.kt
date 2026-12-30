@@ -184,6 +184,29 @@ class V035ExperienceAndSafetyTest {
     }
 
     @Test
+    fun lanApkPushPageDoesNotUseIosBreakingAcceptAttribute() {
+        val tmpDir = Files.createTempDirectory("xingrui-lan-push-ios").toFile()
+        val server = com.shilapi.xcertplay.xingrui.update.LanApkPushServer(
+            boundHost = "127.0.0.1",
+            expectedPackageName = "com.xili.xingrui.carplay",
+            storageDir = tmpDir,
+            apkInspector = com.shilapi.xcertplay.xingrui.update.LanApkPushServer.ApkInspector { null },
+            onApkPendingConfirmation = {},
+            requestedPort = 0,
+        )
+        server.start()
+        try {
+            val conn = URL(server.pushPageUrl()).openConnection() as HttpURLConnection
+            val html = conn.inputStream.bufferedReader().readText()
+            assertTrue("""<input id="file" type="file" />""" in html)
+            assertFalse("""accept=".apk""" in html)
+        } finally {
+            server.stop()
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun githubProbeUploaderValidatesOfficialApiAndLanShareServerProtectsToken() {
         val okUrl = com.shilapi.xcertplay.xingrui.probe.GitHubProbeUploader.buildContentsApiUrl("xingrui_probe_v02_test.txt")
         assertTrue(okUrl.startsWith("https://api.github.com/repos/xiwenran/xingrui-carplay/contents/docs/probes/"))
