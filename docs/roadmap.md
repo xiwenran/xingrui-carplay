@@ -4,7 +4,8 @@
 
 ## 当前主线
 
-- 🚧 **`v0.3.5` 实车 7 项核心体验闭环（代码、全量单测与 `v0.3.5` 车机 APK 已就绪，待上车实测验收）**：
+- 🚧 **`v0.3.6` 实车 7 项核心体验闭环 ＋ 免 U 盘诊断日志直传 GitHub（代码、全量单测与 `v0.3.6` 系统共签车机 APK 已就绪，待上车实测验收）**：
+  - 🚧 **免 U 盘诊断日志直传 GitHub ＋ 手机扫码快传**：新增 `GitHubProbeUploader`（仅走官方 `https://api.github.com:443` 白名单、强校公网 IP、脱敏后直传 `docs/probes/`，Token 仅存私有配置零明文回显）与 `ProbeLanShareServer`（128-bit 单次 Token＋Host 白名单，手机扫码可一键下载 `.txt`、手机 5G 直传 GitHub、零 Token 跳 Issue 或同步 Token 开启车机直传）。
   - 🚧 **正前方仪表飞屏诊断补盲 ＋ 清理 `0x5001` 刷屏日志**：屏蔽每 0.45s 刷爆环形缓冲的 `iap2 rx=0x5001`，探针 `[5]` 新增 `DimClusterBridge` 连接态、反射方法签名、`isScreenProjection`、`sys.ecarx.navsyncscreen.status` 与实时副屏列表回执。
   - 🚧 **倒车/转弯自动弹出 360 零卡顿优化**：短退后台（原车 360 覆盖）延后 `8s` 再冻结渲染与恢复系统栏（真实 `AVNOFF` / `STRMODE` 仍 `0ms` 即时断锁），移除 CarPlay 主画面多余倒车轨迹叠层，原车 360 活跃期后台录像降帧并顺延分段封尾 IO。
   - 🚧 **三指下拉车控不自动开空调 ＋ 应急四向 360 弹窗**：`ClimateCockpitState` 默认 `hvacPowerOn=false/fanSpeed=0`、`seatPresetLinkTempEnabled` 默认 `false`（含 `v0.3.5` 一次性迁移）、下拉瞬间只读重同步原车空调状态并锁全指抬起防误触、关空调态不自动写内外循环；车控卡新增「四向」应急弹窗（默认四路同屏、点任意单边放大、一键切原车 3D、遇原车 360 自动退让）。

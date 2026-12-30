@@ -134,6 +134,10 @@ data class XingruiSettingsState(
     val latestCapturedKeyText: String,
     val memoryLogKb: Int,
     val exportStatusText: String,
+    val probeShareUrl: String? = null,
+    val probeGitHubStatusText: String = "",
+    val probeGitHubUploading: Boolean = false,
+    val probeGitHubTokenHint: String = "",
     val logLines: List<ScreenLogLine>,
     val cockpit: CockpitUiSnapshot = CockpitUiSnapshot(),
     val climateState: ClimateCockpitState = ClimateCockpitState(),
@@ -227,6 +231,9 @@ data class XingruiSettingsActions(
     val onStepDefaultSeatVentTemp: (Float) -> Unit = {},
     val onStepDefaultSeatHeatLevel: (Int) -> Unit = {},
     val onStepDefaultSeatHeatTemp: (Float) -> Unit = {},
+    val onStartProbeLanShare: () -> Unit = {},
+    val onStopProbeLanShare: () -> Unit = {},
+    val onUploadProbeToGitHub: () -> Unit = {},
 )
 
 /**
@@ -1419,6 +1426,38 @@ private fun SettingsWirelessAndUpdatePane(
             statusText = state.exportStatusText,
             actionLabel = "导出至 U 盘",
             onClick = actions.onExportProbe,
+            tokens = tokens,
+        )
+        SettingsHairline(tokens)
+        IosSettingActionRow(
+            title = "免 U 盘扫码传日志 / 传 GitHub",
+            statusText = state.probeShareUrl?.let { "扫码可下载 .txt 或在手机端一键直传 GitHub" }
+                ?: "无需插拔 U 盘，手机扫码直接收日志并传至 GitHub",
+            actionLabel = if (state.probeShareUrl == null) "开启扫码" else "关闭通道",
+            onClick = {
+                if (state.probeShareUrl == null) actions.onStartProbeLanShare()
+                else actions.onStopProbeLanShare()
+            },
+            tokens = tokens,
+        )
+        val probeUrl = state.probeShareUrl
+        if (probeUrl != null) {
+            QrDisplayStrip(
+                title = "手机扫码收诊断日志（支持直传 GitHub docs/probes/）",
+                url = probeUrl,
+                wifiSsid = state.cockpit.active5GhzWifiSsid,
+                wifiPass = state.cockpit.active5GhzWifiPassphrase,
+                tokens = tokens,
+            )
+        }
+        SettingsHairline(tokens)
+        IosSettingActionRow(
+            title = "车机联网直传 GitHub",
+            statusText = state.probeGitHubStatusText.ifBlank { state.probeGitHubTokenHint },
+            actionLabel = if (state.probeGitHubUploading) "上传中…" else "直传 GitHub",
+            onClick = {
+                if (!state.probeGitHubUploading) actions.onUploadProbeToGitHub()
+            },
             tokens = tokens,
         )
         SettingsHairline(tokens)

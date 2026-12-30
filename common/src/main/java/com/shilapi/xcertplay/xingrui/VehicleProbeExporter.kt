@@ -151,14 +151,19 @@ object VehicleProbeExporter {
         }
     }
 
-    /** 必须在后台线程调用：执行 v0.2 全量无截断只读硬件探测并原子落盘至 U 盘与 Download。 */
-    fun export(
+    data class CollectedProbe(
+        val fileName: String,
+        val sanitizedText: String,
+    )
+
+    /** 必须在后台线程调用：仅采集并脱敏 v0.2 全量诊断文本（供 U 盘导出、手机扫码快传与 GitHub 直传共用唯一真源）。 */
+    fun collectSanitizedReport(
         activity: Activity,
         extraVehicleDiagnosticsText: String?,
         currentWidthPx: Int,
         currentHeightPx: Int,
         memoryRingLogSnapshot: String? = null,
-    ): ExportResult {
+    ): CollectedProbe {
         val appContext = activity.applicationContext
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val fileName = "xingrui_probe_v02_$timestamp.txt"
@@ -195,6 +200,26 @@ object VehicleProbeExporter {
                 currentHeightPx = currentHeightPx,
             ),
         )
+        return CollectedProbe(fileName = fileName, sanitizedText = report)
+    }
+
+    /** 必须在后台线程调用：执行 v0.2 全量无截断只读硬件探测并原子落盘至 U 盘与 Download。 */
+    fun export(
+        activity: Activity,
+        extraVehicleDiagnosticsText: String?,
+        currentWidthPx: Int,
+        currentHeightPx: Int,
+        memoryRingLogSnapshot: String? = null,
+    ): ExportResult {
+        val collected = collectSanitizedReport(
+            activity = activity,
+            extraVehicleDiagnosticsText = extraVehicleDiagnosticsText,
+            currentWidthPx = currentWidthPx,
+            currentHeightPx = currentHeightPx,
+            memoryRingLogSnapshot = memoryRingLogSnapshot,
+        )
+        val fileName = collected.fileName
+        val report = collected.sanitizedText
 
         var usbWritten: File? = null
         var downloadWritten: File? = null

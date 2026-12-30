@@ -720,6 +720,11 @@ class CarPlayHostActivity : ComponentActivity() {
     private var xingruiLatestKeyText by mutableStateOf(KeyEventProbeRecorder.latestSummary())
     private var xingruiShowHomeExitDialog by mutableStateOf(false)
     private var xingruiExportStatus by mutableStateOf("")
+    private var xingruiProbeShareUrl by mutableStateOf<String?>(null)
+    private var xingruiProbeGitHubStatus by mutableStateOf("")
+    private var xingruiProbeGitHubUploading by mutableStateOf(false)
+    private var xingruiProbeGitHubTokenHint by mutableStateOf("")
+    private var probeShareServer: com.shilapi.xcertplay.xingrui.probe.ProbeLanShareServer? = null
     private var xingruiPairedPhones by mutableStateOf<List<PairedIphoneRegistry.PairedIphoneItem>>(emptyList())
     private var xingruiPrimaryPage by mutableStateOf(XingruiPrimaryPage.CABIN)
     private var xingruiNativePageForcedOverStream by mutableStateOf(false)
@@ -3521,6 +3526,107 @@ class CarPlayHostActivity : ComponentActivity() {
         LanApkPushController.stop()
         xingruiLanPushSession = null
         xingruiPendingLanApk = null
+        stopProbeLanShareServer()
+    }
+
+    private fun stopProbeLanShareServer() {
+        val srv = probeShareServer
+        probeShareServer = null
+        xingruiProbeShareUrl = null
+        if (srv != null) {
+            runCatching { srv.stop() }
+        }
+    }
+
+    private fun startProbeLanShare() {
+        stopProbeLanShareServer()
+        val actSize = currentActivitySize()
+        val extraDiag = diagnosticVehicleProvider?.diagnostics()
+        val memLogSnap = sessionLog.snapshotText()
+        xingruiProbeGitHubStatus = "正在采集脱敏诊断日志并生成二维码…"
+        lifecycleScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                val collected = VehicleProbeExporter.collectSanitizedReport(
+                    activity = this@CarPlayHostActivity,
+                    extraVehicleDiagnosticsText = extraDiag,
+                    currentWidthPx = actSize?.width ?: 0,
+                    currentHeightPx = actSize?.height ?: 0,
+                    memoryRingLogSnapshot = memLogSnap,
+                )
+                val boundIp = LanApkPushServer.findPreferredLanIpv4()
+                    ?: throw IllegalStateException("未检测到车机 Wi-Fi / 5GHz 热点局域网 IPv4，请先连接 CarPlay 或开启热点")
+                val server = com.shilapi.xcertplay.xingrui.probe.ProbeLanShareServer(
+                    fileName = collected.fileName,
+                    rawReportText = collected.sanitizedText,
+                    boundHost = boundIp,
+                    defaultBranch = com.shilapi.xcertplay.xingrui.probe.GitHubProbeUploader.loadBranch(applicationContext),
+                    onBindCarToken = { token, branch ->
+                        com.shilapi.xcertplay.xingrui.probe.GitHubProbeUploader.saveToken(applicationContext, token, branch)
+                        val hint = com.shilapi.xcertplay.xingrui.probe.GitHubProbeUploader.maskedTokenHint(applicationContext)
+                        runOnUiThread {
+                            xingruiProbeGitHubTokenHint = hint
+                            xingruiProbeGitHubStatus = if (token.isBlank()) "已清除车机保存的 GitHub Token" else hint
+                        }
+                    },
+                )
+                server.start(fi.iki.elonen.NanoHTTPD.SOCKET_READ_TIMEOUT, false)
+                server to server.shareUrl()
+            }
+            withContext(Dispatchers.Main) {
+                result.onSuccess { (server, url) ->
+                    probeShareServer = server
+                    xingruiProbeShareUrl = url
+                    xingruiProbeGitHubStatus = "已开启扫码通道，请用手机扫码下载或直传 GitHub"
+                }.onFailure { err ->
+                    val msg = com.shilapi.xcertplay.xingrui.core.LogSanitizer.sanitize(err.message ?: "启动扫码通道失败")
+                    xingruiProbeGitHubStatus = msg
+                    Toast.makeText(this@CarPlayHostActivity, msg, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun uploadProbeDirectToGitHub() {
+        if (xingruiProbeGitHubUploading) return
+        if (!com.shilapi.xcertplay.xingrui.probe.GitHubProbeUploader.hasSavedToken(applicationContext)) {
+            Toast.makeText(
+                this,
+                "请先点上方「免 U 盘扫码传日志」在手机端一键上传或同步 GitHub Token",
+                Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        val actSize = currentActivitySize()
+        val extraDiag = diagnosticVehicleProvider?.diagnostics()
+        val memLogSnap = sessionLog.snapshotText()
+        xingruiProbeGitHubUploading = true
+        xingruiProbeGitHubStatus = "正在采集全量探针并直传 GitHub…"
+        lifecycleScope.launch(Dispatchers.IO) {
+            val outcome = runCatching {
+                val collected = VehicleProbeExporter.collectSanitizedReport(
+                    activity = this@CarPlayHostActivity,
+                    extraVehicleDiagnosticsText = extraDiag,
+                    currentWidthPx = actSize?.width ?: 0,
+                    currentHeightPx = actSize?.height ?: 0,
+                    memoryRingLogSnapshot = memLogSnap,
+                )
+                com.shilapi.xcertplay.xingrui.probe.GitHubProbeUploader.uploadProbeToGitHub(
+                    context = applicationContext,
+                    fileName = collected.fileName,
+                    rawReportText = collected.sanitizedText,
+                )
+            }.getOrElse { err ->
+                com.shilapi.xcertplay.xingrui.probe.GitHubProbeUploader.UploadResult(
+                    ok = false,
+                    message = com.shilapi.xcertplay.xingrui.core.LogSanitizer.sanitize(err.message ?: "上传异常"),
+                )
+            }
+            withContext(Dispatchers.Main) {
+                xingruiProbeGitHubUploading = false
+                xingruiProbeGitHubStatus = outcome.message
+                Toast.makeText(this@CarPlayHostActivity, outcome.message, Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     private fun exitApplication(pauseAutoStartOnBoot: Boolean = false) {
@@ -5140,6 +5246,7 @@ class CarPlayHostActivity : ComponentActivity() {
             usbConnected = withContext(Dispatchers.IO) {
                 VehicleProbeExporter.detectWritableUsbDir(this@CarPlayHostActivity) != null
             }
+            xingruiProbeGitHubTokenHint = com.shilapi.xcertplay.xingrui.probe.GitHubProbeUploader.maskedTokenHint(applicationContext)
         }
         val drawerActs = remember { XingruiCockpitCoordinator.drawerActions() }
         val state = XingruiSettingsState(
@@ -5185,6 +5292,10 @@ class CarPlayHostActivity : ComponentActivity() {
             latestCapturedKeyText = xingruiLatestKeyText,
             memoryLogKb = (sessionLog.bufferedBytes() + 1023) / 1024,
             exportStatusText = xingruiExportStatus,
+            probeShareUrl = xingruiProbeShareUrl,
+            probeGitHubStatusText = xingruiProbeGitHubStatus,
+            probeGitHubUploading = xingruiProbeGitHubUploading,
+            probeGitHubTokenHint = xingruiProbeGitHubTokenHint,
             logLines = settingsLogSnapshot,
             cockpit = cockpitSnap,
             climateState = climateSnap,
@@ -5631,6 +5742,9 @@ class CarPlayHostActivity : ComponentActivity() {
                 val next = (climateSnap.defaultSeatHeatTempC + delta).coerceIn(16.0f, 32.0f)
                 drawerActs.onSetDefaultSeatHeatPreset(climateSnap.defaultSeatHeatLevel, next)
             },
+            onStartProbeLanShare = { startProbeLanShare() },
+            onStopProbeLanShare = { stopProbeLanShareServer() },
+            onUploadProbeToGitHub = { uploadProbeDirectToGitHub() },
         )
         XingruiSettingsScreen(state = state, actions = actions)
     }

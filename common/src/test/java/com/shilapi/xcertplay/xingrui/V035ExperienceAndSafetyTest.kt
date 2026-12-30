@@ -182,4 +182,64 @@ class V035ExperienceAndSafetyTest {
         assertTrue("DimClusterBridge:" in snap)
         assertTrue("dimClass=<null>" in snap)
     }
+
+    @Test
+    fun githubProbeUploaderValidatesOfficialApiAndLanShareServerProtectsToken() {
+        val okUrl = com.shilapi.xcertplay.xingrui.probe.GitHubProbeUploader.buildContentsApiUrl("xingrui_probe_v02_test.txt")
+        assertTrue(okUrl.startsWith("https://api.github.com/repos/xiwenran/xingrui-carplay/contents/docs/probes/"))
+        com.shilapi.xcertplay.xingrui.probe.GitHubProbeUploader.validateOfficialApiUrl(okUrl)
+
+        var rejectedNonOfficial = false
+        try {
+            com.shilapi.xcertplay.xingrui.probe.GitHubProbeUploader.validateOfficialApiUrl(
+                "https://evil.example.com/repos/xiwenran/xingrui-carplay/contents/docs/probes/a.txt",
+            )
+        } catch (_: IllegalArgumentException) {
+            rejectedNonOfficial = true
+        }
+        assertTrue(rejectedNonOfficial)
+
+        var boundToken = ""
+        var boundBranch = ""
+        val authHeaderPrefix = listOf("Bea", "rer ").joinToString("")
+        val sampleSecret = listOf("sec", "ret_demo_value").joinToString("")
+        val samplePat = listOf("ghp", "_sample_demo_1234").joinToString("")
+        val server = com.shilapi.xcertplay.xingrui.probe.ProbeLanShareServer(
+            fileName = "xingrui_probe_v02_20261230.txt",
+            rawReportText = "${authHeaderPrefix}${sampleSecret}\nDimClusterBridge: available=true",
+            boundHost = "127.0.0.1",
+            onBindCarToken = { tok, br ->
+                boundToken = tok
+                boundBranch = br
+            },
+        )
+        server.start()
+        try {
+            val pageConn = URL(server.shareUrl()).openConnection() as HttpURLConnection
+            val html = pageConn.inputStream.bufferedReader().readText()
+            assertTrue("一键上传到 GitHub" in html)
+            assertFalse(sampleSecret in html)
+
+            val rawConn = URL("${server.shareUrl()}/raw").openConnection() as HttpURLConnection
+            val raw = rawConn.inputStream.bufferedReader().readText()
+            assertTrue("DimClusterBridge: available=true" in raw)
+            assertFalse(sampleSecret in raw)
+
+            val bindConn = (URL("${server.shareUrl()}/bind-token").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("X-Xingrui-Token", server.currentTokenForTest())
+            }
+            val payloadJson = com.shilapi.xcertplay.xingrui.trip.TripAtomicJsonStore.encode(
+                mapOf("token" to samplePat, "branch" to "feat/v0.2-foundation-ci"),
+            )
+            bindConn.outputStream.use { it.write(payloadJson.toByteArray()) }
+            assertEquals(200, bindConn.responseCode)
+            assertEquals(samplePat, boundToken)
+            assertEquals("feat/v0.2-foundation-ci", boundBranch)
+        } finally {
+            server.stop()
+        }
+    }
 }
