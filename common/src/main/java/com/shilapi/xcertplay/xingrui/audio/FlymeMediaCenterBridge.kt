@@ -462,6 +462,10 @@ class FlymeMediaCenterBridge(
             }
             return
         }
+        if (isVoiceAssistantFocusClient(currentFocus)) {
+            logInfo("media center focus held by OEM voice assistant ($currentFocus); yielding")
+            return
+        }
         val granted = runCatching { proxy.requestPlay(token) }.getOrDefault(false)
         if (granted) {
             synchronized(stateLock) {
@@ -490,6 +494,15 @@ class FlymeMediaCenterBridge(
                     pendingReclaim?.cancel()
                     pendingReclaim = null
                 }
+                return@post
+            }
+            if (isVoiceAssistantFocusClient(focusClientPkg)) {
+                synchronized(stateLock) {
+                    weHoldFocus = false
+                    pendingReclaim?.cancel()
+                    pendingReclaim = null
+                }
+                logInfo("media center focus switched to OEM voice assistant ($focusClientPkg); skipping reclaim")
                 return@post
             }
             val nowMs = clockMs()
@@ -1109,5 +1122,25 @@ class FlymeMediaCenterBridge(
         const val PROGRESS_THROTTLE_MS = 1_000L
         const val WATCHDOG_INTERVAL_MS = 15_000L
         val BIND_RETRY_DELAYS_MS = longArrayOf(1_000L, 2_000L, 5_000L, 10_000L, 15_000L)
+
+        private val VOICE_ASSISTANT_CLIENT_TOKENS = listOf(
+            ".vr",
+            "_vr",
+            "vrservice",
+            "voice",
+            "speech",
+            "assistant",
+            "iflytek",
+            "aispeech",
+            "wakeup",
+            "xiaoqi",
+            "aicy",
+        )
+
+        /** 识别吉利/亿咖通/Flyme 原车语音助手包名，焦点切给原车语音时绝不 800ms 反抢。 */
+        fun isVoiceAssistantFocusClient(clientPackage: String?): Boolean {
+            val normalized = clientPackage?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return false
+            return VOICE_ASSISTANT_CLIENT_TOKENS.any { token -> normalized.contains(token) }
+        }
     }
 }

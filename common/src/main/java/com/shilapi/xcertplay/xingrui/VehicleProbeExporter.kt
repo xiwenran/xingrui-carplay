@@ -523,9 +523,33 @@ object VehicleProbeExporter {
         appendLine("Density: ${dm.density} (dpi=${dm.densityDpi}, xdpi=${dm.xdpi}, ydpi=${dm.ydpi})")
         appendLine()
 
-        appendLine("[3. 音频输入/输出设备]")
+        appendLine("[3. 音频输入/输出设备与语音模式只读快照]")
         val audioManager = activity.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         if (audioManager != null) {
+            val modeRaw = runCatching { audioManager.mode }.getOrDefault(-1)
+            val micMuted = runCatching { audioManager.isMicrophoneMute }.getOrNull()
+            @Suppress("DEPRECATION")
+            val scoOn = runCatching { audioManager.isBluetoothScoOn }.getOrNull()
+            val musicActive = runCatching { audioManager.isMusicActive }.getOrNull()
+            appendLine(
+                "AudioManager: mode=${audioModeName(modeRaw)}($modeRaw), micMuted=$micMuted, " +
+                    "btScoOn=$scoOn, musicActive=$musicActive, " +
+                    "statusBarDisableMask=0x${com.shilapi.xcertplay.xingrui.core.FlymeSystemBarController.resolveStatusBarDisableMask(true, true).toString(16)}",
+            )
+            val recordings = runCatching { audioManager.activeRecordingConfigurations }.getOrDefault(emptyList())
+            if (recordings.isEmpty()) {
+                appendLine("ActiveRecordingConfigurations: none")
+            } else {
+                appendLine("ActiveRecordingConfigurations (${recordings.size}):")
+                recordings.forEach { cfg ->
+                    val src = runCatching { cfg.clientAudioSource }.getOrDefault(-1)
+                    val sid = runCatching { cfg.clientAudioSessionId }.getOrDefault(-1)
+                    val fmt = runCatching { cfg.format }.getOrNull()
+                    val rate = fmt?.sampleRate ?: -1
+                    val ch = fmt?.channelCount ?: -1
+                    appendLine("- [REC] source=$src sessionId=$sid rate=${rate}Hz ch=$ch")
+                }
+            }
             audioManager.getDevices(
                 AudioManager.GET_DEVICES_INPUTS or AudioManager.GET_DEVICES_OUTPUTS,
             ).forEach { dev ->
@@ -597,6 +621,14 @@ object VehicleProbeExporter {
             val tail = memoryRingLogSnapshot.trimEnd('\n').split('\n').takeLast(240).joinToString("\n")
             appendLine(tail)
         }
+    }
+
+    private fun audioModeName(mode: Int): String = when (mode) {
+        AudioManager.MODE_NORMAL -> "MODE_NORMAL"
+        AudioManager.MODE_RINGTONE -> "MODE_RINGTONE"
+        AudioManager.MODE_IN_CALL -> "MODE_IN_CALL"
+        AudioManager.MODE_IN_COMMUNICATION -> "MODE_IN_COMMUNICATION"
+        else -> "MODE_$mode"
     }
 
     private fun audioDeviceTypeName(type: Int): String = when (type) {

@@ -53,7 +53,9 @@ internal class MicrophoneUplink(
     }
 
     private fun startCapture() {
-        audioModeLease = MicrophoneAudioMode.acquire(context)
+        if (MicrophoneCapturePolicy.requiresCommunicationMode(config.audioType)) {
+            audioModeLease = MicrophoneAudioMode.acquire(context)
+        }
 
         if (config.codec == AudioCodecKind.OPUS) {
             opusEncoder = OpusEncoder(
@@ -94,12 +96,12 @@ internal class MicrophoneUplink(
     }
 
     private fun openRecorderSessionWithRateFallback(): OpenedMicrophoneSession = try {
-        openMicrophoneSessionWithAec(captureRate, captureFrameBytes * 4)
+        openMicrophoneSession(config.audioType, captureRate, captureFrameBytes * 4)
     } catch (error: Exception) {
         if (captureRate == MICROPHONE_CAPTURE_RATE_HZ) throw error
         Log.w(TAG, "microphone cannot capture at ${captureRate} Hz, falling back to $MICROPHONE_CAPTURE_RATE_HZ Hz", error)
         captureRate = MICROPHONE_CAPTURE_RATE_HZ
-        openMicrophoneSessionWithAec(captureRate, captureFrameBytes * 4)
+        openMicrophoneSession(config.audioType, captureRate, captureFrameBytes * 4)
     }
 
     private fun capture(initialRecorder: AudioRecord, activeSocket: DatagramSocket) {
@@ -112,6 +114,7 @@ internal class MicrophoneUplink(
             PcmMonoResampler(captureRate, config.sampleRate)
         }
         val counters = MicrophoneCounters()
+        val maxRebuildAttempts = MicrophoneCapturePolicy.maxRebuildAttemptsOnInterrupt(config.audioType)
         var activeRecorder = initialRecorder
         var consecutiveZeroReads = 0
         var rebuildAttempts = 0
@@ -131,27 +134,54 @@ internal class MicrophoneUplink(
                     if (count == 0 && ++consecutiveZeroReads < MAX_CONSECUTIVE_ZERO_READS) {
                         continue
                     }
-                    // 对标 DiPlay 2026 通话麦克风断流自愈：被原车语音或蓝牙免提短暂抢占录音句柄时自动无感重建
-                    if (rebuildAttempts >= MAX_MIC_REBUILD_ATTEMPTS) {
-                        Log.e(TAG, "microphone read failed permanently code=$count after $rebuildAttempts rebuilds")
+                    // 非通话态一旦被原车「你好吉利」抢占录音立即礼让退出释放，绝不与原车语音互抢麦克风
+                    if (maxRebuildAttempts <= 0) {
+                        Log.i(
+                            TAG,
+                            "microphone stream yielded to higher-priority voice capture " +
+                                "(code=$count, audioType=${config.audioType})",
+                        )
                         return
                     }
-                    val backoffMs = minOf(150L shl rebuildAttempts, 600L)
-                    rebuildAttempts++
-                    Log.w(TAG, "microphone stream interrupted (code=$count); rebuilding attempt=$rebuildAttempts in ${backoffMs}ms")
-                    runCatching { activeRecorder.stop() }
-                    runCatching { recorderEffects?.close() }
-                    runCatching { activeRecorder.release() }
-                    recorderEffects = null
-                    try {
-                        Thread.sleep(backoffMs)
-                    } catch (_: InterruptedException) {
-                        Thread.currentThread().interrupt()
+                    // 仅真实通话流允许有限次退避自愈，避免无限循环锁死麦克风
+                    var reopened: OpenedMicrophoneSession? = null
+                    while (running.get() && rebuildAttempts < maxRebuildAttempts && reopened == null) {
+                        val backoffMs = minOf(150L shl rebuildAttempts, 600L)
+                        rebuildAttempts++
+                        Log.w(
+                            TAG,
+                            "telephony microphone interrupted (code=$count); " +
+                                "rebuilding attempt=$rebuildAttempts/$maxRebuildAttempts in ${backoffMs}ms",
+                        )
+                        runCatching { activeRecorder.stop() }
+                        runCatching { recorderEffects?.close() }
+                        runCatching { activeRecorder.release() }
+                        recorder = null
+                        recorderEffects = null
+                        try {
+                            Thread.sleep(backoffMs)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            return
+                        }
+                        if (!running.get()) return
+                        val candidate = runCatching { openRecorderSessionWithRateFallback() }.getOrNull()
+                            ?: continue
+                        val startedOk = runCatching { candidate.recorder.startRecording() }.isSuccess
+                        if (startedOk) {
+                            reopened = candidate
+                        } else {
+                            runCatching { candidate.effectsHandle.close() }
+                            runCatching { candidate.recorder.release() }
+                        }
+                    }
+                    if (reopened == null) {
+                        Log.e(
+                            TAG,
+                            "microphone read failed permanently code=$count after $rebuildAttempts rebuilds",
+                        )
                         return
                     }
-                    if (!running.get()) return
-                    val reopened = runCatching { openRecorderSessionWithRateFallback() }.getOrNull()
-                    if (reopened == null) continue
                     activeRecorder = reopened.recorder
                     recorder = activeRecorder
                     recorderEffects = reopened.effectsHandle
@@ -159,7 +189,6 @@ internal class MicrophoneUplink(
                         readBuffer = ByteArray(captureFrameBytes)
                     }
                     resampler = if (config.sampleRate == captureRate) null else PcmMonoResampler(captureRate, config.sampleRate)
-                    runCatching { activeRecorder.startRecording() }.onFailure { continue }
                     consecutiveZeroReads = 0
                     continue
                 }
@@ -313,6 +342,5 @@ internal class MicrophoneUplink(
         const val BYTES_PER_SAMPLE = 2
         const val CLOSE_JOIN_MILLIS = 500L
         const val MAX_CONSECUTIVE_ZERO_READS = 12
-        const val MAX_MIC_REBUILD_ATTEMPTS = 6
     }
 }

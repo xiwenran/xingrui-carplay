@@ -252,6 +252,45 @@ class FlymeMediaCenterBridgeTest {
     }
 
     @Test
+    fun focusLossToOemVoiceAssistantYieldsWithoutReclaiming() {
+        val scheduler = FakeScheduler()
+        val proxy = FakeProxy()
+        val transport = FakeTransport(proxy)
+        val bridge = FlymeMediaCenterBridge(
+            packageName = "com.xili.xingrui.carplay",
+            transportFactory = { transport },
+            commandSink = { true },
+            scheduler = scheduler,
+            clockMs = { scheduler.nowMs },
+        )
+        bridge.start()
+        assertEquals(1, proxy.requestPlayCount)
+
+        val focusMethod = FlymeMediaCenterBridge::class.java
+            .getDeclaredMethod("handleFocusChanged", String::class.java)
+            .apply { isAccessible = true }
+
+        val oemVoiceClients = listOf(
+            "com.ecarx.vr",
+            "com.flyme.auto.voice",
+            "com.iflytek.cutefly.speechclient.hmi",
+            "com.aispeech.wakeup",
+        )
+        for (voicePkg in oemVoiceClients) {
+            assertTrue(FlymeMediaCenterBridge.isVoiceAssistantFocusClient(voicePkg))
+            proxy.currentFocusClient = voicePkg
+            focusMethod.invoke(bridge, voicePkg)
+            scheduler.advanceBy(5_000L)
+            assertEquals("must yield to OEM voice $voicePkg", 1, proxy.requestPlayCount)
+            assertFalse(bridge.hasFocus)
+        }
+        assertFalse(FlymeMediaCenterBridge.isVoiceAssistantFocusClient("com.tencent.qqmusiccar"))
+        assertFalse(FlymeMediaCenterBridge.isVoiceAssistantFocusClient("com.flyme.auto.localmusic.bluetooth"))
+
+        bridge.closeForStrSleepOrReturn()
+    }
+
+    @Test
     fun playbackSnapshotMapsIap2NowPlayingAndTransactionConstantsMatchSpec() {
         val snap = FlymeMediaCenterBridge.PlaybackSnapshot.fromNowPlaying(
             state = Iap2NowPlayingState(

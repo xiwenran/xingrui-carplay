@@ -4,7 +4,11 @@
 
 ## 当前主线
 
-- 🚧 **`v0.3.6` 实车 7 项核心体验闭环 ＋ 免 U 盘诊断日志直传 GitHub（代码、全量单测与 `v0.3.6` 系统共签车机 APK 已就绪，待上车实测验收）**：
+- 🚧 **`v0.3.7` 修复「你好吉利」原车语音唤醒失效 ＋ 音频/录音占用只读诊断（全量单测与 Lint 通过，系统共签 APK 交付 U 盘待实车验收）**：
+  - 🚧 **移除 `StatusBarManager.disable` 全局屏蔽位**：`FlymeSystemBarController` 永不下发 `DISABLE_SEARCH` 等系统级禁用位（仅保留窗口沉浸与几何防遮挡留白），首帧与退出时幂等清零旧版残留掩码。
+  - 🚧 **麦克风礼让原车语音与焦点避让**：`MicrophoneCapturePolicy` 将 `MODE_IN_COMMUNICATION` + `VOICE_COMMUNICATION` + 硬件 `AEC/NS` 严格限定在真实通话（`telephony`），非通话流保持 `MODE_NORMAL` + 普通 `MIC` 且遇原车语音抢麦即礼让释放，修复 `MicrophoneLevelMonitor` `AEC/NS` 泄漏与闲置通话模式复位；`FlymeMediaCenterBridge` 遇原车语音包切焦点时不再 800ms 反抢；探针 `[3]` 增补 `AudioManager.mode` 与 `activeRecordingConfigurations` 只读快照。
+
+- 🚧 **`v0.3.6` 实车 7 项核心体验闭环 ＋ 免 U 盘诊断日志直传 GitHub（已并入 `v0.3.7` 同包验收）**：
   - 🚧 **免 U 盘诊断日志直传 GitHub ＋ 手机扫码快传**：新增 `GitHubProbeUploader`（仅走官方 `https://api.github.com:443` 白名单、强校公网 IP、脱敏后直传 `docs/probes/`，Token 仅存私有配置零明文回显）与 `ProbeLanShareServer`（128-bit 单次 Token＋Host 白名单，手机扫码可一键下载 `.txt`、手机 5G 直传 GitHub、零 Token 跳 Issue 或同步 Token 开启车机直传）。
   - 🚧 **正前方仪表飞屏诊断补盲 ＋ 清理 `0x5001` 刷屏日志**：屏蔽每 0.45s 刷爆环形缓冲的 `iap2 rx=0x5001`，探针 `[5]` 新增 `DimClusterBridge` 连接态、反射方法签名、`isScreenProjection`、`sys.ecarx.navsyncscreen.status` 与实时副屏列表回执。
   - 🚧 **倒车/转弯自动弹出 360 零卡顿优化**：短退后台（原车 360 覆盖）延后 `8s` 再冻结渲染与恢复系统栏（真实 `AVNOFF` / `STRMODE` 仍 `0ms` 即时断锁），移除 CarPlay 主画面多余倒车轨迹叠层，原车 360 活跃期后台录像降帧并顺延分段封尾 IO。

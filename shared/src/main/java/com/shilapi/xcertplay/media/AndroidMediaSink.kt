@@ -208,6 +208,7 @@ class AndroidMediaSink(
         audioRenderers.clear()
         microphoneUplinks.values.forEach(MicrophoneUplink::close)
         microphoneUplinks.clear()
+        MicrophoneAudioMode.forceResetToNormalIfIdle(context)
         audioFocus?.release(this)
         onClosed()
     }

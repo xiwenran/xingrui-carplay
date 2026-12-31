@@ -9,17 +9,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Flyme Auto / 亿咖通 E02 车机系统顶底栏沉浸与零遮挡几何协调器：
- * 1) 系统级收起尝试（零修改 /system、零持久改写 Settings.Global）：
- *    - 利用平台共签（uid 1000 / STATUS_BAR 权限）在前台获焦且 hideBottomBar=true 时反射调用
- *      StatusBarManager.disable(DISABLE_NAVIGATION_MASK) 并同步注入 Flyme Window 沉浸扩展标志；
- *    - 一旦失焦、退后台（onStop）、STRMODE 熄火或一键退出，立即调用 StatusBarManager.disable(0) 100% 归还原车底栏；
+ * 1) 零全局屏蔽铁律：严禁通过 uid 1000 调用 StatusBarManager.disable(DISABLE_SEARCH / HOME / BACK / RECENT / EXPAND)，
+ *    避免触发车机 SystemUI / 语音交互框架禁用原车「你好吉利」唤醒与语音浮窗；仅保留窗口级 Flyme 沉浸标志，
+ *    并在进入/退出时幂等下发一次 StatusBarManager.disable(0) 清除旧版可能残留的全局屏蔽位；
  * 2) 零遮挡几何兜底（修复 IMG_6357 左下角 CarPlay Home 键被未收起底栏盖住半截的问题）：
  *    - 若系统成功收起底栏（Display.getSize 可用高度已扩展至物理高度，或视图本身已被裁剪在可用高度内），bottomPad = 0；
  *    - 若固件硬锁底栏（Display.getRealSize=1080 而 Display.getSize=968，且容器视图高度被 LAYOUT_HIDE_NAVIGATION 撑到 1080），
  *      精准返回被底栏物理遮挡的 112px 差值，确保 CarPlay 画布 100% 贴合在底栏正上方零裁切。
  */
 object FlymeSystemBarController {
-    // Android StatusBarManager 隐藏系统导航键位掩码（AOSP View/StatusBarManager 标准常量）
+    // Android StatusBarManager 清零掩码（绝不下发 DISABLE_SEARCH 等全局屏蔽位，保护「你好吉利」原车语音）
     internal const val STATUS_BAR_DISABLE_NONE = 0x00000000
     internal const val STATUS_BAR_DISABLE_EXPAND = 0x00010000
     internal const val STATUS_BAR_DISABLE_HOME = 0x00200000
@@ -27,15 +26,18 @@ object FlymeSystemBarController {
     internal const val STATUS_BAR_DISABLE_RECENT = 0x01000000
     internal const val STATUS_BAR_DISABLE_SEARCH = 0x02000000
 
-    internal const val FLYME_IMMERSIVE_NAV_DISABLE_MASK: Int =
-        STATUS_BAR_DISABLE_HOME or
-            STATUS_BAR_DISABLE_BACK or
-            STATUS_BAR_DISABLE_RECENT or
-            STATUS_BAR_DISABLE_SEARCH
-
     private const val MIN_PERSISTENT_DOCK_DELTA_PX = 56
 
-    private val statusBarDisabledByApp = AtomicBoolean(false)
+    private val clearedLegacyDisableMask = AtomicBoolean(false)
+
+    /**
+     * 纯 JVM 可测全局状态栏禁用掩码决策：
+     * 任何顶底栏组合一律返回 STATUS_BAR_DISABLE_NONE（0），永不屏蔽系统语音助手（DISABLE_SEARCH）与全局手势。
+     */
+    fun resolveStatusBarDisableMask(
+        hideTopBar: Boolean,
+        hideBottomBar: Boolean,
+    ): Int = STATUS_BAR_DISABLE_NONE
 
     fun bindReturnHook(appContext: Context, hookId: String = "flyme-system-bar", order: Int = 15) {
         val ctx = appContext.applicationContext
@@ -44,35 +46,23 @@ object FlymeSystemBarController {
         }
     }
 
-    /** 前台窗口获焦时应用顶底栏沉浸策略；若 hideBottomBar=false 则立即恢复原车底栏。 */
+    /** 前台窗口获焦时仅应用窗口级 Flyme 沉浸标志，并在首帧幂等清零任何旧版残留的全局 StatusBar 禁用位。 */
     fun applyImmersiveSystemBars(
         activity: Activity,
         hideTopBar: Boolean,
         hideBottomBar: Boolean,
     ) {
         applyFlymeWindowImmersiveFlags(activity.window, hideTopBar || hideBottomBar)
-        if (hideBottomBar) {
-            val mask = if (hideTopBar) {
-                FLYME_IMMERSIVE_NAV_DISABLE_MASK or STATUS_BAR_DISABLE_EXPAND
-            } else {
-                FLYME_IMMERSIVE_NAV_DISABLE_MASK
-            }
-            if (invokeStatusBarDisable(activity.applicationContext, mask)) {
-                statusBarDisabledByApp.set(true)
-            }
-        } else {
-            restoreSystemBars(activity.applicationContext)
+        val mask = resolveStatusBarDisableMask(hideTopBar = hideTopBar, hideBottomBar = hideBottomBar)
+        if (clearedLegacyDisableMask.compareAndSet(false, true) || mask != STATUS_BAR_DISABLE_NONE) {
+            invokeStatusBarDisable(activity.applicationContext, mask)
         }
     }
 
-    /** 窗口失焦、退后台、STRMODE 熄火或一键退出时无条件归还原车状态栏与底栏。 */
+    /** 窗口失焦、退后台、STRMODE 熄火或一键退出时幂等确保全局状态栏/语音掩码为 0。 */
     fun restoreSystemBars(context: Context) {
-        if (statusBarDisabledByApp.getAndSet(false)) {
-            invokeStatusBarDisable(context.applicationContext, STATUS_BAR_DISABLE_NONE)
-        } else {
-            // 幂等双保险：确保异常路径下也不残留 disable 掩码
-            invokeStatusBarDisable(context.applicationContext, STATUS_BAR_DISABLE_NONE)
-        }
+        clearedLegacyDisableMask.set(true)
+        invokeStatusBarDisable(context.applicationContext, STATUS_BAR_DISABLE_NONE)
     }
 
     /**

@@ -23,12 +23,53 @@ internal data class OpenedMicrophoneSession(
 )
 
 /**
- * 车机通话与 Siri 录音硬件级回声消除打开链路：
- * 1) 优先请求 VOICE_COMMUNICATION 以激活车机音频 DSP 硬件回声消除（彻底消除车内喇叭外放灌入顶棚麦造成的通话回音），
- *    若固件不支持该 source 则依次回退 VOICE_RECOGNITION -> MIC；
- * 2) 自动在 audioSessionId 上挂载系统硬件 AcousticEchoCanceler 与 NoiseSuppressor，关闭时成对 release。
+ * 车机麦克风采集与原车「你好吉利」语音和平共处策略（纯 JVM 可测）：
+ * - 仅真实通话（telephony）才启用 VOICE_COMMUNICATION + 硬件 AEC/NS + MODE_IN_COMMUNICATION，
+ *   并在被短暂中断时允许最多 2 次自愈重试；
+ * - 非通话流（default / compatibility / speechRecognition / 电平测试）一律保持 MODE_NORMAL 与普通 MIC，
+ *   不挂载抢占通话 DSP 的硬件 AEC/NS；一旦被原车「你好吉利」抢麦，立即礼让释放，绝不 150ms 后反抢。
  */
-internal fun openMicrophoneSessionWithAec(
+internal object MicrophoneCapturePolicy {
+    const val TELEPHONY_MAX_REBUILD_ATTEMPTS = 2
+    const val NON_TELEPHONY_MAX_REBUILD_ATTEMPTS = 0
+
+    fun isTelephony(audioType: String): Boolean =
+        audioType.equals("telephony", ignoreCase = true)
+
+    fun requiresCommunicationMode(audioType: String): Boolean =
+        isTelephony(audioType)
+
+    fun shouldAttachHardwareAec(audioType: String): Boolean =
+        isTelephony(audioType)
+
+    fun candidateAudioSources(audioType: String): IntArray =
+        if (isTelephony(audioType)) {
+            intArrayOf(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.MIC,
+            )
+        } else {
+            intArrayOf(MediaRecorder.AudioSource.MIC)
+        }
+
+    fun maxRebuildAttemptsOnInterrupt(audioType: String): Int =
+        if (isTelephony(audioType)) {
+            TELEPHONY_MAX_REBUILD_ATTEMPTS
+        } else {
+            NON_TELEPHONY_MAX_REBUILD_ATTEMPTS
+        }
+}
+
+/**
+ * 按音频流类型打开车机麦克风链路：
+ * 1) 真实通话（telephony）优先请求 VOICE_COMMUNICATION 并挂载系统硬件 AcousticEchoCanceler 与 NoiseSuppressor，
+ *    消除车内喇叭外放灌入顶棚麦导致的通话回音；
+ * 2) 非通话流（default / compatibility / speechRecognition / 电平测试）走普通 MIC 且不挂硬件 AEC/NS，
+ *    避免在 Android 9 亿咖通 E02 上锁死通话 DSP 导致原车「你好吉利」语音唤醒失效。
+ */
+internal fun openMicrophoneSession(
+    audioType: String,
     sampleRate: Int,
     requestedBufferBytes: Int,
 ): OpenedMicrophoneSession {
@@ -39,11 +80,7 @@ internal fun openMicrophoneSessionWithAec(
     )
     check(minBuffer > 0) { "microphone unavailable at $sampleRate Hz" }
     val bufferBytes = maxOf(minBuffer * 2, requestedBufferBytes)
-    val sources = intArrayOf(
-        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-        MediaRecorder.AudioSource.VOICE_RECOGNITION,
-        MediaRecorder.AudioSource.MIC,
-    )
+    val sources = MicrophoneCapturePolicy.candidateAudioSources(audioType)
     var chosenRecorder: AudioRecord? = null
     var chosenSource = MediaRecorder.AudioSource.MIC
     for (src in sources) {
@@ -69,24 +106,34 @@ internal fun openMicrophoneSessionWithAec(
         }
     }
     val recorder = chosenRecorder ?: error("microphone recorder failed to initialize")
+    val attachAec = MicrophoneCapturePolicy.shouldAttachHardwareAec(audioType)
     val sessionId = recorder.audioSessionId
-    val aec = runCatching {
-        if (AcousticEchoCanceler.isAvailable()) {
-            AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
-        } else {
-            null
-        }
-    }.getOrNull()
-    val ns = runCatching {
-        if (NoiseSuppressor.isAvailable()) {
-            NoiseSuppressor.create(sessionId)?.apply { enabled = true }
-        } else {
-            null
-        }
-    }.getOrNull()
+    val aec = if (attachAec) {
+        runCatching {
+            if (AcousticEchoCanceler.isAvailable()) {
+                AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
+            } else {
+                null
+            }
+        }.getOrNull()
+    } else {
+        null
+    }
+    val ns = if (attachAec) {
+        runCatching {
+            if (NoiseSuppressor.isAvailable()) {
+                NoiseSuppressor.create(sessionId)?.apply { enabled = true }
+            } else {
+                null
+            }
+        }.getOrNull()
+    } else {
+        null
+    }
     Log.i(
         "xcertplay-mic",
-        "opened microphone source=$chosenSource rate=${sampleRate}Hz aec=${aec?.enabled == true} ns=${ns?.enabled == true}",
+        "opened microphone audioType=$audioType source=$chosenSource rate=${sampleRate}Hz " +
+            "aec=${aec?.enabled == true} ns=${ns?.enabled == true}",
     )
     val effects = Closeable {
         runCatching { aec?.release() }
@@ -94,9 +141,6 @@ internal fun openMicrophoneSessionWithAec(
     }
     return OpenedMicrophoneSession(recorder = recorder, audioSource = chosenSource, effectsHandle = effects)
 }
-
-internal fun openMicrophoneRecorder(sampleRate: Int, requestedBufferBytes: Int): AudioRecord =
-    openMicrophoneSessionWithAec(sampleRate, requestedBufferBytes).recorder
 
 object MicrophoneGain {
     const val MIN_PERCENT = 50
@@ -146,14 +190,15 @@ object MicrophoneGain {
         (peak.coerceIn(0, 32_768) * 100 / 32_768).coerceIn(0, 100)
 }
 
-/** Keeps communication mode active until every microphone recorder has closed. */
+/** Keeps communication mode active until every telephony microphone recorder has closed. */
 internal class AudioModeLeaseManager(
     private val readMode: () -> Int,
     private val writeMode: (Int) -> Unit,
     private val communicationMode: Int,
+    private val normalMode: Int = AudioManager.MODE_NORMAL,
 ) {
     private var users = 0
-    private var previousMode = 0
+    private var previousMode = normalMode
     private var changedMode = false
 
     @Synchronized
@@ -174,11 +219,26 @@ internal class AudioModeLeaseManager(
     }
 
     @Synchronized
+    fun forceResetToNormalIfIdle(): Boolean {
+        if (users > 0) return false
+        if (readMode() == communicationMode) {
+            writeMode(normalMode)
+            return true
+        }
+        return false
+    }
+
+    @Synchronized
     private fun release() {
         check(users > 0)
         users--
-        if (users == 0 && changedMode && readMode() == communicationMode) {
-            writeMode(previousMode)
+        if (users == 0 && readMode() == communicationMode) {
+            val targetMode = if (changedMode && previousMode != communicationMode) {
+                previousMode
+            } else {
+                normalMode
+            }
+            writeMode(targetMode)
         }
     }
 }
@@ -187,18 +247,24 @@ internal object MicrophoneAudioMode {
     private var leases: AudioModeLeaseManager? = null
 
     @Synchronized
-    fun acquire(context: Context): Closeable {
-        val manager = leases ?: run {
+    private fun managerFor(context: Context): AudioModeLeaseManager =
+        leases ?: run {
             val audioManager =
                 context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             AudioModeLeaseManager(
                 readMode = { audioManager.mode },
                 writeMode = { audioManager.mode = it },
                 communicationMode = AudioManager.MODE_IN_COMMUNICATION,
+                normalMode = AudioManager.MODE_NORMAL,
             ).also { leases = it }
         }
-        return manager.acquire()
-    }
+
+    @Synchronized
+    fun acquire(context: Context): Closeable = managerFor(context).acquire()
+
+    @Synchronized
+    fun forceResetToNormalIfIdle(context: Context): Boolean =
+        runCatching { managerFor(context).forceResetToNormalIfIdle() }.getOrDefault(false)
 }
 
 /** Records the same stream used by CarPlay and reports the amplified peak every ~100 ms. */
@@ -232,13 +298,17 @@ class MicrophoneLevelMonitor(
 
     private fun capture() {
         var failure: Throwable? = null
-        var audioModeLease: Closeable? = null
+        var openedSession: OpenedMicrophoneSession? = null
         var activeRecorder: AudioRecord? = null
         try {
-            audioModeLease = MicrophoneAudioMode.acquire(appContext)
             val frameBytes =
                 MICROPHONE_CAPTURE_RATE_HZ * BYTES_PER_SAMPLE * REPORT_MILLIS / 1000
-            activeRecorder = openMicrophoneRecorder(MICROPHONE_CAPTURE_RATE_HZ, frameBytes * 2)
+            openedSession = openMicrophoneSession(
+                audioType = "default",
+                sampleRate = MICROPHONE_CAPTURE_RATE_HZ,
+                requestedBufferBytes = frameBytes * 2,
+            )
+            activeRecorder = openedSession.recorder
             recorder = activeRecorder
             if (!running.get()) return
             activeRecorder.startRecording()
@@ -263,12 +333,12 @@ class MicrophoneLevelMonitor(
                 // The recorder may already have been stopped by close().
             }
             try {
-                activeRecorder?.release()
+                openedSession?.effectsHandle?.close()
             } catch (_: Exception) {
                 // Best effort.
             }
             try {
-                audioModeLease?.close()
+                activeRecorder?.release()
             } catch (_: Exception) {
                 // Best effort.
             }

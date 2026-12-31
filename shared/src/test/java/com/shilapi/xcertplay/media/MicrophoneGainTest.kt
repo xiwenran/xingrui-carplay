@@ -1,7 +1,11 @@
 package com.shilapi.xcertplay.media
 
+import android.media.AudioManager
+import android.media.MediaRecorder
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MicrophoneGainTest {
@@ -56,6 +60,64 @@ class MicrophoneGainTest {
 
         assertArrayEquals(pcm(-5_000, 5_000), pcm)
         assertEquals(5_000, peak)
+    }
+
+    @Test
+    fun capturePolicyReservesCommunicationModeAndAecForTelephonyOnly() {
+        assertTrue(MicrophoneCapturePolicy.requiresCommunicationMode("telephony"))
+        assertTrue(MicrophoneCapturePolicy.shouldAttachHardwareAec("telephony"))
+        assertArrayEquals(
+            intArrayOf(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.MIC,
+            ),
+            MicrophoneCapturePolicy.candidateAudioSources("telephony"),
+        )
+        assertEquals(
+            MicrophoneCapturePolicy.TELEPHONY_MAX_REBUILD_ATTEMPTS,
+            MicrophoneCapturePolicy.maxRebuildAttemptsOnInterrupt("telephony"),
+        )
+
+        for (nonCallType in listOf("default", "compatibility", "speechRecognition", "speechrecognition")) {
+            assertFalse("$nonCallType must not force MODE_IN_COMMUNICATION", MicrophoneCapturePolicy.requiresCommunicationMode(nonCallType))
+            assertFalse("$nonCallType must not attach hardware AEC", MicrophoneCapturePolicy.shouldAttachHardwareAec(nonCallType))
+            assertArrayEquals(
+                intArrayOf(MediaRecorder.AudioSource.MIC),
+                MicrophoneCapturePolicy.candidateAudioSources(nonCallType),
+            )
+            assertEquals(
+                0,
+                MicrophoneCapturePolicy.maxRebuildAttemptsOnInterrupt(nonCallType),
+            )
+        }
+    }
+
+    @Test
+    fun audioModeLeaseRestoresNormalEvenWhenEnteredFromStaleCommunicationMode() {
+        var mode = AudioManager.MODE_NORMAL
+        val manager = AudioModeLeaseManager(
+            readMode = { mode },
+            writeMode = { mode = it },
+            communicationMode = AudioManager.MODE_IN_COMMUNICATION,
+            normalMode = AudioManager.MODE_NORMAL,
+        )
+
+        val lease = manager.acquire()
+        assertEquals(AudioManager.MODE_IN_COMMUNICATION, mode)
+        assertFalse(manager.forceResetToNormalIfIdle())
+        lease.close()
+        assertEquals(AudioManager.MODE_NORMAL, mode)
+
+        // 模拟旧会话异常遗留 MODE_IN_COMMUNICATION：再次释放或闲置复位必须回到 MODE_NORMAL，绝不卡死原车语音唤醒
+        mode = AudioManager.MODE_IN_COMMUNICATION
+        val staleLease = manager.acquire()
+        staleLease.close()
+        assertEquals(AudioManager.MODE_NORMAL, mode)
+
+        mode = AudioManager.MODE_IN_COMMUNICATION
+        assertTrue(manager.forceResetToNormalIfIdle())
+        assertEquals(AudioManager.MODE_NORMAL, mode)
     }
 
     private fun pcm(vararg samples: Int): ByteArray = ByteArray(samples.size * 2).also { bytes ->

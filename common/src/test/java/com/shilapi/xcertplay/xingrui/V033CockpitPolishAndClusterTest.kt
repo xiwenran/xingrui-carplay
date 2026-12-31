@@ -73,6 +73,15 @@ class V033CockpitPolishAndClusterTest {
                 displayUsableHeightPx = 968,
             ),
         )
+
+        // 4) 任何顶底栏组合一律不下发 StatusBarManager.disable 全局屏蔽位（尤其严禁 DISABLE_SEARCH 屏蔽「你好吉利」）
+        for (hideTop in listOf(false, true)) {
+            for (hideBottom in listOf(false, true)) {
+                val mask = FlymeSystemBarController.resolveStatusBarDisableMask(hideTop, hideBottom)
+                assertEquals(FlymeSystemBarController.STATUS_BAR_DISABLE_NONE, mask)
+                assertEquals(0, mask and FlymeSystemBarController.STATUS_BAR_DISABLE_SEARCH)
+            }
+        }
     }
 
     @Test
