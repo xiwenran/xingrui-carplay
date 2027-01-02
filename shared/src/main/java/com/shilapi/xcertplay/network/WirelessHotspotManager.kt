@@ -37,6 +37,15 @@ interface WirelessHotspotManager : Closeable {
      * interface. Implementations must not be called on the main thread.
      */
     fun start(timeoutMillis: Long): WirelessHotspotInfo
+
+    /**
+     * Releases local locks while keeping an already-running 5 GHz SoftAP alive across an
+     * in-process powered reconnect or iPhone switch, avoiding kicking the phone off Wi-Fi.
+     * STRMODE sleep or app exit must NEVER call this method and must always call [close].
+     */
+    fun closePreservingHotspot() {
+        close()
+    }
 }
 
 /**

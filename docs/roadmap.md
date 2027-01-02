@@ -4,7 +4,13 @@
 
 ## 当前主线
 
-- 🚧 **`v0.3.7` 修复「你好吉利」原车语音唤醒失效 ＋ 音频/录音占用只读诊断（全量单测与 Lint 通过，系统共签 APK 交付 U 盘待实车验收）**：
+- 🚧 **`v0.3.8` 无线秒连提速（砍 6s 蓝牙超时 + 复用 5GHz 热点）、切回 CarPlay 瞬亮与全屏 CarPlay 自动连接动画舞台（全量单测与 Lint 通过，系统共签 APK 待上车验收）**：
+  - 🚧 **砍掉 6.0s 蓝牙假死与首帧揭幕等待**：移除 E02 车机端无效的手机侧 `HEADSET`/`A2DP` 串行 3s×2 代理超时，改用即时非阻塞 `isConnected()` 判定；冷启动首次 `Display detected` 去除 `500ms` 防抖，主视频流首帧到达 0ms 立即掀开画面。
+  - 🚧 **通电期重连/切手机安全复用 5GHz 热点**：`System5GhzSoftApManager` 新增进程级归属状态机 `SoftApProcessOwnership` 与 `closePreservingHotspot()`，通电重连/切手机保留活跃 5GHz AP 避免踢掉 iPhone Wi-Fi（省 ~7s），同时 `STRMODE` 熄火与一键退出强制调用 `emergencyStopProcessOwnedAp()` 死守 100ms 0mA 待机红线。
+  - 🚧 **修复 8 秒内从原车 360 / 桌面退回 CarPlay 慢出图与设置返回卡顿**：`AndroidMediaSink` 重建解码器及 `surfaceCreated` 重绑 Surface 时绕过 2s 冷却立即发 `forceKeyFrame`；设置页「返回 CarPlay」异步落盘与异步刷新蓝牙列表、零文件读取图标指纹。
+  - 🚧 **全屏「CarPlay 自动连接中」液态玻璃动画舞台**：进 App 直接展示居中 Apple CarPlay 官方翡翠绿脉冲扩散波纹动画、实时三步进度与中文状态文案，后台自动连接期隐藏误触重连键（点击同目标手机不打断握手，仅缺证书或重试耗尽时显示主按钮），底部精简悬浮 Dock 一键直达座舱空调/记录仪/设置/原车桌面。
+
+- 🚧 **`v0.3.7` 修复「你好吉利」原车语音唤醒失效 ＋ 音频/录音占用只读诊断（2027-01-02 实车探针已证实 `mode=MODE_NORMAL(0)` / `statusBarDisableMask=0x0` / 原车 5 麦语音监听恢复，并入 `v0.3.8` 同包验收）**：
   - 🚧 **移除 `StatusBarManager.disable` 全局屏蔽位**：`FlymeSystemBarController` 永不下发 `DISABLE_SEARCH` 等系统级禁用位（仅保留窗口沉浸与几何防遮挡留白），首帧与退出时幂等清零旧版残留掩码。
   - 🚧 **麦克风礼让原车语音与焦点避让**：`MicrophoneCapturePolicy` 将 `MODE_IN_COMMUNICATION` + `VOICE_COMMUNICATION` + 硬件 `AEC/NS` 严格限定在真实通话（`telephony`），非通话流保持 `MODE_NORMAL` + 普通 `MIC` 且遇原车语音抢麦即礼让释放，修复 `MicrophoneLevelMonitor` `AEC/NS` 泄漏与闲置通话模式复位；`FlymeMediaCenterBridge` 遇原车语音包切焦点时不再 800ms 反抢；探针 `[3]` 增补 `AudioManager.mode` 与 `activeRecordingConfigurations` 只读快照。
 

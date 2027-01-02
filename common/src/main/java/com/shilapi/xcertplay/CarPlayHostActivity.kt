@@ -181,6 +181,7 @@ import com.shilapi.xcertplay.media.MediaMetricsMonitor
 import com.shilapi.xcertplay.media.MicrophoneGain
 import com.shilapi.xcertplay.media.MicrophoneLevelMonitor
 import com.shilapi.xcertplay.network.CarPlayVpnService
+import com.shilapi.xcertplay.network.System5GhzSoftApManager
 import com.shilapi.xcertplay.orchestration.CarPlayController
 import com.shilapi.xcertplay.orchestration.CarPlayRuntimeConfig
 import com.shilapi.xcertplay.orchestration.CarPlayStatus
@@ -506,7 +507,8 @@ class CarPlayHostActivity : ComponentActivity() {
     private var micTestRunning by mutableStateOf(false)
     private var micPeakPercent by mutableIntStateOf(0)
     private var micLevelText by mutableStateOf("0%")
-    private var connectionStatus by mutableStateOf("Preparing CarPlay")
+    private var connectionStatus by mutableStateOf("正在自动连接 CarPlay…")
+    private var currentCarPlayStatus by mutableStateOf<CarPlayStatus?>(null)
     private var handshakeTimeline by mutableStateOf<HandshakeTimeline?>(null)
     private var timelineRevision by mutableIntStateOf(0)
     private var timelineDirty = false
@@ -903,6 +905,10 @@ class CarPlayHostActivity : ComponentActivity() {
             val refreshHz = window.decorView.display?.refreshRate
             appendLog("Video surface created refreshRate=${refreshHz ?: "unknown"}Hz")
             attachSurface(surface)
+            // 从原车 360 / 桌面退回 CarPlay 重建 Surface 时立刻索取关键帧，避免 8s 延迟窗口内黑屏干等。
+            if (SCREEN_TYPE_MAIN in activeScreenStreamTypes || activeAirPlaySession != null) {
+                sink?.requestKeyFrame(SCREEN_TYPE_MAIN)
+            }
             updateWebDisplayPreviews()
         }
 
@@ -1513,6 +1519,7 @@ class CarPlayHostActivity : ComponentActivity() {
         controller = null
         viewAreas = null
         sink = null
+        currentCarPlayStatus = null
         setConnectionStage("已进入熄火低功耗休眠（0 耗电）")
     }
 
@@ -2788,6 +2795,7 @@ class CarPlayHostActivity : ComponentActivity() {
         controllerGeneration: Int,
     ): (CarPlayStatus) -> Unit = { status ->
         if (controllerGeneration == restartGeneration) {
+            currentCarPlayStatus = status
             updateHotspotStatus(status)
             val description = status.describe()
             setConnectionStage(description)
@@ -2861,6 +2869,7 @@ class CarPlayHostActivity : ComponentActivity() {
     private fun startCarPlay(size: DisplaySize) {
         if (shuttingDown.get() || menuOpen || handshakeResetInProgress || controller != null) return
         val controllerGeneration = restartGeneration
+        currentCarPlayStatus = if (wirelessEnabled) CarPlayStatus.StartingHotspot else CarPlayStatus.DiscoveringMfi
         handshakeTimeline = HandshakeTimeline(wirelessEnabled, System.currentTimeMillis(), lastAttemptFailure)
         lastAttemptFailure = null
         timelineRevision++
@@ -3054,10 +3063,10 @@ class CarPlayHostActivity : ComponentActivity() {
         pendingDisplaySize = size
         pendingDisplayLayout = layout
         mainHandler.removeCallbacks(applyDisplaySize)
-        // A rotation onto a declared area is only a view area switch, so it need not wait.
+        // 冷启动首次检测尺寸或旋转到已声明区域无需等待 500ms 防抖，直接提速启动连接。
         mainHandler.postDelayed(
             applyDisplaySize,
-            if (viewAreas?.turnsWithScreen == true) 0L else DISPLAY_CHANGE_DEBOUNCE_MILLIS,
+            if (activeDisplaySize == null || viewAreas?.turnsWithScreen == true) 0L else DISPLAY_CHANGE_DEBOUNCE_MILLIS,
         )
     }
 
@@ -3233,7 +3242,9 @@ class CarPlayHostActivity : ComponentActivity() {
                     sessionLostWhileMenuOpen = true
                     return@postDelayed
                 }
-                restartCarPlay("Reconnecting after $reason")
+                val hotspotFailure = reason.contains("hotspot", ignoreCase = true) ||
+                    reason.contains("SoftAP", ignoreCase = true)
+                restartCarPlay("Reconnecting after $reason", preserveHotspot = !hotspotFailure)
             },
             delayMillis,
         )
@@ -3244,10 +3255,10 @@ class CarPlayHostActivity : ComponentActivity() {
         if (!reconnectExhausted || shuttingDown.get() || menuOpen || handshakeResetInProgress) return
         reconnectExhausted = false
         reconnectAttempts = 1
-        restartCarPlay("Manual reconnect")
+        restartCarPlay("Manual reconnect", preserveHotspot = true)
     }
 
-    /** 星瑞首页「重新连接」按钮：任何未连接/重试退避状态均可立即触发重连，缺证书或权限时自动引导。 */
+    /** 星瑞首页「重试/导入」按钮：缺证书或权限时自动引导，重试时复用当前 5GHz 热点加速连接。 */
     private fun forceReconnectManually() {
         if (shuttingDown.get() || menuOpen || handshakeResetInProgress || externalMfiImporting) return
         if (!isMfiReadyForStart()) {
@@ -3275,9 +3286,9 @@ class CarPlayHostActivity : ComponentActivity() {
         reconnectAttempts = 0
         reconnectScheduled = false
         if (controller != null) {
-            restartCarPlay("Manual reconnect")
+            restartCarPlay("Manual reconnect", preserveHotspot = true)
         } else {
-            setConnectionStage("正在重新连接你的 iPhone…")
+            setConnectionStage("正在自动连接你的 iPhone…")
             maybeStartCarPlay()
         }
     }
@@ -3290,16 +3301,18 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     /** Full-stack fallback when an AirPlay-only reconnect is unavailable. */
-    private fun restartCarPlay(reason: String) {
+    private fun restartCarPlay(reason: String, preserveHotspot: Boolean = false) {
         if (shuttingDown.get() || menuOpen || handshakeResetInProgress) return
         val size = activeDisplaySize ?: return
         appendLog(reason)
         activeScreenStreamTypes.clear()
-        setConnectionStage(reason)
-        Log.i(TAG, "$reason; rebuilding stack at ${size.width}x${size.height}")
+        currentCarPlayStatus = if (wirelessEnabled) CarPlayStatus.StartingHotspot else null
+        setConnectionStage("正在自动连接 CarPlay…")
+        Log.i(TAG, "$reason; rebuilding stack at ${size.width}x${size.height} preserveHotspot=$preserveHotspot")
         val generation = ++restartGeneration
         val oldController = controller
         val oldSink = sink
+        val keepHotspot = preserveHotspot && wirelessEnabled && !shuttingDown.get()
         detachHardwareClusterSurface()
         XingruiCockpitCoordinator.closeClusterProjection()
         XingruiCockpitCoordinator.bindActiveCarPlayMediaSink(null)
@@ -3312,7 +3325,11 @@ class CarPlayHostActivity : ComponentActivity() {
         activeAirPlaySession = null
         teardownExecutor.execute {
             try {
-                oldController?.close()
+                if (keepHotspot) {
+                    oldController?.closePreservingHotspot()
+                } else {
+                    oldController?.close()
+                }
                 oldController?.awaitClosed(CONTROLLER_CLOSE_TIMEOUT_MILLIS)
             } finally {
                 try {
@@ -3330,12 +3347,33 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     private fun refreshPairedIphonesList() {
-        xingruiPairedPhones = runCatching {
-            PairedIphoneRegistry.listPairedIphonesForUi(this)
-        }.getOrDefault(emptyList())
+        val appCtx = applicationContext
+        lifecycleScope.launch(Dispatchers.IO) {
+            val items = runCatching {
+                PairedIphoneRegistry.listPairedIphonesForUi(appCtx)
+            }.getOrDefault(emptyList())
+            withContext(Dispatchers.Main) {
+                if (!isDestroyed && !shuttingDown.get()) {
+                    xingruiPairedPhones = items
+                }
+            }
+        }
     }
 
     private fun switchTargetIphone(item: PairedIphoneRegistry.PairedIphoneItem) {
+        val previousPreferred = PairedIphoneRegistry.getPreferredAddress(this)
+        val alreadyTargetingThisPhone = previousPreferred != null &&
+            previousPreferred.equals(item.address, ignoreCase = true)
+        // 自动连接舞台下误点当前正在连接的目标手机时，不强行拆掉正在进行的握手重来。
+        if (!menuOpen &&
+            alreadyTargetingThisPhone &&
+            controller != null &&
+            !reconnectExhausted &&
+            !handshakeResetInProgress
+        ) {
+            Toast.makeText(this, "正在自动连接 ${item.displayName}…", Toast.LENGTH_SHORT).show()
+            return
+        }
         PairedIphoneRegistry.setPreferredAddress(this, item.address)
         refreshPairedIphonesList()
         Toast.makeText(this, "已设为首选：${item.displayName}，正在切换连接…", Toast.LENGTH_SHORT).show()
@@ -3343,14 +3381,14 @@ class CarPlayHostActivity : ComponentActivity() {
             return
         }
         if (menuOpen) {
-            // 在设置页内点击切换手机：保存当前设置并立即以新首选手机重连
-            saveSettingsAndReconnect(forceReconnect = true)
+            // 在设置页内点击切换手机：保存当前设置并立即以新首选手机重连（复用 5GHz 热点）
+            saveSettingsAndReconnect(forceReconnect = true, preserveHotspotOnReconnect = true)
         } else {
             reconnectExhausted = false
             reconnectAttempts = 0
             reconnectScheduled = false
             if (controller != null) {
-                restartCarPlay("切换连接至 ${item.displayName}")
+                restartCarPlay("切换连接至 ${item.displayName}", preserveHotspot = true)
             } else {
                 forceReconnectManually()
             }
@@ -3362,7 +3400,7 @@ class CarPlayHostActivity : ComponentActivity() {
         val iconFp = runCatching {
             val f = AirPlayPersistence.loadCustomAirPlayIconFile(this)
             if (f == null || !f.exists()) "preset:${xingruiOemIconPreset.name}"
-            else "${f.length()}:${f.readBytes().contentHashCode()}"
+            else "${f.length()}:${f.lastModified()}"
         }.getOrDefault("preset:${xingruiOemIconPreset.name}")
         return ConnectionNegotiationSnapshot(
             displayScaleTenths = displayScaleTenths,
@@ -3446,21 +3484,38 @@ class CarPlayHostActivity : ComponentActivity() {
     private fun saveSettingsAndReconnect(
         forceReconnect: Boolean = false,
         allowSaveWithoutMfi: Boolean = false,
+        preserveHotspotOnReconnect: Boolean = false,
     ) {
         if (!menuOpen) return
         val mfiValid = validateMfiSettings()
         if (!mfiValid && !allowSaveWithoutMfi) return
         if (!validateManualHotspotSettings()) return
         if (!validateWebDisplaySettings()) return
-        VehicleProfileRepository(this).save(VehicleProfileRepository.Selection(vehicleProfileJson, vehicleProfileSource))
         stopVehicleDiagnostics()
+        val profileSelection = VehicleProfileRepository.Selection(vehicleProfileJson, vehicleProfileSource)
+        val appCtx = applicationContext
+        val previousSnapshot = settingsNegotiationSnapshot
+        val currentSnapshot = captureNegotiationSnapshot()
+        val negotiationChanged = forceReconnect || (currentSnapshot != previousSnapshot)
+        val hotspotConfigChanged = previousSnapshot != null && (
+            currentSnapshot.wirelessEnabled != previousSnapshot.wirelessEnabled ||
+                currentSnapshot.wirelessHotspotMode != previousSnapshot.wirelessHotspotMode ||
+                currentSnapshot.manualHotspotSsid != previousSnapshot.manualHotspotSsid ||
+                currentSnapshot.manualHotspotPassphrase != previousSnapshot.manualHotspotPassphrase ||
+                currentSnapshot.manualHotspotBand != previousSnapshot.manualHotspotBand ||
+                currentSnapshot.manualHotspotChannel != previousSnapshot.manualHotspotChannel ||
+                currentSnapshot.manualHotspotSecurity != previousSnapshot.manualHotspotSecurity
+            )
         persistMenuSettings()
-        val negotiationChanged = forceReconnect || (captureNegotiationSnapshot() != settingsNegotiationSnapshot)
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { VehicleProfileRepository(appCtx).save(profileSelection) }
+        }
         settingsBaseline = null
         settingsNegotiationSnapshot = null
         finishSettingsMenu(
             prefix = if (mfiValid) "Settings saved" else "Settings saved (pending MFi)",
             reconnectRequired = mfiValid && negotiationChanged,
+            preserveHotspotOnReconnect = (preserveHotspotOnReconnect || !hotspotConfigChanged) && wirelessEnabled,
         )
         if (!mfiValid) {
             Toast.makeText(this, "设置已保存；连接 CarPlay 前请先导入本地证书", Toast.LENGTH_SHORT).show()
@@ -3476,7 +3531,11 @@ class CarPlayHostActivity : ComponentActivity() {
         finishSettingsMenu("Settings changes discarded", reconnectRequired = false)
     }
 
-    private fun finishSettingsMenu(prefix: String, reconnectRequired: Boolean) {
+    private fun finishSettingsMenu(
+        prefix: String,
+        reconnectRequired: Boolean,
+        preserveHotspotOnReconnect: Boolean = true,
+    ) {
         if (!menuOpen) return
         stopLiveVehicleSignalsMonitor()
         stopLanPushServerUi()
@@ -3516,7 +3575,7 @@ class CarPlayHostActivity : ComponentActivity() {
         if (handshakeResetInProgress) {
             startAfterHandshakeReset = true
         } else if (controller != null) {
-            restartCarPlay("连接或画面设置已更新，正在重新握手")
+            restartCarPlay("连接或画面设置已更新，正在重新握手", preserveHotspot = preserveHotspotOnReconnect)
         } else {
             maybeStartCarPlay()
         }
@@ -3674,6 +3733,7 @@ class CarPlayHostActivity : ComponentActivity() {
         Log.i(TAG, "shutdown reason=$reason terminateProcess=$terminateProcess emergency=$emergencyPowerCutoff")
         if (emergencyPowerCutoff) {
             oldController?.emergencyPowerOff()
+            runCatching { System5GhzSoftApManager.emergencyStopProcessOwnedAp(applicationContext) }
             if (terminateProcess) {
                 applicationContext.stopService(Intent(applicationContext, CarPlayVpnService::class.java))
             }
@@ -4059,13 +4119,15 @@ class CarPlayHostActivity : ComponentActivity() {
     private fun maybeRevealMainStream() {
         mainHandler.removeCallbacks(revealMainStream)
         if (mainStreamActive || SCREEN_TYPE_MAIN !in activeScreenStreamTypes) return
-        val now = SystemClock.uptimeMillis()
-        val pending = synchronized(pendingScreenLogsLock) { pendingHandshakeLogs.isNotEmpty() }
-        val settledAt = if (pending || timelineDirty) now + LOG_FRAME_MILLIS else lastTimelinePublishAt + LOG_FRAME_MILLIS
-        val revealAt = minOf(settledAt, mainStreamReadyAt + MAIN_STREAM_REVEAL_MAX_WAIT_MILLIS)
-        if (revealAt > now) {
-            mainHandler.postDelayed(revealMainStream, revealAt - now)
-            return
+        if (debugLogsEnabled) {
+            val now = SystemClock.uptimeMillis()
+            val pending = synchronized(pendingScreenLogsLock) { pendingHandshakeLogs.isNotEmpty() }
+            val settledAt = if (pending || timelineDirty) now + LOG_FRAME_MILLIS else lastTimelinePublishAt + LOG_FRAME_MILLIS
+            val revealAt = minOf(settledAt, mainStreamReadyAt + MAIN_STREAM_REVEAL_MAX_WAIT_MILLIS)
+            if (revealAt > now) {
+                mainHandler.postDelayed(revealMainStream, revealAt - now)
+                return
+            }
         }
         mainStreamReadyAt = 0L
         mainStreamActive = true
@@ -4639,7 +4701,12 @@ class CarPlayHostActivity : ComponentActivity() {
                         climateState = climateSnap,
                         climateActions = drawerActions,
                         cockpitSnapshot = cockpitSnap,
-                        onOpenClimateDrawer = { xingruiClimateDrawerOpen = !xingruiClimateDrawerOpen },
+                        onOpenClimateDrawer = {
+                            if (!xingruiClimateDrawerOpen) {
+                                XingruiCockpitCoordinator.refreshVehicleHvacStateQuietly()
+                            }
+                            xingruiClimateDrawerOpen = !xingruiClimateDrawerOpen
+                        },
                         onOpenDvrCenter = {
                             xingruiInitialSettingsTab = XingruiSettingsTab.CAMERA
                             xingruiAdvancedSettingsOpen = false
@@ -4647,6 +4714,8 @@ class CarPlayHostActivity : ComponentActivity() {
                         },
                         pairedPhones = xingruiPairedPhones,
                         onSelectPairedPhone = { item -> switchTargetIphone(item) },
+                        carPlayStatus = currentCarPlayStatus,
+                        reconnectExhausted = reconnectExhausted,
                     )
                     if (xingruiShowHomeExitDialog) {
                         var pauseOnExit by remember { mutableStateOf(false) }
@@ -7164,31 +7233,29 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     private fun CarPlayStatus.describe(): String = when (this) {
-        CarPlayStatus.DiscoveringMfi -> "Preparing MFi authentication"
-        CarPlayStatus.WaitingForMfi -> "Waiting for MFi coprocessor"
-        CarPlayStatus.RequestingMfiPermission -> "Requesting MFi USB permission"
-        CarPlayStatus.MfiReady -> "MFi authentication ready"
-        CarPlayStatus.StartingHotspot -> "Starting wireless hotspot"
-        is CarPlayStatus.HotspotReady ->
-            "Hotspot ready: $backend, $ssid, $band, " +
-                "channel ${if (channel == 0) "auto" else channel}"
-        CarPlayStatus.WaitingForPairedIphone -> "Waiting for paired iPhone"
-        CarPlayStatus.ConnectingBluetooth -> "Connecting Bluetooth"
-        CarPlayStatus.RunningWireless -> "Wireless CarPlay control running"
-        CarPlayStatus.WirelessActive -> "Wireless CarPlay active"
-        CarPlayStatus.DiscoveringIphone -> "Discovering iPhone"
-        CarPlayStatus.WaitingForIphone -> "Waiting for iPhone over USB"
-        CarPlayStatus.RequestingIphonePermission -> "Requesting iPhone USB permission"
-        CarPlayStatus.WaitingForReenumeration -> "Waiting for iPhone re-enumeration"
-        CarPlayStatus.SelectingConfiguration -> "Selecting CarPlay configuration"
-        CarPlayStatus.OpeningDataPaths -> "Opening USB data paths"
-        CarPlayStatus.Pairing -> "Pairing with iPhone"
-        CarPlayStatus.ConnectingControl -> "Connecting iAP2 control"
+        CarPlayStatus.DiscoveringMfi -> "正在准备安全认证…"
+        CarPlayStatus.WaitingForMfi -> "正在等待安全认证模块…"
+        CarPlayStatus.RequestingMfiPermission -> "正在请求安全认证权限…"
+        CarPlayStatus.MfiReady -> "安全认证已就绪"
+        CarPlayStatus.StartingHotspot -> "正在开启 5GHz 无线通道…"
+        is CarPlayStatus.HotspotReady -> "5GHz 无线通道已就绪"
+        CarPlayStatus.WaitingForPairedIphone -> "正在查找已配对的 iPhone…"
+        CarPlayStatus.ConnectingBluetooth -> "正在自动连接你的 iPhone…"
+        CarPlayStatus.RunningWireless -> "正在与 iPhone 建立 CarPlay 连接…"
+        CarPlayStatus.WirelessActive -> "无线连接已建立，即将进入画面…"
+        CarPlayStatus.DiscoveringIphone -> "正在搜索有线连接的 iPhone…"
+        CarPlayStatus.WaitingForIphone -> "请通过数据线连接你的 iPhone"
+        CarPlayStatus.RequestingIphonePermission -> "正在请求 iPhone USB 权限…"
+        CarPlayStatus.WaitingForReenumeration -> "正在切换 CarPlay 数据通道…"
+        CarPlayStatus.SelectingConfiguration -> "正在协商 CarPlay 配置…"
+        CarPlayStatus.OpeningDataPaths -> "正在建立有线数据通道…"
+        CarPlayStatus.Pairing -> "正在与 iPhone 配对…"
+        CarPlayStatus.ConnectingControl -> "正在建立控制链路…"
         CarPlayStatus.AttachingNetwork ->
-            if (wirelessEnabled) "Starting AirPlay service" else "Attaching NCM/AirPlay network"
-        CarPlayStatus.RunningControl -> "CarPlay control running"
-        CarPlayStatus.ControlEnded -> "CarPlay control window ended"
-        is CarPlayStatus.Failed -> "Failed: ${message}"
+            if (wirelessEnabled) "正在准备无线投屏服务…" else "正在准备 CarPlay 网络…"
+        CarPlayStatus.RunningControl -> "正在建立 CarPlay 画面…"
+        CarPlayStatus.ControlEnded -> "本次连接已结束"
+        is CarPlayStatus.Failed -> "连接未完成：${message}"
     }
 
     private companion object {
@@ -7202,7 +7269,7 @@ class CarPlayHostActivity : ComponentActivity() {
         /** One UI refresh of the handshake list and screen log, however fast records arrive. */
         const val LOG_FRAME_MILLIS = 200L
         const val MAIN_STREAM_REVEAL_MAX_WAIT_MILLIS = 1_500L
-        const val STREAM_REVEAL_FADE_MILLIS = 200
+        const val STREAM_REVEAL_FADE_MILLIS = 160
         const val IDLE_WORKER_KEEP_ALIVE_SECONDS = 30L
         const val MAX_SCREEN_LOG_LINES = 100
         const val DISPLAY_CHANGE_DEBOUNCE_MILLIS = 500L
@@ -7468,6 +7535,7 @@ private object CarPlayBackgroundSession {
         runCatching { oldAudioFocus?.forceAbandon() }
         runCatching { oldController?.emergencyPowerOff() }
         if (appCtx != null) {
+            runCatching { System5GhzSoftApManager.emergencyStopProcessOwnedAp(appCtx) }
             runCatching {
                 appCtx.stopService(Intent(appCtx, CarPlayVpnService::class.java))
             }

@@ -1,12 +1,9 @@
 package com.shilapi.xcertplay.orchestration
 
 import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothHeadset
 import android.bluetooth.BluetoothManager
-import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothSocket
 import android.content.ComponentName
 import android.content.Context
@@ -636,14 +633,22 @@ class CarPlayController(
      * VHAL/定位回调与广播接收器，避免被 bonjour.close() 等最多 2s 的慢收尾阻塞。
      */
     fun emergencyPowerOff() {
-        closeInternal(syncPowerCutoff = true)
+        closeInternal(syncPowerCutoff = true, preserveHotspot = false)
+    }
+
+    /**
+     * 仅用于通电期同进程重连/切手机：干净关闭当前协议栈，但保留已开启的 5GHz SoftAP 不断网，
+     * 避免重启热点与把 iPhone 踢出 Wi-Fi 造成 ~7 秒额外重连耗时。
+     */
+    fun closePreservingHotspot() {
+        closeInternal(syncPowerCutoff = false, preserveHotspot = true)
     }
 
     override fun close() {
-        closeInternal(syncPowerCutoff = false)
+        closeInternal(syncPowerCutoff = false, preserveHotspot = false)
     }
 
-    private fun closeInternal(syncPowerCutoff: Boolean) {
+    private fun closeInternal(syncPowerCutoff: Boolean, preserveHotspot: Boolean) {
         synchronized(this) {
             if (closed) return
             closed = true
@@ -671,6 +676,9 @@ class CarPlayController(
             if (activeHotspot != null) {
                 closeBestEffort("wireless hotspot (sync STR)") { activeHotspot.close() }
             }
+            closeBestEffort("process-owned 5GHz AP (sync STR)") {
+                System5GhzSoftApManager.emergencyStopProcessOwnedAp(appContext)
+            }
             closeBestEffort("vehicle data provider (sync STR)") { vehicleStatusProvider?.close() }
             closeBestEffort("location provider (sync STR)") { locationProvider?.close() }
         }
@@ -680,7 +688,9 @@ class CarPlayController(
             {
                 try {
                     if (config.transport == CarPlayTransport.WIRELESS) {
-                        closeBestEffort("wireless stack") { closeWirelessStack(service) }
+                        closeBestEffort("wireless stack") {
+                            closeWirelessStack(service, preserveHotspot = preserveHotspot && !syncPowerCutoff)
+                        }
                     } else {
                         closeBestEffort("CSM") { csm?.close() }
                         csm = null
@@ -1076,7 +1086,7 @@ class CarPlayController(
         wirelessGeneration.incrementAndGet()
         Thread(
             {
-                closeWirelessStack()
+                closeWirelessStack(preserveHotspot = true)
                 if (!closed) startWireless()
             },
             "xcertplay-wireless-restart",
@@ -1802,13 +1812,10 @@ class CarPlayController(
         if (bonded.isEmpty()) {
             throw IOException("未发现已配对蓝牙手机，请先在车机蓝牙中配对 iPhone")
         }
-        val directConnectedSet = bonded.filter(::isBluetoothDeviceConnected)
+        // 亿咖通 E02 车机为蓝牙接收端（HEADSET_CLIENT / A2DP_SINK），不提供手机侧 HEADSET / A2DP 代理；
+        // 直接使用非阻塞 isConnected() 反射读取实时蓝牙连接态，彻底消除每次无线连接白白卡死 6.0 秒的双 3s 超时。
+        val connectedSet = bonded.filter(::isBluetoothDeviceConnected)
             .mapTo(mutableSetOf()) { it.address.uppercase(Locale.US) }
-        val profileConnectedSet = if (directConnectedSet.isNotEmpty()) {
-            directConnectedSet
-        } else {
-            connectedBluetoothDevices(adapter).mapTo(mutableSetOf()) { it.address.uppercase(Locale.US) }
-        }
         val byAddress = LinkedHashMap<String, BluetoothDevice>()
         val rawInfos = bonded.mapNotNull { device ->
             val addr = device.address?.uppercase(Locale.US) ?: return@mapNotNull null
@@ -1829,7 +1836,7 @@ class CarPlayController(
                 majorDeviceClass = bluetoothClass?.majorDeviceClass,
                 deviceClass = bluetoothClass?.deviceClass,
                 serviceUuidsLower = uuids,
-                isConnectedNow = addr in profileConnectedSet,
+                isConnectedNow = addr in connectedSet,
             )
         }
         val preferred = PairedIphoneRegistry.getPreferredAddress(appContext)
@@ -1841,7 +1848,7 @@ class CarPlayController(
         Log.i(
             IphoneCarPlayConfiguration.TAG,
             "wireless Bluetooth candidatePhones=${sortedCandidates.size} " +
-                "connected=${profileConnectedSet.size} preferred=${preferred ?: "none"}",
+                "connected=${connectedSet.size} preferred=${preferred ?: "none"}",
         )
         return sortedCandidates.mapNotNull { byAddress[it.address.uppercase(Locale.US)] }
     }
@@ -1950,7 +1957,10 @@ class CarPlayController(
         }
     }
 
-    private fun closeWirelessStack(service: CarPlayVpnService? = vpnService) {
+    private fun closeWirelessStack(
+        service: CarPlayVpnService? = vpnService,
+        preserveHotspot: Boolean = false,
+    ) {
         PairedIphoneRegistry.setActiveCarPlayAddress(null)
         media.setIapTunnelHandler(null)
         val activeTunnel = wirelessTunnelChannel
@@ -1965,7 +1975,13 @@ class CarPlayController(
 
         val activeHotspot = hotspot
         hotspot = null
-        if (activeHotspot != null) closeBestEffort("wireless hotspot") { activeHotspot.close() }
+        if (activeHotspot != null) {
+            if (preserveHotspot) {
+                closeBestEffort("wireless hotspot (preserve)") { activeHotspot.closePreservingHotspot() }
+            } else {
+                closeBestEffort("wireless hotspot") { activeHotspot.close() }
+            }
+        }
         wirelessIdentification = null
         wirelessAirPlayEndpoint = null
         wirelessHandoffRequested.set(false)
@@ -1983,44 +1999,6 @@ class CarPlayController(
     } catch (error: RuntimeException) {
         Log.w(IphoneCarPlayConfiguration.TAG, "Could not read Bluetooth connection state", error)
         false
-    }
-
-    private fun connectedBluetoothDevices(adapter: BluetoothAdapter): Set<BluetoothDevice> =
-        buildSet {
-            addAll(connectedBluetoothDevices(adapter, BluetoothProfile.HEADSET, BluetoothHeadset::class.java))
-            addAll(connectedBluetoothDevices(adapter, BluetoothProfile.A2DP, BluetoothA2dp::class.java))
-        }
-
-    private fun <T : BluetoothProfile> connectedBluetoothDevices(
-        adapter: BluetoothAdapter,
-        profile: Int,
-        profileClass: Class<T>,
-    ): Set<BluetoothDevice> {
-        val latch = CountDownLatch(1)
-        val devices = java.util.Collections.synchronizedSet(mutableSetOf<BluetoothDevice>())
-        val listener = object : BluetoothProfile.ServiceListener {
-            override fun onServiceConnected(profileId: Int, proxy: BluetoothProfile) {
-                try {
-                    if (profileClass.isInstance(proxy)) {
-                        devices.addAll(proxy.connectedDevices.orEmpty())
-                    }
-                } catch (error: SecurityException) {
-                    Log.w(IphoneCarPlayConfiguration.TAG, "Could not read connected Bluetooth devices", error)
-                } finally {
-                    adapter.closeProfileProxy(profileId, proxy)
-                    latch.countDown()
-                }
-            }
-
-            override fun onServiceDisconnected(profileId: Int) {
-                latch.countDown()
-            }
-        }
-        if (!adapter.getProfileProxy(appContext, listener, profile)) return emptySet()
-        if (!latch.await(3, TimeUnit.SECONDS)) {
-            Log.w(IphoneCarPlayConfiguration.TAG, "Timed out reading Bluetooth profile $profile")
-        }
-        return synchronized(devices) { devices.toSet() }
     }
 
     @Suppress("DEPRECATION")

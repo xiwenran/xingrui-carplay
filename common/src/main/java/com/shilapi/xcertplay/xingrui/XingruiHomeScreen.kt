@@ -1,8 +1,14 @@
 package com.shilapi.xcertplay.xingrui
 
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,10 +37,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -45,20 +57,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.shilapi.xcertplay.orchestration.CarPlayStatus
 import com.shilapi.xcertplay.orchestration.PairedIphoneRegistry
 import com.shilapi.xcertplay.xingrui.climate.ClimateCockpitState
 import com.shilapi.xcertplay.xingrui.climate.ClimateDrawerActions
-import com.shilapi.xcertplay.xingrui.climate.LiquidAirflowMultiSelectTrack
-import com.shilapi.xcertplay.xingrui.climate.SeatComfortPresetCapsule
-import com.shilapi.xcertplay.xingrui.climate.buildSeatPresetSubtitle
-import com.shilapi.xcertplay.xingrui.climate.resolvePrimaryAirflowIndex
 import com.shilapi.xcertplay.xingrui.cockpit.CockpitUiSnapshot
-import com.shilapi.xcertplay.xingrui.vhal.XingruiVehicleActuator
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.math.roundToInt
 
 /**
  * 基于屏幕长边物理像素归一化为 1440dp 车载视网膜画布（1920px 下 density = 1.333x），
@@ -142,10 +149,140 @@ fun PairedIphoneQuickSwitchRow(
     }
 }
 
+/** 全屏 CarPlay 自动连接动画舞台阶段（纯模型，供 UI 与 JVM 单测共用）。 */
+enum class AutoConnectStage {
+    MISSING_MFI,
+    PREPARING_CHANNEL,
+    CONNECTING_PHONE,
+    ESTABLISHING_STREAM,
+    FAILED_RETRY,
+}
+
+data class AutoConnectUiModel(
+    val stage: AutoConnectStage,
+    val title: String,
+    val subtitle: String,
+    val activeStepIndex: Int, // 0=无线通道, 1=手机握手, 2=CarPlay画面, -1=异常/缺件
+    val animatePulse: Boolean,
+    val showPrimaryAction: Boolean,
+    val primaryActionLabel: String,
+)
+
 /**
- * 纯白冰霜液态玻璃无线连接首页（零胎压/油量/水温重复图卡，上车未连手机也可直接滑空调、开座椅冷暖、看记录仪回放）：
- * - 左卡：座舱空调滑动调温、滑动风量、吹窗/吹面/吹脚三段轨 + 座椅通风/座椅加热预设胶囊；
- * - 右卡：大字号无线 CarPlay 连接舞台 + 一键进入「记录仪与视频」/「设置」。
+ * 纯函数：把底层 CarPlayStatus 映射为简洁直观的全屏自动连接舞台文案、进度与按钮显隐。
+ * 核心防误触原则：后台正在自动连接时绝不显示「立即连接」按钮，避免车主误触把正在握手的会话掐断重来；
+ * 仅在缺证书或自动重试耗尽时呈现主动作按钮。
+ */
+fun resolveAutoConnectUiModel(
+    status: CarPlayStatus?,
+    mfiReady: Boolean,
+    reconnectExhausted: Boolean,
+    wireless: Boolean,
+    targetPhoneName: String?,
+    fallbackStatusText: String = "",
+): AutoConnectUiModel {
+    val cleanPhone = targetPhoneName?.trim()?.takeIf { it.isNotEmpty() }
+    if (!mfiReady) {
+        return AutoConnectUiModel(
+            stage = AutoConnectStage.MISSING_MFI,
+            title = "待导入本地连接证书",
+            subtitle = "插入含证书的 U 盘后点下方按钮自动识别",
+            activeStepIndex = -1,
+            animatePulse = false,
+            showPrimaryAction = true,
+            primaryActionLabel = "导入连接证书",
+        )
+    }
+    if (reconnectExhausted) {
+        val reason = fallbackStatusText.trim().takeIf { it.isNotEmpty() }
+            ?: "请确认 iPhone 蓝牙与 Wi-Fi 已开启后重试"
+        return AutoConnectUiModel(
+            stage = AutoConnectStage.FAILED_RETRY,
+            title = "未能自动连接 iPhone",
+            subtitle = reason,
+            activeStepIndex = -1,
+            animatePulse = false,
+            showPrimaryAction = true,
+            primaryActionLabel = "重试连接",
+        )
+    }
+    val phoneHint = if (wireless) {
+        "正在后台自动连接，保持 iPhone 蓝牙与 Wi-Fi 开启即可"
+    } else {
+        "请通过数据线连接你的 iPhone，自动拉起投屏"
+    }
+    return when (status) {
+        is CarPlayStatus.RunningWireless,
+        CarPlayStatus.WirelessActive,
+        CarPlayStatus.RunningControl,
+        -> AutoConnectUiModel(
+            stage = AutoConnectStage.ESTABLISHING_STREAM,
+            title = if (cleanPhone != null) "正在进入 $cleanPhone 的 CarPlay…" else "正在建立 CarPlay 画面…",
+            subtitle = "无线通道已握手成功，画面马上就绪",
+            activeStepIndex = 2,
+            animatePulse = true,
+            showPrimaryAction = false,
+            primaryActionLabel = "",
+        )
+        CarPlayStatus.WaitingForPairedIphone,
+        CarPlayStatus.AttachingNetwork,
+        CarPlayStatus.ConnectingBluetooth,
+        CarPlayStatus.DiscoveringIphone,
+        CarPlayStatus.WaitingForIphone,
+        CarPlayStatus.Pairing,
+        CarPlayStatus.ConnectingControl,
+        -> AutoConnectUiModel(
+            stage = AutoConnectStage.CONNECTING_PHONE,
+            title = if (cleanPhone != null) "正在自动连接 $cleanPhone…" else "正在自动连接你的 iPhone…",
+            subtitle = phoneHint,
+            activeStepIndex = 1,
+            animatePulse = true,
+            showPrimaryAction = false,
+            primaryActionLabel = "",
+        )
+        CarPlayStatus.StartingHotspot,
+        is CarPlayStatus.HotspotReady,
+        CarPlayStatus.DiscoveringMfi,
+        CarPlayStatus.WaitingForMfi,
+        CarPlayStatus.RequestingMfiPermission,
+        CarPlayStatus.MfiReady,
+        null,
+        -> AutoConnectUiModel(
+            stage = AutoConnectStage.PREPARING_CHANNEL,
+            title = if (wireless) "正在开启 5GHz 无线通道…" else "正在准备 CarPlay 连接…",
+            subtitle = phoneHint,
+            activeStepIndex = 0,
+            animatePulse = true,
+            showPrimaryAction = false,
+            primaryActionLabel = "",
+        )
+        is CarPlayStatus.Failed -> AutoConnectUiModel(
+            stage = AutoConnectStage.CONNECTING_PHONE,
+            title = "正在自动重连你的 iPhone…",
+            subtitle = phoneHint,
+            activeStepIndex = 1,
+            animatePulse = true,
+            showPrimaryAction = false,
+            primaryActionLabel = "",
+        )
+        else -> AutoConnectUiModel(
+            stage = AutoConnectStage.CONNECTING_PHONE,
+            title = if (cleanPhone != null) "正在自动连接 $cleanPhone…" else "正在自动连接 CarPlay…",
+            subtitle = phoneHint,
+            activeStepIndex = 1,
+            animatePulse = true,
+            showPrimaryAction = false,
+            primaryActionLabel = "",
+        )
+    }
+}
+
+/**
+ * 全屏「CarPlay 自动连接中」液态玻璃动画舞台：
+ * - 一进 App 即呈现正中央 Apple CarPlay 官方翡翠绿动态脉冲徽章 + 实时三步进度指示，后台全程自动连接；
+ * - 连接中彻底隐藏易误触的「立即连接」按钮（避免中途打断握手重来），仅在缺证书或重试耗尽时展示主按钮；
+ * - 底部提供极简液态玻璃悬浮 Dock：一键呼出座舱空调浮层、记录仪与视频、设置、原车桌面与退出；
+ * - 一旦 CarPlay 视频首帧到达即刻淡出卸载，投屏期 0 动画开销。
  */
 @Composable
 fun XingruiHomeScreen(
@@ -166,6 +303,8 @@ fun XingruiHomeScreen(
     onOpenDvrCenter: () -> Unit = onOpenSettings,
     pairedPhones: List<PairedIphoneRegistry.PairedIphoneItem> = emptyList(),
     onSelectPairedPhone: (PairedIphoneRegistry.PairedIphoneItem) -> Unit = {},
+    carPlayStatus: CarPlayStatus? = null,
+    reconnectExhausted: Boolean = false,
 ) {
     ProvideXingruiDensity {
         val tokens = remember(darkMode) { XingruiDesignTokens.forMode(darkMode) }
@@ -177,8 +316,36 @@ fun XingruiHomeScreen(
             }
         }
 
-        val effectiveFan = if (climateState.hvacPowerOn) climateState.fanSpeed.coerceIn(0, 7) else 0
-        val airflowIndex = resolvePrimaryAirflowIndex(climateState.fanDirection)
+        val targetPhone = remember(pairedPhones) {
+            pairedPhones.firstOrNull { it.isActiveCarPlay }
+                ?: pairedPhones.firstOrNull { it.isPreferred }
+                ?: pairedPhones.firstOrNull()
+        }
+        val uiModel = remember(
+            carPlayStatus,
+            mfiReady,
+            reconnectExhausted,
+            wireless,
+            targetPhone?.displayName,
+            statusText,
+        ) {
+            resolveAutoConnectUiModel(
+                status = carPlayStatus,
+                mfiReady = mfiReady,
+                reconnectExhausted = reconnectExhausted,
+                wireless = wireless,
+                targetPhoneName = targetPhone?.displayName,
+                fallbackStatusText = statusText,
+            )
+        }
+
+        val tempBadgeText = remember(climateState.driverTempC, climateState.hvacPowerOn) {
+            if (climateState.hvacPowerOn) {
+                String.format(Locale.US, "%.1f°", climateState.driverTempC)
+            } else {
+                ""
+            }
+        }
 
         Box(
             modifier = modifier
@@ -194,363 +361,173 @@ fun XingruiHomeScreen(
         ) {
             XingruiLiquidAmbientBackdrop(tokens = tokens)
 
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(22.dp),
-                horizontalArrangement = Arrangement.spacedBy(20.dp),
+                    .padding(horizontal = 36.dp, vertical = 26.dp),
+                verticalArrangement = Arrangement.SpaceBetween,
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                // ==================== 左卡：座舱空调与座椅快捷面板（零仪表重复数据） ====================
-                LiquidGlassShell(
-                    tokens = tokens,
-                    cornerRadius = 38.dp,
-                    modifier = Modifier
-                        .weight(1.04f)
-                        .fillMaxHeight(),
+                // ==================== 顶栏：极简品牌标识 + 时钟 ====================
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 32.dp, vertical = 28.dp),
-                        verticalArrangement = Arrangement.SpaceBetween,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                XingruiGeelyShieldLogo(size = 30.dp, tint = tokens.accentBlue)
-                                Text(
-                                    text = "座舱空调",
-                                    color = tokens.inkPrimary,
-                                    fontSize = 31.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                            }
-                            Text(
-                                text = clockText,
-                                color = tokens.inkSecondary,
-                                fontSize = 26.sp,
-                                fontWeight = FontWeight.Medium,
-                                style = XingruiDesignTokens.TabularTextStyle,
-                            )
-                        }
-
-                        val tempFraction = ((climateState.driverTempC - 16.0f) / 16.0f).coerceIn(0f, 1f)
-                        LiquidHorizontalCapsuleSlider(
-                            title = "温度",
-                            valueText = String.format(Locale.US, "%.1f°", climateState.driverTempC),
-                            fraction = tempFraction,
-                            onFractionChange = { f ->
-                                val q = (((16.0f + f * 16.0f) * 2f).roundToInt() / 2f).coerceIn(16.0f, 32.0f)
-                                climateActions.onSetDriverTemp(q)
-                            },
-                            tokens = tokens,
-                            height = 96.dp,
-                            titleSize = 28.sp,
-                            valueSize = 38.sp,
-                            previewValueText = { f ->
-                                val q = (((16.0f + f * 16.0f) * 2f).roundToInt() / 2f).coerceIn(16.0f, 32.0f)
-                                String.format(Locale.US, "%.1f°", q)
-                            },
-                            leadingIcon = {
-                                XingruiSfSunIcon(tint = XingruiDesignTokens.AccentSunAmber, size = 38.dp)
-                            },
-                            modifier = Modifier.fillMaxWidth(),
+                        XingruiGeelyShieldLogo(size = 28.dp, tint = tokens.inkSecondary)
+                        Text(
+                            text = "星瑞 CarPlay",
+                            color = tokens.inkPrimary,
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.SemiBold,
                         )
-
-                        val fanFraction = (effectiveFan / 7f).coerceIn(0f, 1f)
-                        LiquidHorizontalCapsuleSlider(
-                            title = "风量",
-                            valueText = if (effectiveFan == 0) "已关" else "${effectiveFan}档",
-                            fraction = fanFraction,
-                            onFractionChange = { f ->
-                                val lvl = (f * 7f).roundToInt().coerceIn(0, 7)
-                                climateActions.onSetFanSpeed(lvl)
-                            },
-                            tokens = tokens,
-                            height = 96.dp,
-                            titleSize = 28.sp,
-                            valueSize = 38.sp,
-                            previewValueText = { f ->
-                                val lvl = (f * 7f).roundToInt().coerceIn(0, 7)
-                                if (lvl == 0) "已关" else "${lvl}档"
-                            },
-                            leadingIcon = {
-                                XingruiSfFanIcon(
-                                    tint = if (effectiveFan == 0) tokens.inkMuted else XingruiDesignTokens.AccentIceBlue,
-                                    size = 38.dp,
-                                )
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-
-                        LiquidAirflowMultiSelectTrack(
-                            direction = climateState.fanDirection,
-                            onDirectionChange = { dir -> climateActions.onSetFanDirection(dir) },
-                            tokens = tokens,
-                            trackHeight = 96.dp,
-                            trackPadding = 8.dp,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-
-                        Row(
+                        Box(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .height(126.dp),
-                            horizontalArrangement = Arrangement.spacedBy(18.dp),
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(tokens.brandGreenSoft)
+                                .padding(horizontal = 14.dp, vertical = 5.dp),
                         ) {
-                            val ventSub = buildSeatPresetSubtitle(
-                                activeLevel = climateState.driverSeatVentLevel,
-                                defaultLevel = climateState.defaultSeatVentLevel,
-                                linkedTempC = climateState.defaultSeatVentTempC,
-                                linkTemp = climateState.seatPresetLinkTempEnabled,
+                            Text(
+                                text = if (wireless) "5GHz 无线" else "USB 有线",
+                                color = tokens.brandGreenText,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Medium,
                             )
-                            SeatComfortPresetCapsule(
-                                title = "座椅通风",
-                                subtitle = ventSub,
-                                active = climateState.driverSeatVentLevel > 0,
-                                activeTone = XingruiTileTone.PRIMARY_BLUE,
-                                onClick = { climateActions.onQuickToggleSeatVentPreset() },
-                                onLongClick = {
-                                    val next = (climateState.driverSeatVentLevel + 1) % 4
-                                    climateActions.onSetDriverSeatVent(next)
-                                },
-                                tokens = tokens,
-                                compact = true,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxHeight(),
-                            ) {
-                                XingruiSfSeatVentIcon(tint = XingruiDesignTokens.AccentIceBlue, size = 42.dp)
-                            }
+                        }
+                    }
 
-                            val heatSub = buildSeatPresetSubtitle(
-                                activeLevel = climateState.driverSeatHeatLevel,
-                                defaultLevel = climateState.defaultSeatHeatLevel,
-                                linkedTempC = climateState.defaultSeatHeatTempC,
-                                linkTemp = climateState.seatPresetLinkTempEnabled,
-                            )
-                            SeatComfortPresetCapsule(
-                                title = "座椅加热",
-                                subtitle = heatSub,
-                                active = climateState.driverSeatHeatLevel > 0,
-                                activeTone = XingruiTileTone.WARM_ORANGE,
-                                onClick = { climateActions.onQuickToggleSeatHeatPreset() },
-                                onLongClick = {
-                                    val next = (climateState.driverSeatHeatLevel + 1) % 4
-                                    climateActions.onSetDriverSeatHeat(next)
-                                },
-                                tokens = tokens,
-                                compact = true,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxHeight(),
-                            ) {
-                                XingruiSfSeatHeatIcon(tint = XingruiDesignTokens.AccentWarmOrange, size = 42.dp)
+                    Text(
+                        text = clockText,
+                        color = tokens.inkSecondary,
+                        fontSize = 26.sp,
+                        fontWeight = FontWeight.Medium,
+                        style = XingruiDesignTokens.TabularTextStyle,
+                    )
+                }
+
+                // ==================== 中央全屏动态舞台：CarPlay 脉冲徽章 + 实时自动连接进度 ====================
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    CarPlayAutoConnectEmblem(
+                        animating = uiModel.animatePulse,
+                        warning = !mfiReady || reconnectExhausted,
+                        darkMode = darkMode,
+                    )
+
+                    Spacer(Modifier.height(22.dp))
+
+                    Text(
+                        text = uiModel.title,
+                        color = tokens.inkPrimary,
+                        fontSize = 36.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+
+                    Spacer(Modifier.height(10.dp))
+
+                    Text(
+                        text = uiModel.subtitle,
+                        color = tokens.inkSecondary,
+                        fontSize = 21.sp,
+                        fontWeight = FontWeight.Normal,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+
+                    if (uiModel.activeStepIndex >= 0) {
+                        Spacer(Modifier.height(22.dp))
+                        AutoConnectStepIndicator(
+                            activeStep = uiModel.activeStepIndex,
+                            wireless = wireless,
+                            tokens = tokens,
+                        )
+                    }
+
+                    if (uiModel.showPrimaryAction) {
+                        Spacer(Modifier.height(24.dp))
+                        LiquidBentoTile(
+                            active = true,
+                            activeTone = XingruiTileTone.PRIMARY_BLUE,
+                            onClick = onReconnect,
+                            tokens = tokens,
+                            cornerRadius = 32.dp,
+                            modifier = Modifier
+                                .height(64.dp)
+                                .width(260.dp),
+                        ) { fg, _ ->
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = uiModel.primaryActionLabel,
+                                    color = fg,
+                                    fontSize = 24.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                )
                             }
                         }
+                    } else if (pairedPhones.isNotEmpty()) {
+                        Spacer(Modifier.height(22.dp))
+                        PairedIphoneQuickSwitchRow(
+                            phones = pairedPhones,
+                            darkMode = darkMode,
+                            onSelectPhone = onSelectPairedPhone,
+                            centered = true,
+                        )
                     }
                 }
 
-                // ==================== 右卡：无线 CarPlay 连接舞台 + 记录仪回放与设置入口 ====================
+                // ==================== 底部极简悬浮液态玻璃 Dock（空调 / 记录仪 / 设置 / 原车 / 退出） ====================
                 LiquidGlassShell(
                     tokens = tokens,
-                    cornerRadius = 38.dp,
-                    modifier = Modifier
-                        .weight(0.96f)
-                        .fillMaxHeight(),
+                    cornerRadius = 36.dp,
+                    modifier = Modifier.height(74.dp),
                 ) {
-                    Column(
+                    Row(
                         modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 32.dp, vertical = 28.dp),
-                        verticalArrangement = Arrangement.SpaceBetween,
+                            .fillMaxHeight()
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(11.dp)
-                                        .clip(CircleShape)
-                                        .background(if (mfiReady) tokens.iosSwitchGreen else tokens.warningAmber),
-                                )
-                                Text(
-                                    text = "无线 CarPlay",
-                                    color = tokens.inkPrimary,
-                                    fontSize = 31.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                            }
-
-                            LiquidBentoTile(
-                                active = false,
-                                onClick = onOpenSettings,
-                                tokens = tokens,
-                                cornerRadius = 25.dp,
-                                modifier = Modifier.height(50.dp),
-                            ) { fg, _ ->
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxHeight()
-                                        .padding(horizontal = 22.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text("设置", color = fg, fontSize = 21.sp, fontWeight = FontWeight.Medium)
-                                }
-                            }
-                        }
-
-                        // 中央无线状态与配对手机快切
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(16.dp),
-                        ) {
-                            WirelessRippleOrb(ready = mfiReady, accent = tokens.accentBlue)
-
-                            Text(
-                                text = when {
-                                    !mfiReady -> "待导入本地连接证书"
-                                    statusText.isNotBlank() -> statusText
-                                    else -> "正在等待 iPhone 自动连接"
-                                },
-                                color = tokens.inkPrimary,
-                                fontSize = 27.sp,
-                                fontWeight = FontWeight.Medium,
-                                textAlign = TextAlign.Center,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-
-                            Text(
-                                text = if (!mfiReady) {
-                                    "插入含证书的 U 盘后点下方按钮自动识别"
-                                } else if (wireless) {
-                                    "保持 iPhone 蓝牙与 Wi-Fi 开启，上车自动无感直连"
-                                } else {
-                                    "请通过数据线连接你的 iPhone"
-                                },
-                                color = tokens.inkSecondary,
-                                fontSize = 20.sp,
-                                fontWeight = FontWeight.Normal,
-                                textAlign = TextAlign.Center,
-                                maxLines = 2,
-                            )
-
-                            if (pairedPhones.isNotEmpty()) {
-                                PairedIphoneQuickSwitchRow(
-                                    phones = pairedPhones,
-                                    darkMode = darkMode,
-                                    onSelectPhone = onSelectPairedPhone,
-                                    centered = true,
-                                )
-                            }
-                        }
-
-                        // 底部 2×2 大圆角动作胶囊（重连/导入 + 记录仪与视频 + 原车桌面 + 退出 CarPlay）
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(68.dp),
-                                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            ) {
-                                LiquidBentoTile(
-                                    active = true,
-                                    onClick = onReconnect,
-                                    tokens = tokens,
-                                    cornerRadius = 34.dp,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxHeight(),
-                                ) { fg, _ ->
-                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                        Text(
-                                            text = if (mfiReady) "立即连接" else "导入连接证书",
-                                            color = fg,
-                                            fontSize = 23.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                }
-
-                                LiquidBentoTile(
-                                    active = false,
-                                    onClick = onOpenDvrCenter,
-                                    tokens = tokens,
-                                    cornerRadius = 34.dp,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxHeight(),
-                                ) { fg, _ ->
-                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                        Text(
-                                            text = "记录仪与视频",
-                                            color = fg,
-                                            fontSize = 23.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                }
-                            }
-
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(62.dp),
-                                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            ) {
-                                LiquidBentoTile(
-                                    active = false,
-                                    onClick = onReturnCarHome,
-                                    tokens = tokens,
-                                    cornerRadius = 31.dp,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxHeight(),
-                                ) { fg, _ ->
-                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                        Text("原车桌面", color = fg, fontSize = 21.sp, fontWeight = FontWeight.Medium)
-                                    }
-                                }
-
-                                LiquidBentoTile(
-                                    active = false,
-                                    onClick = onOneClickRestoreExit,
-                                    tokens = tokens,
-                                    cornerRadius = 31.dp,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxHeight(),
-                                ) { _, _ ->
-                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                        Text(
-                                            text = "退出 CarPlay",
-                                            color = tokens.dangerRed,
-                                            fontSize = 21.sp,
-                                            fontWeight = FontWeight.Medium,
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                        DockPillAction(
+                            label = if (tempBadgeText.isNotEmpty()) "座舱空调 · $tempBadgeText" else "座舱空调",
+                            tokens = tokens,
+                            onClick = onOpenClimateDrawer,
+                        )
+                        DockPillAction(
+                            label = "记录仪与视频",
+                            tokens = tokens,
+                            onClick = onOpenDvrCenter,
+                        )
+                        DockPillAction(
+                            label = "设置",
+                            tokens = tokens,
+                            onClick = onOpenSettings,
+                        )
+                        DockPillAction(
+                            label = "原车桌面",
+                            tokens = tokens,
+                            onClick = onReturnCarHome,
+                        )
+                        DockPillAction(
+                            label = "退出",
+                            tokens = tokens,
+                            danger = true,
+                            onClick = onOneClickRestoreExit,
+                        )
                     }
                 }
             }
@@ -559,33 +536,254 @@ fun XingruiHomeScreen(
 }
 
 @Composable
-private fun WirelessRippleOrb(ready: Boolean, accent: Color) {
-    val tint = if (ready) accent else XingruiDesignTokens.AccentSunAmber
-    Canvas(modifier = Modifier.size(132.dp)) {
-        val c = Offset(size.width / 2f, size.height / 2f)
-        val r = size.minDimension / 2f
-        drawCircle(tint.copy(alpha = 0.08f), radius = r, center = c)
-        drawCircle(tint.copy(alpha = 0.16f), radius = r * 0.72f, center = c)
-        drawCircle(Color.White, radius = r * 0.46f, center = c)
-        val st = Stroke(width = (r * 0.085f).coerceAtLeast(3f), cap = StrokeCap.Round)
-        drawArc(
-            color = tint,
-            startAngle = 220f,
-            sweepAngle = 100f,
-            useCenter = false,
-            topLeft = Offset(c.x - r * 0.24f, c.y - r * 0.20f),
-            size = androidx.compose.ui.geometry.Size(r * 0.48f, r * 0.48f),
-            style = st,
-        )
-        drawArc(
-            color = tint,
-            startAngle = 220f,
-            sweepAngle = 100f,
-            useCenter = false,
-            topLeft = Offset(c.x - r * 0.14f, c.y - r * 0.10f),
-            size = androidx.compose.ui.geometry.Size(r * 0.28f, r * 0.28f),
-            style = st,
-        )
-        drawCircle(tint, radius = r * 0.055f, center = Offset(c.x, c.y + r * 0.12f))
+private fun DockPillAction(
+    label: String,
+    tokens: XingruiTokens,
+    onClick: () -> Unit,
+    danger: Boolean = false,
+) {
+    LiquidBentoTile(
+        active = false,
+        onClick = onClick,
+        tokens = tokens,
+        cornerRadius = 28.dp,
+        modifier = Modifier.fillMaxHeight(),
+    ) { fg, _ ->
+        Box(
+            modifier = Modifier
+                .fillMaxHeight()
+                .padding(horizontal = 24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                color = if (danger) tokens.dangerRed else fg,
+                fontSize = 21.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun AutoConnectStepIndicator(
+    activeStep: Int,
+    wireless: Boolean,
+    tokens: XingruiTokens,
+) {
+    val steps = remember(wireless) {
+        if (wireless) listOf("5GHz 通道", "iPhone 握手", "CarPlay 画面")
+        else listOf("USB 认证", "iPhone 握手", "CarPlay 画面")
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        steps.forEachIndexed { idx, label ->
+            val done = idx < activeStep
+            val current = idx == activeStep
+            val dotColor = when {
+                done -> tokens.iosSwitchGreen
+                current -> tokens.accentBlue
+                else -> tokens.inkMuted.copy(alpha = 0.45f)
+            }
+            val textColor = when {
+                done -> tokens.brandGreenText
+                current -> tokens.inkPrimary
+                else -> tokens.inkMuted
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(if (current) 10.dp else 8.dp)
+                        .clip(CircleShape)
+                        .background(dotColor),
+                )
+                Text(
+                    text = label,
+                    color = textColor,
+                    fontSize = 18.sp,
+                    fontWeight = if (current) FontWeight.SemiBold else FontWeight.Medium,
+                )
+            }
+            if (idx < steps.lastIndex) {
+                Box(
+                    modifier = Modifier
+                        .width(26.dp)
+                        .height(2.dp)
+                        .clip(RoundedCornerShape(1.dp))
+                        .background(
+                            if (done) tokens.iosSwitchGreen.copy(alpha = 0.65f)
+                            else tokens.hairline,
+                        ),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Apple 官方风翡翠绿 CarPlay 动态自动连接徽章：
+ * - 3 层错峰扩散柔和光波 + 旋转扫光弧 + 中心微呼吸浮感；
+ * - 仅在未出画面时组合运行，CarPlay 首帧到达即销毁零开销。
+ */
+@Composable
+private fun CarPlayAutoConnectEmblem(
+    animating: Boolean,
+    warning: Boolean,
+    darkMode: Boolean,
+) {
+    val ringColor = when {
+        warning -> XingruiDesignTokens.AccentSunAmber
+        darkMode -> Color(0xFF34D058)
+        else -> Color(0xFF28CD41)
+    }
+    val tileBrush = remember(warning) {
+        if (warning) {
+            Brush.linearGradient(
+                colors = listOf(Color(0xFFFFB340), Color(0xFFFF8A00)),
+            )
+        } else {
+            Brush.linearGradient(
+                colors = listOf(Color(0xFF43E26A), Color(0xFF1DB954)),
+            )
+        }
+    }
+
+    var badgeScale = 1f
+    Box(
+        modifier = Modifier.size(236.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (animating) {
+            val transition = rememberInfiniteTransition(label = "carplay-autoconnect")
+            val pulsePhase by transition.animateFloat(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 2400, easing = LinearEasing),
+                    repeatMode = RepeatMode.Restart,
+                ),
+                label = "pulse",
+            )
+            val sweepAngle by transition.animateFloat(
+                initialValue = 0f,
+                targetValue = 360f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 2000, easing = LinearEasing),
+                    repeatMode = RepeatMode.Restart,
+                ),
+                label = "sweep",
+            )
+            val breatheScale by transition.animateFloat(
+                initialValue = 0.985f,
+                targetValue = 1.025f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 1500, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Reverse,
+                ),
+                label = "breathe",
+            )
+            badgeScale = breatheScale
+
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val center = Offset(size.width / 2f, size.height / 2f)
+                val maxR = size.minDimension / 2f
+                val baseR = maxR * 0.48f
+                for (wave in 0 until 3) {
+                    val p = (pulsePhase + wave / 3f) % 1f
+                    val radius = baseR + (maxR - baseR) * p
+                    val alpha = (1f - p) * (1f - p) * (if (darkMode) 0.42f else 0.34f)
+                    drawCircle(
+                        color = ringColor.copy(alpha = alpha),
+                        radius = radius,
+                        center = center,
+                        style = Stroke(width = (3.5f - p * 1.8f).coerceAtLeast(1.2f).dp.toPx()),
+                    )
+                }
+                val arcR = baseR + 14.dp.toPx()
+                drawArc(
+                    color = ringColor.copy(alpha = if (darkMode) 0.72f else 0.62f),
+                    startAngle = sweepAngle,
+                    sweepAngle = 78f,
+                    useCenter = false,
+                    topLeft = Offset(center.x - arcR, center.y - arcR),
+                    size = Size(arcR * 2f, arcR * 2f),
+                    style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round),
+                )
+            }
+        } else {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val center = Offset(size.width / 2f, size.height / 2f)
+                val baseR = size.minDimension / 2f * 0.48f
+                drawCircle(
+                    color = ringColor.copy(alpha = 0.14f),
+                    radius = baseR + 22.dp.toPx(),
+                    center = center,
+                )
+            }
+        }
+
+        // 中心 Apple CarPlay 翡翠绿圆角徽章（C 型环弧 + 圆角右向播放箭头）
+        Box(
+            modifier = Modifier
+                .size(116.dp)
+                .graphicsLayer {
+                    scaleX = badgeScale
+                    scaleY = badgeScale
+                }
+                .shadow(
+                    elevation = 20.dp,
+                    shape = RoundedCornerShape(30.dp),
+                    ambientColor = ringColor.copy(alpha = 0.35f),
+                    spotColor = ringColor.copy(alpha = 0.35f),
+                )
+                .clip(RoundedCornerShape(30.dp))
+                .background(tileBrush),
+            contentAlignment = Alignment.Center,
+        ) {
+            Canvas(modifier = Modifier.size(86.dp)) {
+                val w = size.width
+                val h = size.height
+                val cx = w * 0.5f
+                val cy = h * 0.5f
+                val ringR = w * 0.33f
+                // 顶部淡淡高光玻璃感
+                drawRoundRect(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(Color.White.copy(alpha = 0.24f), Color.Transparent),
+                        startY = 0f,
+                        endY = h * 0.45f,
+                    ),
+                    cornerRadius = CornerRadius(w * 0.2f, w * 0.2f),
+                )
+                // 官方风格纯白圆头 C 型开口环弧（右侧留开口）
+                drawArc(
+                    color = Color.White,
+                    startAngle = 42f,
+                    sweepAngle = 276f,
+                    useCenter = false,
+                    topLeft = Offset(cx - ringR, cy - ringR),
+                    size = Size(ringR * 2f, ringR * 2f),
+                    style = Stroke(width = w * 0.095f, cap = StrokeCap.Round),
+                )
+                // 居中圆角右向播放箭头
+                val triPath = Path().apply {
+                    val leftX = cx - w * 0.06f
+                    val rightX = cx + w * 0.26f
+                    val topY = cy - h * 0.17f
+                    val botY = cy + h * 0.17f
+                    moveTo(leftX, topY)
+                    lineTo(rightX, cy)
+                    lineTo(leftX, botY)
+                    close()
+                }
+                drawPath(path = triPath, color = Color.White)
+            }
+        }
     }
 }

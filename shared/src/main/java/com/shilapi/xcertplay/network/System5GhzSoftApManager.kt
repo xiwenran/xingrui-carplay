@@ -59,12 +59,18 @@ class System5GhzSoftApManager(
         val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
         awaitRestartCooldown(deadlineNanos)
 
-        // 1. 若原车已开启 5GHz 热点且凭证完整，直接复用不打断车机现状
+        // 1. 若原车或本进程同次通电会话已开启 5GHz 热点且凭证完整，直接复用不打断 Wi-Fi
         tryReuseExisting5GhzAp()?.let { reused ->
+            val (ownedByProcess, viaTethering) = SoftApProcessOwnership.snapshot()
+            if (ownedByProcess) {
+                startedByUs = true
+                startedViaTethering = viaTethering
+            }
             acquireMulticastLock()
             log(
                 "System5GhzSoftAp reused existing 5GHz AP ssid=${reused.ssid} " +
-                    "channel=${reused.channel} ip=${reused.hostAddress?.hostAddress}",
+                    "channel=${reused.channel} ip=${reused.hostAddress?.hostAddress} " +
+                    "processOwned=$ownedByProcess",
             )
             return reused
         }
@@ -139,6 +145,7 @@ class System5GhzSoftApManager(
         }
         startedByUs = true
         startedViaTethering = usedTethering
+        SoftApProcessOwnership.markStartedByApp(viaTethering = usedTethering)
 
         val apEnabled = waitUntilApEnabled(
             minOf(deadlineNanos, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(5_000L)),
@@ -210,6 +217,24 @@ class System5GhzSoftApManager(
         )
     }
 
+    override fun closePreservingHotspot() {
+        if (!closed.compareAndSet(false, true)) return
+        val lockToRelease: WifiManager.MulticastLock?
+        synchronized(stateLock) {
+            lockToRelease = multicastLock
+            multicastLock = null
+        }
+        runCatching {
+            if (lockToRelease?.isHeld == true) lockToRelease.release()
+        }
+        // 仅移交进程级归属权给紧随其后的重连实例，不关停 5GHz SoftAP；STRMODE/退出仍由
+        // SoftApProcessOwnership + emergencyStopProcessOwnedAp 兜底 100ms 强断。
+        if (startedByUs) {
+            SoftApProcessOwnership.markStartedByApp(viaTethering = startedViaTethering)
+            log("System5GhzSoftAp preserved active 5GHz AP across in-process reconnect")
+        }
+    }
+
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         val lockToRelease: WifiManager.MulticastLock?
@@ -224,6 +249,7 @@ class System5GhzSoftApManager(
             val viaTether = startedViaTethering
             startedByUs = false
             startedViaTethering = false
+            SoftApProcessOwnership.clearOwnership()
             stopSystemSoftAp(viaTethering = viaTether)
             lastClosedAtNanos = System.nanoTime()
         }
@@ -550,6 +576,34 @@ class System5GhzSoftApManager(
         @Volatile
         private var lastClosedAtNanos: Long = 0L
 
+        /**
+         * STRMODE 真实熄火休眠与一键彻底退出的进程级热点安全总闸：
+         * 即使熄火恰好发生在重连交接窗口（旧实例已 preserve、新实例尚未拉起），仍保证 100ms 内同步停掉
+         * 本应用启动的 5GHz SoftAP，死守燃油车 0 mA 待机红线；原车自带热点（未由本进程启动）绝不误关。
+         */
+        @SuppressLint("PrivateApi")
+        fun emergencyStopProcessOwnedAp(context: Context): Boolean {
+            val (ownedByProcess, viaTethering) = SoftApProcessOwnership.consumeForEmergencyStop()
+            if (!ownedByProcess) return false
+            val appCtx = context.applicationContext
+            if (viaTethering) {
+                runCatching {
+                    val cm = appCtx.getSystemService(ConnectivityManager::class.java)
+                    cm?.javaClass
+                        ?.getMethod("stopTethering", Int::class.javaPrimitiveType!!)
+                        ?.invoke(cm, TETHERING_WIFI)
+                }
+            }
+            runCatching {
+                val wm = appCtx.getSystemService(WifiManager::class.java)
+                if (wm != null) {
+                    WifiManager::class.java.getMethod("stopSoftAp").invoke(wm)
+                }
+            }
+            lastClosedAtNanos = System.nanoTime()
+            return true
+        }
+
         internal fun generateRandomPassphrase(): String {
             val chars = "abcdefghjkmnpqrstuvwxyz23456789"
             val rng = SecureRandom()
@@ -557,5 +611,38 @@ class System5GhzSoftApManager(
                 repeat(12) { append(chars[rng.nextInt(chars.length)]) }
             }
         }
+    }
+}
+
+/**
+ * 进程级 5GHz SoftAP 归属状态机：
+ * 1) 区分「本应用启动的热点」与「原车本来就开着的热点」，确保只关停自己启动的热点；
+ * 2) 通电期重连/切手机走 closePreservingHotspot() 时保留进程级归属权，由下个实例复用继承；
+ * 3) STRMODE 熄火休眠或一键退出走 consumeForEmergencyStop()，即使处于重连交接空窗期也 100% 同步关停。
+ */
+internal object SoftApProcessOwnership {
+    private val lock = Any()
+    private var ownedByApp = false
+    private var startedViaTethering = false
+
+    fun markStartedByApp(viaTethering: Boolean) = synchronized(lock) {
+        ownedByApp = true
+        startedViaTethering = viaTethering
+    }
+
+    fun snapshot(): Pair<Boolean, Boolean> = synchronized(lock) {
+        ownedByApp to startedViaTethering
+    }
+
+    fun clearOwnership() = synchronized(lock) {
+        ownedByApp = false
+        startedViaTethering = false
+    }
+
+    fun consumeForEmergencyStop(): Pair<Boolean, Boolean> = synchronized(lock) {
+        val result = ownedByApp to startedViaTethering
+        ownedByApp = false
+        startedViaTethering = false
+        result
     }
 }

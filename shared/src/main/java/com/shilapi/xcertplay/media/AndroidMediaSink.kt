@@ -374,6 +374,7 @@ private class VideoDecoder(
     private var syncSkips = 0
     private var maxOutputAgeUs = 0L
     private var needsKeyFrame = midStream
+    private var immediateKeyFrameRequested = midStream
     private var lastKeyFrameRequestNs = 0L
     @Volatile private var requestedSurface: Surface? = surface
     @Volatile private var detached: CountDownLatch? = null
@@ -440,9 +441,14 @@ private class VideoDecoder(
                 try {
                     if (outputSurface !== requestedSurface) changeSurface(requestedSurface)
                     if (outputSurface == null) detached?.countDown()
-                    if (needsKeyFrame && outputSurface != null &&
-                        System.nanoTime() - lastKeyFrameRequestNs >= KEY_FRAME_REQUEST_INTERVAL_NS
+                    if (shouldSendVideoKeyFrameRequest(
+                            needsKeyFrame = needsKeyFrame,
+                            hasSurface = outputSurface != null,
+                            immediateRequested = immediateKeyFrameRequested,
+                            elapsedSinceLastNs = System.nanoTime() - lastKeyFrameRequestNs,
+                        )
                     ) {
+                        immediateKeyFrameRequested = false
                         lastKeyFrameRequestNs = System.nanoTime()
                         Log.i(TAG, "video recovery key frame requested sent=${requestKeyFrame()}")
                     }
@@ -694,13 +700,20 @@ private class VideoDecoder(
                 Log.i(TAG, "video decoder output surface updated")
                 // The new Surface stays empty until the next picture, which a static screen never sends.
                 needsKeyFrame = true
+                immediateKeyFrameRequested = true
                 return
             } catch (error: Exception) {
                 Log.w(TAG, "video decoder output surface update failed; reconfiguring", error)
             }
         }
         releaseDecoder()
-        lastConfig?.let(::configureDecoder)
+        lastConfig?.let {
+            configureDecoder(it)
+            // Surface 销毁后重绑会重建解码器：立即绕过 2 秒冷却索取随机访问关键帧，
+            // 彻底消除 8 秒内从原车 360 / 原车桌面退回 CarPlay 时黑屏干等的延迟。
+            needsKeyFrame = true
+            immediateKeyFrameRequested = true
+        }
     }
 
     private fun feed(frame: VideoJob.Frame) {
@@ -742,6 +755,7 @@ private class VideoDecoder(
             return
         }
         needsKeyFrame = false
+        immediateKeyFrameRequested = false
         if (!submittedFrameLogged) {
             submittedFrameLogged = true
             Log.i(TAG, "video decoder first random access input bytes=${accessUnit.size}")
@@ -860,7 +874,7 @@ private class VideoDecoder(
         const val TAG = "xcertplay-usb"
         const val MAX_INPUT_SIZE = 8 * 1024 * 1024
         const val INPUT_STALL_NS = 2_000_000_000L
-        const val KEY_FRAME_REQUEST_INTERVAL_NS = 2_000_000_000L
+        const val KEY_FRAME_REQUEST_INTERVAL_NS = VIDEO_KEY_FRAME_REQUEST_INTERVAL_NS
         const val SURFACE_DETACH_TIMEOUT_MS = 1_000L
         /** Longest single block on the codec, kept tight (1.5ms) so newly arrived frames overlap decoding immediately. */
         const val OUTPUT_WAIT_US = 1_500L
@@ -1423,6 +1437,16 @@ private class AudioRenderer(
         const val UINT32_MODULUS = 0x1_0000_0000L
     }
 }
+
+internal const val VIDEO_KEY_FRAME_REQUEST_INTERVAL_NS = 2_000_000_000L
+
+internal fun shouldSendVideoKeyFrameRequest(
+    needsKeyFrame: Boolean,
+    hasSurface: Boolean,
+    immediateRequested: Boolean,
+    elapsedSinceLastNs: Long,
+    minIntervalNs: Long = VIDEO_KEY_FRAME_REQUEST_INTERVAL_NS,
+): Boolean = needsKeyFrame && hasSurface && (immediateRequested || elapsedSinceLastNs >= minIntervalNs)
 
 /**
  * 立体声/单声道帧对齐跨包平滑线性淡入（纯 JVM 可单测）：

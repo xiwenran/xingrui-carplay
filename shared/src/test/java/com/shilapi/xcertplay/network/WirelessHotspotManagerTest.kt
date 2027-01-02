@@ -1,7 +1,9 @@
 package com.shilapi.xcertplay.network
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WirelessHotspotManagerTest {
@@ -65,5 +67,25 @@ class WirelessHotspotManagerTest {
                 apFrequencyMHz = null,
             ),
         )
+    }
+
+    @Test
+    fun softApOwnershipSurvivesPreservedReconnectAndClearsOnEmergencyStop() {
+        SoftApProcessOwnership.clearOwnership()
+        assertEquals(false to false, SoftApProcessOwnership.snapshot())
+
+        // 本应用拉起 SoftAP 后，在通电重连 preserve 期间保持进程归属权
+        SoftApProcessOwnership.markStartedByApp(viaTethering = true)
+        assertEquals(true to true, SoftApProcessOwnership.snapshot())
+
+        // 即使在重连空窗期触发 STRMODE 熄火，consumeForEmergencyStop 仍原子交出关停权并清零防重入
+        val (owned, viaTether) = SoftApProcessOwnership.consumeForEmergencyStop()
+        assertTrue(owned)
+        assertTrue(viaTether)
+        assertEquals(false to false, SoftApProcessOwnership.snapshot())
+
+        // 再次调用（或原车自带热点未由本应用启动）绝不误关原车热点
+        val (ownedAgain, _) = SoftApProcessOwnership.consumeForEmergencyStop()
+        assertFalse(ownedAgain)
     }
 }
